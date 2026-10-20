@@ -1436,61 +1436,79 @@ class COREComplexityProfiler:
         }
 
     def print_report(self) -> dict[str, float | int]:
-        """执行统计、打印统一格式报告并返回原始结果。"""
+        """执行统计、打印对齐的复杂度报告并返回原始结果。"""
         stats = self.profile()
-        print("==================== CE MACs ========================")
+        print("=========================== CE MACs ===========================")
         print(
-            "Input Proj.:        "
-            f"{stats['input_projection_macs'] / 1e9:.3f} GMACs "
-            f"({stats['input_projection_macs_ratio'] * 100:.1f}%)"
+            f"Input Proj.:        "
+            f"{stats['input_projection_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['input_projection_macs_ratio'] * 100:5.1f}%)"
         )
         print(
-            "TF-GCA:             "
-            f"{stats['tf_gca_macs'] / 1e9:.3f} GMACs "
-            f"({stats['tf_gca_macs_ratio'] * 100:.1f}%)"
+            f"TF-GCA:             "
+            f"{stats['tf_gca_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['tf_gca_macs_ratio'] * 100:5.1f}%)"
         )
         print(
-            "LGM:                "
-            f"{stats['lgm_macs'] / 1e9:.3f} GMACs "
-            f"({stats['lgm_macs_ratio'] * 100:.1f}%)"
+            f"LGM:                "
+            f"{stats['lgm_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['lgm_macs_ratio'] * 100:5.1f}%)"
         )
-        print(f"CE:           {stats['ce_macs'] / 1e9:.3f} GMACs")
+        print(
+            f"CE:                 "
+            f"{stats['ce_macs'] / 1e9:10.3f} GMACs"
+        )
         print("===============================================================\n")
 
-        print("=============== CE Params ===========================")
+        print("========================== CE Params ==========================")
         print(
-            "Input Proj.:        "
-            f"{stats['input_projection_params'] / 1e6:.3f} M "
-            f"({stats['input_projection_params_ratio'] * 100:.1f}%)"
+            f"Input Proj.:        "
+            f"{stats['input_projection_params'] / 1e6:10.3f} M     "
+            f"({stats['input_projection_params_ratio'] * 100:5.1f}%)"
         )
         print(
-            "TF-GCA:             "
-            f"{stats['tf_gca_params'] / 1e6:.3f} M "
-            f"({stats['tf_gca_params_ratio'] * 100:.1f}%)"
+            f"TF-GCA:             "
+            f"{stats['tf_gca_params'] / 1e6:10.3f} M     "
+            f"({stats['tf_gca_params_ratio'] * 100:5.1f}%)"
         )
         print(
-            "LGM:                "
-            f"{stats['lgm_params'] / 1e6:.3f} M "
-            f"({stats['lgm_params_ratio'] * 100:.1f}%)"
+            f"LGM:                "
+            f"{stats['lgm_params'] / 1e6:10.3f} M     "
+            f"({stats['lgm_params_ratio'] * 100:5.1f}%)"
         )
-        print(f"CE:           {stats['ce_params'] / 1e6:.3f} M")
+        print(
+            f"CE:                 "
+            f"{stats['ce_params'] / 1e6:10.3f} M"
+        )
         print("===============================================================\n")
 
-        print("================ Total Complexity (ptflops) ==================")
+        print("================= Total Complexity (ptflops) ==================")
         print(
-            "CE MACs:   "
-            f"{stats['ce_macs'] / 1e9:.3f} GMACs "
-            f"({stats['ce_macs_ratio'] * 100:.1f}%)"
+            f"CE MACs:            "
+            f"{stats['ce_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['ce_macs_ratio'] * 100:5.1f}%)"
         )
-        print(f"FE MACs:   {stats['fe_macs'] / 1e9:.3f} GMACs")
-        print(f"Total MACs:      {stats['total_macs'] / 1e9:.3f} GMACs")
         print(
-            "CE Params: "
-            f"{stats['ce_params'] / 1e6:.3f} M "
-            f"({stats['ce_params_ratio'] * 100:.1f}%)"
+            f"FE MACs:            "
+            f"{stats['fe_macs'] / 1e9:10.3f} GMACs"
         )
-        print(f"FE Params: {stats['fe_params'] / 1e6:.3f} M")
-        print(f"Total Params:    {stats['total_params'] / 1e6:.3f} M")
+        print(
+            f"Total MACs:         "
+            f"{stats['total_macs'] / 1e9:10.3f} GMACs"
+        )
+        print(
+            f"CE Params:          "
+            f"{stats['ce_params'] / 1e6:10.3f} M     "
+            f"({stats['ce_params_ratio'] * 100:5.1f}%)"
+        )
+        print(
+            f"FE Params:          "
+            f"{stats['fe_params'] / 1e6:10.3f} M"
+        )
+        print(
+            f"Total Params:       "
+            f"{stats['total_params'] / 1e6:10.3f} M"
+        )
         print("===============================================================\n")
         return stats
 

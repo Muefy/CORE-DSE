@@ -1723,69 +1723,87 @@ class COREComplexityProfiler:
         }
 
     def print_report(self) -> dict[str, float | int | bool]:
-        """执行复杂度与因果性统计，打印中文报告并返回原始结果。"""
+        """执行复杂度与因果性统计，打印对齐的中文报告并返回原始结果。"""
         stats = self.profile()
         stats.update(self.check_causality())
-        print("===================== CE 计算量 ==========================")
+        print("========================== CE 计算量 ==========================")
         print(
-            "输入投影：          "
-            f"{stats['input_projection_macs'] / 1e9:.3f} GMACs "
-            f"({stats['input_projection_macs_ratio'] * 100:.1f}%)"
+            f"输入投影：          "
+            f"{stats['input_projection_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['input_projection_macs_ratio'] * 100:5.1f}%)"
         )
         print(
-            "TF-GCA：            "
-            f"{stats['tf_gca_macs'] / 1e9:.3f} GMACs "
-            f"({stats['tf_gca_macs_ratio'] * 100:.1f}%)"
+            f"TF-GCA：            "
+            f"{stats['tf_gca_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['tf_gca_macs_ratio'] * 100:5.1f}%)"
         )
         print(
-            "LGM：              "
-            f"{stats['lgm_macs'] / 1e9:.3f} GMACs "
-            f"({stats['lgm_macs_ratio'] * 100:.1f}%)"
+            f"LGM：               "
+            f"{stats['lgm_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['lgm_macs_ratio'] * 100:5.1f}%)"
         )
-        print(f"CE 合计：          {stats['ce_macs'] / 1e9:.3f} GMACs")
+        print(
+            f"CE 合计：           "
+            f"{stats['ce_macs'] / 1e9:10.3f} GMACs"
+        )
         print("===============================================================\n")
 
-        print("===================== CE 参数量 ==========================")
+        print("========================== CE 参数量 ==========================")
         print(
-            "输入投影：          "
-            f"{stats['input_projection_params'] / 1e6:.3f} M "
-            f"({stats['input_projection_params_ratio'] * 100:.1f}%)"
+            f"输入投影：          "
+            f"{stats['input_projection_params'] / 1e6:10.3f} M     "
+            f"({stats['input_projection_params_ratio'] * 100:5.1f}%)"
         )
         print(
-            "TF-GCA：            "
-            f"{stats['tf_gca_params'] / 1e6:.3f} M "
-            f"({stats['tf_gca_params_ratio'] * 100:.1f}%)"
+            f"TF-GCA：            "
+            f"{stats['tf_gca_params'] / 1e6:10.3f} M     "
+            f"({stats['tf_gca_params_ratio'] * 100:5.1f}%)"
         )
         print(
-            "LGM：              "
-            f"{stats['lgm_params'] / 1e6:.3f} M "
-            f"({stats['lgm_params_ratio'] * 100:.1f}%)"
+            f"LGM：               "
+            f"{stats['lgm_params'] / 1e6:10.3f} M     "
+            f"({stats['lgm_params_ratio'] * 100:5.1f}%)"
         )
-        print(f"CE 合计：          {stats['ce_params'] / 1e6:.3f} M")
+        print(
+            f"CE 合计：           "
+            f"{stats['ce_params'] / 1e6:10.3f} M"
+        )
         print("===============================================================\n")
 
-        print("=================== 总复杂度（ptflops）=======================")
+        print("===================== 总复杂度（ptflops） =====================")
         print(
-            "CE 计算量：      "
-            f"{stats['ce_macs'] / 1e9:.3f} GMACs "
-            f"({stats['ce_macs_ratio'] * 100:.1f}%)"
+            f"CE 计算量：         "
+            f"{stats['ce_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['ce_macs_ratio'] * 100:5.1f}%)"
         )
-        print(f"FE 计算量：      {stats['fe_macs'] / 1e9:.3f} GMACs")
-        print(f"总计算量：        {stats['total_macs'] / 1e9:.3f} GMACs")
         print(
-            "CE 参数量：      "
-            f"{stats['ce_params'] / 1e6:.3f} M "
-            f"({stats['ce_params_ratio'] * 100:.1f}%)"
+            f"FE 计算量：         "
+            f"{stats['fe_macs'] / 1e9:10.3f} GMACs"
         )
-        print(f"FE 参数量：      {stats['fe_params'] / 1e6:.3f} M")
-        print(f"总参数量：        {stats['total_params'] / 1e6:.3f} M")
+        print(
+            f"总计算量：          "
+            f"{stats['total_macs'] / 1e9:10.3f} GMACs"
+        )
+        print(
+            f"CE 参数量：         "
+            f"{stats['ce_params'] / 1e6:10.3f} M     "
+            f"({stats['ce_params_ratio'] * 100:5.1f}%)"
+        )
+        print(
+            f"FE 参数量：         "
+            f"{stats['fe_params'] / 1e6:10.3f} M"
+        )
+        print(
+            f"总参数量：          "
+            f"{stats['total_params'] / 1e6:10.3f} M"
+        )
         print("===============================================================\n")
 
-        print("======================= 因果性验证 ============================")
-        print(f"CE 因果模式：     {'开启' if self.model.causal else '关闭'}")
-        print(f"未来扰动起始帧：   {stats['causality_t_cut']}")
-        print(f"历史输出最大差异： {stats['causality_difference']:.8e}")
-        print(f"判定阈值：         {stats['causality_tolerance']:.1e}")
+        print("========================= 因果性验证 ==========================")
+        print(f"CE 因果模式：       {'开启' if self.model.causal else '关闭'}")
+        print(f"未来扰动起始帧：    {stats['causality_t_cut']}")
+        print(f"历史输出最大差异：  {stats['causality_difference']:.8e}")
+        print(f"判定阈值：          {stats['causality_tolerance']:.1e}")
         if stats["is_causal"]:
             print("验证结果：固定 DOA 条件下，模型满足频域逐帧因果性。")
         else:
