@@ -724,7 +724,7 @@ class TFGCA(nn.Module):
         )
 
 
-class LocalGatedMixer(nn.Module):
+class LGM(nn.Module):
     """局部门控混合器（Local Gated Mixer，LGM），支持多种卷积消融配置。
 
     T-GConv 使用时间分组卷积；SwiGLU 旁路卷积，其他模式使用指定的频率或时频卷积。
@@ -927,7 +927,7 @@ class CoarseExtractionBlock(nn.Module):
             num_heads=num_heads,
             dropout=dropout,
         )
-        self.lgm = LocalGatedMixer(
+        self.lgm = LGM(
             hidden_dim=hidden_dim,
             ffn_multiplier=ffn_multiplier,
             temporal_kernel_size=temporal_kernel_size,

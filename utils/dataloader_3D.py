@@ -24,7 +24,7 @@ class LibriSpeechJoint3DDataset(data.Dataset):
     期望目录结构:
         split/noisy/000001.wav
         split/clean/000001.wav
-        split/train.csv or split/valid.csv
+        split/train.csv 或 split/valid.csv
 
     返回:
         noisy: [C, L]

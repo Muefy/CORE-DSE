@@ -10,7 +10,7 @@ CE 为粗提取器，FE 为精细增强器；所有模型的主类均为 `CORE`�
 | `models/SpatialNet_CORE.py` | SpatialNet | 基础版本：双分支 CE 后接 SpatialNet，FE 内不额外注入方向条件。 |
 | `models/EaBNet_CORE.py` | EaBNet | 使用 EaBNet 进行增强，支持 MIMO/MISO 输出、LSTM/CNN 波束形成头和因果控制。 |
 | `models/JNF_CORE_v1.py` | FT-JNF | 消融版本：支持分支关闭或旁路、独立分支宽度、多种编码与卷积、TF-GCA 模式及 FE 输入投影。 |
-| `models/SpatialNet_CORE_v3.py` | SpatialNet | 升级版本：在 FE 的每个 SpatialNetLayer 中额外融合方向条件；支持 TF-GCA/FiLM、LGM 开关及分支消融。 |
+| `models/SpatialNet_CORE_v3.py` | SpatialNet | 升级版本：在 FE 的每个 SpatialNetLayer 中额外融合方向条件；条件融合固定为 TF-GCA，支持 LGM 开关及分支消融。 |
 
 前三个基础版本固定使用 `T-GConv` 和球谐编码；CE 每分支默认通道数分别为 64、64、32。
 

@@ -344,7 +344,7 @@ class TFGCA(nn.Module):
         return main_feature + self.output_dropout(attention_output)
 
 
-class LocalGatedMixer(nn.Module):
+class LGM(nn.Module):
     """局部门控混合器（Local Gated Mixer，LGM）。
 
     固定使用 T-GConv 建模局部时间上下文，再执行门控混合。
@@ -500,7 +500,7 @@ class CoarseExtractionBlock(nn.Module):
             num_heads=num_heads,
             dropout=dropout,
         )
-        self.lgm = LocalGatedMixer(
+        self.lgm = LGM(
             hidden_dim=hidden_dim,
             ffn_multiplier=ffn_multiplier,
             temporal_kernel_size=temporal_kernel_size,

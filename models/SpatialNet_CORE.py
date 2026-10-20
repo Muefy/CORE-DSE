@@ -345,7 +345,7 @@ class TFGCA(nn.Module):
         return main_feature + self.output_dropout(attention_output)
 
 
-class LocalGatedMixer(nn.Module):
+class LGM(nn.Module):
     """局部门控混合器（Local Gated Mixer，LGM）。
 
     固定使用 T-GConv 建模局部时间上下文，再执行门控混合。
@@ -490,7 +490,7 @@ class CoarseExtractionBlock(nn.Module):
             num_heads=num_heads,
             dropout=dropout,
         )
-        self.lgm = LocalGatedMixer(
+        self.lgm = LGM(
             hidden_dim=hidden_dim,
             ffn_multiplier=ffn_multiplier,
             temporal_kernel_size=temporal_kernel_size,
@@ -606,7 +606,7 @@ class LinearGroup(nn.Module):
             init.uniform_(self.bias, -bound, bound)
 
     def forward(self, x: Tensor) -> Tensor:
-        """shape [..., group, feature]"""
+        """处理形状为 [..., group, feature] 的分组特征。"""
         x = torch.einsum("...gh,gkh->...gk", x, self.weight)
         if self.bias is not None:
             x = x + self.bias
@@ -766,7 +766,7 @@ class SpatialNetLayer(nn.Module):
         self.dropout_tconvffn = nn.Dropout(dropout[1])
 
     def forward(self, x: Tensor, att_mask: Optional[Tensor] = None) -> Tensor:
-        """x: [B, F, T, H] → [B, F, T, H]"""
+        """对 [B, F, T, H] 特征执行跨频带与时间建模。"""
         x = x + self._fconv(self.fconv1, x)
         x = x + self._full(x)
         x = x + self._fconv(self.fconv2, x)
@@ -791,42 +791,42 @@ class SpatialNetLayer(nn.Module):
     def _tconvffn(self, x: Tensor) -> Tensor:
         """对每个频点独立执行时间卷积前馈网络。"""
         B, F, T, H0 = x.shape
-        x = x.transpose(-1, -2)  # [B, F, H, T]
+        x = x.transpose(-1, -2)  # 特征形状：[B, F, H, T]
         x = x.reshape(B * F, H0, T)
         for m in self.tconvffn:
             x = m(x)
         x = x.reshape(B, F, H0, T)
-        x = x.transpose(-1, -2)  # [B, F, T, H]
+        x = x.transpose(-1, -2)  # 特征形状：[B, F, T, H]
         return self.dropout_tconvffn(x)
 
     def _fconv(self, ml: nn.ModuleList, x: Tensor) -> Tensor:
         """对每一帧独立执行局部频率卷积。"""
         B, F, T, H = x.shape
-        x = x.permute(0, 2, 3, 1)  # [B, T, H, F]
+        x = x.permute(0, 2, 3, 1)  # 特征形状：[B, T, H, F]
         x = x.reshape(B * T, H, F)
         for m in ml:
             x = m(x)
         x = x.reshape(B, T, H, F)
-        x = x.permute(0, 3, 1, 2)  # [B, F, T, H]
+        x = x.permute(0, 3, 1, 2)  # 特征形状：[B, F, T, H]
         return x
 
     def _full(self, x: Tensor) -> Tensor:
         """在压缩通道空间中执行全频带线性映射。"""
         B, F, T, H = x.shape
         x = self.norm_full(x)
-        x = x.permute(0, 2, 3, 1)  # [B, T, H, F]
+        x = x.permute(0, 2, 3, 1)  # 特征形状：[B, T, H, F]
         x = x.reshape(B * T, H, F)
-        x = self.squeeze(x)  # [B*T, H', F]
+        x = self.squeeze(x)  # 特征形状：[B*T, H', F]
         if self.dropout_full is not None:
             x = x.reshape(B, T, -1, F)
-            x = x.transpose(1, 3)  # [B, F, H', T]
+            x = x.transpose(1, 3)  # 特征形状：[B, F, H', T]
             x = self.dropout_full(x)
-            x = x.transpose(1, 3)  # [B, T, H', F]
+            x = x.transpose(1, 3)  # 特征形状：[B, T, H', F]
             x = x.reshape(B * T, -1, F)
-        x = self.full(x)  # [B*T, H', F]
-        x = self.unsqueeze(x)  # [B*T, H, F]
+        x = self.full(x)  # 特征形状：[B*T, H', F]
+        x = self.unsqueeze(x)  # 特征形状：[B*T, H, F]
         x = x.reshape(B, T, H, F)
-        x = x.permute(0, 3, 1, 2)  # [B, F, T, H]
+        x = x.permute(0, 3, 1, 2)  # 特征形状：[B, F, T, H]
         return x
 
     def extra_repr(self) -> str:
@@ -835,27 +835,24 @@ class SpatialNetLayer(nn.Module):
 
 
 class SpatialNet(nn.Module):
-    """
-    用作精细增强器（Fine Enhancer，FE）的 SpatialNet 频域主干。
+    """用作精细增强器 FE 的 SpatialNet 频域主干。
 
-    Dual-path architecture: cross-band (frequency-axis conv + full-band linear)
-    and narrow-band (time-axis MHSA + T-ConvFFN) blocks stacked repeatedly.
+    通过跨频带的频率卷积与全频带线性映射，以及窄带的时间注意力与卷积前馈建模。
 
-    Parameters:
-        input_dim: CE 双分支融合特征的输入通道数，默认 128。
-        num_freqs: Number of frequency bins (controls Full-band LinearGroup weight
-            shape). Defaults to 257, matching a 512-point STFT.
-        num_layers: Number of SpatialNetLayer blocks.
-        dim_hidden: Hidden embedding dimension.
-        dim_ffn: T-ConvFFN intermediate dimension.
-        dim_squeeze: Full-band compression dimension.
-        num_heads: MHSA attention heads.
-        dropout: (mhsa, tconvffn, full_freq) dropout rates.
-        kernel_size: (freq_conv_kernel, time_conv_kernel).
-        conv_groups: (freq_conv_groups, time_conv_groups).
-        padding: Conv padding mode.
-        full_share: Layer index from which Full-band LinearGroup is shared.
-        encoder_kernel_size: Kernel size of the input Conv1d encoder.
+    参数:
+        input_dim: 输入融合特征的通道数。
+        num_freqs: 频点数，决定全频带线性映射的权重尺寸；默认 257，对应 512 点 STFT。
+        num_layers: SpatialNetLayer 的堆叠层数。
+        dim_hidden: 隐藏特征维度。
+        dim_ffn: 时间卷积前馈网络的中间维度。
+        dim_squeeze: 全频带映射前的压缩维度。
+        num_heads: 时间多头自注意力的头数。
+        dropout: 时间注意力、时间卷积前馈和全频带映射的丢弃概率。
+        kernel_size: 频率卷积与时间卷积的核大小。
+        conv_groups: 频率卷积与时间卷积的分组数。
+        padding: 卷积填充方式。
+        full_share: 超过该层编号后共享全频带线性映射参数。
+        encoder_kernel_size: 输入时间卷积编码器的核大小。
     """
 
     def __init__(
@@ -939,23 +936,23 @@ class SpatialNet(nn.Module):
         return n_batch, n_freq, n_times
 
     def _predict_real_output(self, features: torch.Tensor) -> torch.Tensor:
-        """features [B, C, F, T] → real output [B, 2, F, T]."""
+        """将 [B, C, F, T] 融合特征映射为 [B, 2, F, T] 实部与虚部。"""
         n_batch, n_freq, n_times = self._validate_feature_input(features)
         n_channel = features.shape[1]
 
-        # [B, C, F, T] → [B, F, T, C] → [B*F, T, C] → [B*F, C, T]
+        # 特征形状：[B, C, F, T] → [B, F, T, C] → [B*F, T, C] → [B*F, C, T]
         x = features.permute(0, 2, 3, 1).reshape(n_batch * n_freq, n_times, n_channel)
-        x = x.permute(0, 2, 1)  # [B*F, C, T]
-        x = self.encoder(x)  # [B*F, H, T]
-        x = x.permute(0, 2, 1)  # [B*F, T, H]
-        x = x.reshape(n_batch, n_freq, n_times, self.dim_hidden)  # [B, F, T, H]
+        x = x.permute(0, 2, 1)  # 特征形状：[B*F, C, T]
+        x = self.encoder(x)  # 特征形状：[B*F, H, T]
+        x = x.permute(0, 2, 1)  # 特征形状：[B*F, T, H]
+        x = x.reshape(n_batch, n_freq, n_times, self.dim_hidden)  # 特征形状：[B, F, T, H]
 
         for m in self.layers:
             x = m(x)
 
-        # [B, F, T, H] → Linear → [B, F, T, 2] → [B, 2, F, T]
+        # 特征形状：[B, F, T, H] → Linear → [B, F, T, 2] → [B, 2, F, T]
         x = self.decoder(x)
-        x = x.permute(0, 3, 1, 2)  # [B, 2, F, T]
+        x = x.permute(0, 3, 1, 2)  # 特征形状：[B, 2, F, T]
         return x
 
     def forward(

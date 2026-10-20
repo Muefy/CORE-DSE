@@ -31,12 +31,12 @@ def dnsmos_metric(model, audio, fs=16000):
     """
     计算 DNSMOS 指标（深度学习 MOS 预测模型）
 
-    Args:
+    参数:
         model (torch.nn.Module): DNSMOS 模型
         audio (np.ndarray): 单通道音频信号 (time,)
         fs (int): 输入音频的采样率
 
-    Returns:
+    返回:
         dnsmos_score (dict): 一个字典，包含 DNSMOS 输出的各类分数，例如
             OVRL_raw, SIG_raw, BAK_raw, OVRL, SIG, BAK, P808_MOS
     """
@@ -129,11 +129,11 @@ def main(args):
 def process_one_pair(data_pair, model=None):
     """
     处理单个音频文件，计算 DNSMOS 分数
-    Args:
+    参数:
         data_pair (tuple): (uid, 音频路径)
         model: DNSMOS 模型
-    Returns:
-        uid, scores (dict)
+    返回:
+        uid: 样本标识；scores: 指标分数字典。
     """
     uid, inf_path = data_pair
 
