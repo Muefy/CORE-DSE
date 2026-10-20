@@ -1,4 +1,4 @@
-# 本次修改：模型名称统一为 CORE，分支通道参数使用 ce_hidden_dim。
+# 本次修改：固定 T-GConv 与球谐 DOA 编码，不再配置模式选择参数。
 exp_info: 
   "数据集：Joint_Task_Normal；模型：CORE；主干：JNF。"
 
@@ -11,7 +11,6 @@ network_config:
   num_heads: 4
   ffn_multiplier: 1
   temporal_kernel_size: 5
-  conv_mode: T-GConv
   conv_groups: 16
 
 Data:
