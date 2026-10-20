@@ -4,7 +4,7 @@
 MIMO/MISO 与 C-BF/R-BF 组合的 EaBNet 主干。CE 时间卷积支持可选
 因果填充且默认启用，复杂度统计同时验证固定 DOA 下的频域逐帧因果性。
 """
-# 本次修改：固定 T-GConv 与球谐 DOA 编码，移除模式选择及频率卷积参数。
+# 本次修改：固定 T-GConv 与球谐 DOA 编码，移除模式选择、频率卷积参数及旧配置兼容入口。
 
 import copy
 import math
@@ -1201,8 +1201,6 @@ class CORE(nn.Module):
         bf_type: EaBNet 波束形成头，可选 "lstm" 或 "cnn"。
         causal: 是否对两个 CE 分支的时间卷积使用左侧因果填充。
 
-        legacy_config: 仅用于兼容历史配置中的分支通道参数。
-
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
         target_dirs: [B] 方位角或 [B, 2] 方位角与俯仰角，单位为度。
@@ -1227,16 +1225,8 @@ class CORE(nn.Module):
         output_mode: str = "mimo",
         bf_type: str = "lstm",
         causal: bool = True,
-        **legacy_config,
     ):
         super().__init__()
-        if legacy_config:
-            if set(legacy_config) != {"dix_hidden_dim"}:
-                raise TypeError(f"不支持的历史模型参数：{sorted(legacy_config)}")
-            legacy_hidden_dim = legacy_config["dix_hidden_dim"]
-            if ce_hidden_dim != 32 and ce_hidden_dim != legacy_hidden_dim:
-                raise TypeError("ce_hidden_dim 与历史通道参数不一致")
-            ce_hidden_dim = legacy_hidden_dim
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
         if stft_shift <= 0:
