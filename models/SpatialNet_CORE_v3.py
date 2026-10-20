@@ -1,7 +1,4 @@
-"""MoDiXNet-SpatialNet v3：支持逐 SpatialNetLayer 条件注入。
-
-当前版本在双分支前端保持不变的基础上，为每个 SpatialNetLayer 增加独立 DiXBlock。
-"""
+"""实现双分支粗提取与 SpatialNet 逐层方向条件融合的 CORE-DSE 模型。"""
 
 import copy
 import math
@@ -30,7 +27,7 @@ CONDITION_FUSION_TYPES = (
     "tf_gca",
     "film",
 )
-CE_SWIGLU_CONV_MODES = (
+LGM_CONV_MODES = (
     "SwiGLU",
     "T-GConv",
     "F-GConv",
@@ -299,7 +296,7 @@ class _SphericalHarmonicEncoder(nn.Module):
 
 
 class ConditionEncoder(nn.Module):
-    """将原始 DOA 转换为供 DiX Module 使用的多类型条件特征。
+    """将原始 DOA 编码为可供 CE 与 FE 使用的方向条件特征。
 
     参数:
         encoding_type: 条件编码类型，支持 one-hot、复指数、Fourier 和球谐。
@@ -382,7 +379,7 @@ class FiLM(nn.Module):
         self.shift_projection = nn.Linear(condition_dim, hidden_dim)
         self.dropout = nn.Dropout(dropout)
 
-        # 恒等初始化避免新条件层在训练开始时破坏主特征。
+        # 恒等初始化使条件调制的初始输出与输入一致。
         nn.init.zeros_(self.scale_projection.weight)
         nn.init.zeros_(self.scale_projection.bias)
         nn.init.zeros_(self.shift_projection.weight)
@@ -412,9 +409,9 @@ class FiLM(nn.Module):
 
 
 class TFGCA(nn.Module):
-    """支持三种 Q/K/V 计算方式的时频点级门控交叉注意力（TF-GCA）。
+    """支持四种 Q/K/V 计算模式的时频门控交叉注意力（TF-GCA）。
 
-    TF-GCA 的全称为 Time-Frequency Bin-Wise Gated Cross-Attention。
+    TF-GCA 的全称为 Time-Frequency Gated Cross-Attention（时频门控交叉注意力）。
 
     ``standard_folded`` 和 ``standard_explicit`` 均使用主特征作为 Query、
     方向条件作为 Key/Value；``swapped_explicit`` 和 ``swapped_folded``
@@ -808,8 +805,10 @@ class TFGCA(nn.Module):
         )
 
 
-class CESwiGLU(nn.Module):
-    """卷积增强的 Swish 门控线性单元（Convolution-Enhanced SwiGLU）。
+class LocalGatedMixer(nn.Module):
+    """局部门控混合器（Local Gated Mixer，LGM），支持多种卷积消融配置。
+
+    T-GConv 使用时间分组卷积；SwiGLU 旁路卷积，其他模式使用指定的频率或时频卷积。
 
     参数:
         hidden_dim: 输入和输出特征通道数 C。
@@ -840,9 +839,9 @@ class CESwiGLU(nn.Module):
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
         if ffn_multiplier <= 0:
             raise ValueError(f"ffn_multiplier 必须为正数，当前为 {ffn_multiplier}")
-        if conv_mode not in CE_SWIGLU_CONV_MODES:
+        if conv_mode not in LGM_CONV_MODES:
             raise ValueError(
-                f"conv_mode 必须是 {CE_SWIGLU_CONV_MODES} 之一，"
+                f"conv_mode 必须是 {LGM_CONV_MODES} 之一，"
                 f"当前为 {conv_mode!r}"
             )
         if not 0.0 <= dropout <= 1.0:
@@ -972,8 +971,8 @@ class CESwiGLU(nn.Module):
         )
 
 
-class DiXBlock(nn.Module):
-    """由可选条件融合和 CE-SwiGLU 组成的即插即用 DiX Block。
+class ConditionFusionBlock(nn.Module):
+    """执行方向条件融合与可选 LGM 混合，可用于 CE 分支或 FE 内部。
 
     参数:
         hidden_dim: 主特征通道数，对应输入 [B, C, F, T] 中的 C。
@@ -981,13 +980,13 @@ class DiXBlock(nn.Module):
         condition_fusion_type: 条件融合类型，可选 tf_gca 或 film。
         tf_gca_mode: TF-GCA 的 Q/K/V 计算模式。
         num_heads: TF-GCA 的注意力头数。
-        use_ce_swiglu: 是否在条件融合后启用 CE-SwiGLU。
-        ffn_multiplier: CE-SwiGLU 的内部通道扩张倍数。
+        use_lgm: 是否在条件融合后启用 LGM。
+        ffn_multiplier: LGM 的内部通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
-        conv_mode: CE-SwiGLU 卷积模式，默认使用 T-GConv。
+        conv_mode: LGM 卷积模式，默认使用 T-GConv。
         conv_groups: 分组卷积组数；为 None 时自动采用深度卷积。
-        dropout: 条件融合层与 CE-SwiGLU 共享的丢弃概率。
+        dropout: 条件融合层与 LGM 共享的丢弃概率。
 
     输入:
         main_feature: [B, hidden_dim, F, T] 主特征。
@@ -1001,7 +1000,7 @@ class DiXBlock(nn.Module):
         condition_fusion_type: str = "tf_gca",
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
-        use_ce_swiglu: bool = True,
+        use_lgm: bool = True,
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
@@ -1015,11 +1014,11 @@ class DiXBlock(nn.Module):
                 f"condition_fusion_type 必须是 {CONDITION_FUSION_TYPES} 之一，"
                 f"当前为 {condition_fusion_type!r}"
             )
-        if not isinstance(use_ce_swiglu, bool):
-            raise TypeError("use_ce_swiglu 必须是 bool")
+        if not isinstance(use_lgm, bool):
+            raise TypeError("use_lgm 必须是 bool")
 
         self.condition_fusion_type = condition_fusion_type
-        self.use_ce_swiglu = use_ce_swiglu
+        self.use_lgm = use_lgm
         self.tf_gca = (
             TFGCA(
                 hidden_dim=hidden_dim,
@@ -1040,8 +1039,8 @@ class DiXBlock(nn.Module):
             if condition_fusion_type == "film"
             else None
         )
-        self.ce_swiglu = (
-            CESwiGLU(
+        self.lgm = (
+            LocalGatedMixer(
                 hidden_dim=hidden_dim,
                 ffn_multiplier=ffn_multiplier,
                 temporal_kernel_size=temporal_kernel_size,
@@ -1050,7 +1049,7 @@ class DiXBlock(nn.Module):
                 conv_groups=conv_groups,
                 dropout=dropout,
             )
-            if use_ce_swiglu
+            if use_lgm
             else None
         )
 
@@ -1059,31 +1058,31 @@ class DiXBlock(nn.Module):
         main_feature: torch.Tensor,
         condition_feature: torch.Tensor,
     ) -> torch.Tensor:
-        """依次执行所选条件融合和可选的卷积增强 SwiGLU。"""
+        """依次执行所选条件融合和可选的局部门控混合器 LGM。"""
         if self.tf_gca is not None:
             x = self.tf_gca(main_feature, condition_feature)
         else:
             x = self.film(main_feature, condition_feature)
-        return self.ce_swiglu(x) if self.ce_swiglu is not None else x
+        return self.lgm(x) if self.lgm is not None else x
 
 
-class DiXModule(nn.Module):
-    """将已编码方向条件注入多个独立 DiX Block。
+class CoarseExtractorBranch(nn.Module):
+    """粗提取器 CE 的频谱或空间分支，可堆叠多个方向融合块。
 
     参数:
         hidden_dim: 主特征通道数，对应输入 [B, C, F, T] 中的 C。
         condition_dim: 已编码方向条件的特征维度。
-        num_blocks: 顺序堆叠的 DiX Block 数量。
-        condition_fusion_type: 每个 DiX Block 使用的条件融合类型。
-        tf_gca_mode: 每个 DiX Block 使用的 TF-GCA 计算模式。
-        num_heads: 每个 DiX Block 中 TF-GCA 的注意力头数。
-        use_ce_swiglu: 是否在每个 DiX Block 中启用 CE-SwiGLU。
-        ffn_multiplier: 每个 CE-SwiGLU 的隐藏通道扩张倍数。
+        num_blocks: 顺序堆叠的方向融合块数量。
+        condition_fusion_type: 每个方向融合块使用的条件融合类型。
+        tf_gca_mode: 每个方向融合块使用的 TF-GCA 计算模式。
+        num_heads: 每个方向融合块中 TF-GCA 的注意力头数。
+        use_lgm: 是否在每个方向融合块中启用 LGM。
+        ffn_multiplier: 每个 LGM 的隐藏通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
-        conv_mode: CE-SwiGLU 的卷积模式。
+        conv_mode: LGM 的卷积模式。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
-        dropout: 所有 DiX Block 共享的丢弃概率配置。
+        dropout: 所有方向融合块共享的丢弃概率配置。
 
     输入:
         main_feature: [B, hidden_dim, F, T] 主特征。
@@ -1098,7 +1097,7 @@ class DiXModule(nn.Module):
         condition_fusion_type: str = "tf_gca",
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
-        use_ce_swiglu: bool = True,
+        use_lgm: bool = True,
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
@@ -1117,17 +1116,17 @@ class DiXModule(nn.Module):
         self.num_blocks = num_blocks
         self.condition_fusion_type = condition_fusion_type
         self.tf_gca_mode = tf_gca_mode
-        self.use_ce_swiglu = use_ce_swiglu
+        self.use_lgm = use_lgm
         self.output_dim = hidden_dim
         self.blocks = nn.ModuleList(
             [
-                DiXBlock(
+                ConditionFusionBlock(
                     hidden_dim=hidden_dim,
                     condition_dim=condition_dim,
                     condition_fusion_type=condition_fusion_type,
                     tf_gca_mode=tf_gca_mode,
                     num_heads=num_heads,
-                    use_ce_swiglu=use_ce_swiglu,
+                    use_lgm=use_lgm,
                     ffn_multiplier=ffn_multiplier,
                     temporal_kernel_size=temporal_kernel_size,
                     frequency_kernel_size=frequency_kernel_size,
@@ -1144,20 +1143,20 @@ class DiXModule(nn.Module):
         main_feature: torch.Tensor,
         condition_feature: torch.Tensor,
     ) -> torch.Tensor:
-        """将同一条件特征依次注入全部 DiX Block。"""
+        """将同一条件特征依次注入全部方向融合块。"""
         x = main_feature
         for block in self.blocks:
             x = block(x, condition_feature)
         return x
 
     def extra_repr(self) -> str:
-        """返回 DiX Module 的主要堆叠配置。"""
+        """返回 CE 分支的主要堆叠配置。"""
         return (
             f"hidden_dim={self.hidden_dim}, num_blocks={self.num_blocks}, "
             f"condition_dim={self.condition_dim}, "
             f"condition_fusion_type={self.condition_fusion_type!r}, "
             f"tf_gca_mode={self.tf_gca_mode!r}, "
-            f"use_ce_swiglu={self.use_ce_swiglu}"
+            f"use_lgm={self.use_lgm}"
         )
 
 
@@ -1235,13 +1234,8 @@ class GroupNorm(nn.GroupNorm):
         return o
 
 
-# ============================================================
-# SpatialNet core layer
-# 当前版本固定使用默认 LN/GN 组合，不保留归一化消融实现。
-# ============================================================
-
 class SpatialNetLayer(nn.Module):
-    """Cross-band (frequency) + narrow-band (time) dual-path block."""
+    """结合跨频带与时间建模，并可在层输入处融合方向条件。"""
 
     def __init__(
         self,
@@ -1255,16 +1249,16 @@ class SpatialNetLayer(nn.Module):
         conv_groups: Tuple[int, int] = (8, 8),
         padding: str = "zeros",
         full: nn.Module = None,
-        dix_block: nn.Module | None = None,
+        condition_fusion_block: nn.Module | None = None,
     ) -> None:
         super().__init__()
-        self.dix_block = dix_block
+        self.condition_fusion_block = condition_fusion_block
         f_conv_groups = conv_groups[0]
         t_conv_groups = conv_groups[1]
         f_kernel_size = kernel_size[0]
         t_kernel_size = kernel_size[1]
 
-        # cross-band block: frequency-convolutional module
+        # 跨频带分组卷积。
         self.fconv1 = nn.ModuleList([
             LayerNorm(normalized_shape=dim_hidden, seq_last=True),
             nn.Conv1d(
@@ -1278,7 +1272,7 @@ class SpatialNetLayer(nn.Module):
             nn.PReLU(dim_hidden),
         ])
 
-        # full-band linear module
+        # 全频带线性映射。
         self.norm_full = LayerNorm(normalized_shape=dim_hidden, seq_last=False)
         self.full_share = full is not None
         self.squeeze = nn.Sequential(
@@ -1309,7 +1303,7 @@ class SpatialNetLayer(nn.Module):
             nn.PReLU(dim_hidden),
         ])
 
-        # narrow-band block: MHSA + T-ConvFFN
+        # 逐频点执行时间注意力与卷积前馈。
         self.norm_mhsa = LayerNorm(normalized_shape=dim_hidden, seq_last=False)
         self.mhsa = MultiheadAttention(
             embed_dim=dim_hidden, num_heads=num_heads, batch_first=True
@@ -1359,12 +1353,12 @@ class SpatialNetLayer(nn.Module):
         att_mask: Optional[Tensor] = None,
         condition_feature: Optional[Tensor] = None,
     ) -> Tensor:
-        """执行前置 DiX 条件注入及原有 [B, F, T, H] 双路径运算。"""
-        if self.dix_block is not None:
+        """先融合方向条件，再执行 [B, F, T, H] 特征的跨频带与时间建模。"""
+        if self.condition_fusion_block is not None:
             if condition_feature is None:
-                raise ValueError("启用 SpatialNetLayer DiXBlock 时必须提供 condition_feature")
+                raise ValueError("启用 SpatialNetLayer ConditionFusionBlock 时必须提供 condition_feature")
             x = x.permute(0, 3, 1, 2).contiguous()
-            x = self.dix_block(x, condition_feature)
+            x = self.condition_fusion_block(x, condition_feature)
             x = x.permute(0, 2, 3, 1).contiguous()
         x = x + self._fconv(self.fconv1, x)
         x = x + self._full(x)
@@ -1432,13 +1426,9 @@ class SpatialNetLayer(nn.Module):
         """指示当前层是否共享全频带线性参数。"""
         return (
             f"full_share={self.full_share}, "
-            f"dix_block={self.dix_block is not None}"
+            f"condition_fusion_block={self.condition_fusion_block is not None}"
         )
 
-
-# ============================================================
-# SpatialNet 复频谱映射主干
-# ============================================================
 
 class SpatialNet(nn.Module):
     """
@@ -1448,7 +1438,7 @@ class SpatialNet(nn.Module):
     and narrow-band (time-axis MHSA + T-ConvFFN) blocks stacked repeatedly.
 
     Parameters:
-        input_dim: DiX 双分支融合特征的输入通道数，默认 128。
+        input_dim: CE 双分支融合特征的输入通道数，默认 128。
         num_freqs: Number of frequency bins (controls Full-band LinearGroup weight
             shape). Defaults to 257, matching a 512-point STFT.
         num_layers: Number of SpatialNetLayer blocks.
@@ -1462,10 +1452,10 @@ class SpatialNet(nn.Module):
         padding: Conv padding mode.
         full_share: Layer index from which Full-band LinearGroup is shared.
         encoder_kernel_size: Kernel size of the input Conv1d encoder.
-        condition_dim: DOA 条件特征维度；为 None 时不启用逐层 DiXBlock。
-        condition_fusion_type: 逐层 DiXBlock 的条件融合类型。
-        tf_gca_mode: 逐层 DiXBlock 使用的 TF-GCA 模式。
-        use_ce_swiglu: 是否在逐层 DiXBlock 中启用 CE-SwiGLU。
+        condition_dim: DOA 条件特征维度；为 None 时不启用逐层 ConditionFusionBlock。
+        condition_fusion_type: 逐层 ConditionFusionBlock 的条件融合类型。
+        tf_gca_mode: 逐层 ConditionFusionBlock 使用的 TF-GCA 模式。
+        use_lgm: 是否在逐层 ConditionFusionBlock 中启用 LGM。
     """
 
     def __init__(
@@ -1486,14 +1476,14 @@ class SpatialNet(nn.Module):
         condition_dim: int | None = None,
         condition_fusion_type: str = "tf_gca",
         tf_gca_mode: str = "standard_folded",
-        dix_num_heads: int = 4,
-        use_ce_swiglu: bool = True,
-        dix_ffn_multiplier: int = 1,
-        dix_temporal_kernel_size: int = 5,
-        dix_frequency_kernel_size: int = 3,
-        dix_conv_mode: str = "T-GConv",
-        dix_conv_groups: int | None = 16,
-        dix_dropout: float = 0.0,
+        fusion_num_heads: int = 4,
+        use_lgm: bool = True,
+        fusion_ffn_multiplier: int = 1,
+        fusion_temporal_kernel_size: int = 5,
+        fusion_frequency_kernel_size: int = 3,
+        fusion_conv_mode: str = "T-GConv",
+        fusion_conv_groups: int | None = 16,
+        fusion_dropout: float = 0.0,
     ):
         super().__init__()
 
@@ -1514,7 +1504,7 @@ class SpatialNet(nn.Module):
         self.dim_hidden = dim_hidden
         self.condition_dim = condition_dim
 
-        # Encoder: 1D conv along time axis, each freq bin independently.
+        # 各频点独立执行时间卷积编码。
         self.encoder = nn.Conv1d(
             in_channels=input_dim,
             out_channels=dim_hidden,
@@ -1523,25 +1513,24 @@ class SpatialNet(nn.Module):
             padding="same",
         )
 
-        # Stack SpatialNetLayer blocks.
         full = None
         layers = []
         for l in range(num_layers):
-            dix_block = None
+            condition_fusion_block = None
             if condition_dim is not None:
-                dix_block = DiXBlock(
+                condition_fusion_block = ConditionFusionBlock(
                     hidden_dim=dim_hidden,
                     condition_dim=condition_dim,
                     condition_fusion_type=condition_fusion_type,
                     tf_gca_mode=tf_gca_mode,
-                    num_heads=dix_num_heads,
-                    use_ce_swiglu=use_ce_swiglu,
-                    ffn_multiplier=dix_ffn_multiplier,
-                    temporal_kernel_size=dix_temporal_kernel_size,
-                    frequency_kernel_size=dix_frequency_kernel_size,
-                    conv_mode=dix_conv_mode,
-                    conv_groups=dix_conv_groups,
-                    dropout=dix_dropout,
+                    num_heads=fusion_num_heads,
+                    use_lgm=use_lgm,
+                    ffn_multiplier=fusion_ffn_multiplier,
+                    temporal_kernel_size=fusion_temporal_kernel_size,
+                    frequency_kernel_size=fusion_frequency_kernel_size,
+                    conv_mode=fusion_conv_mode,
+                    conv_groups=fusion_conv_groups,
+                    dropout=fusion_dropout,
                 )
             layer = SpatialNetLayer(
                 dim_hidden=dim_hidden,
@@ -1554,13 +1543,13 @@ class SpatialNet(nn.Module):
                 conv_groups=conv_groups,
                 padding=padding,
                 full=full if l > full_share else None,
-                dix_block=dix_block,
+                condition_fusion_block=condition_fusion_block,
             )
             full = layer.full
             layers.append(layer)
         self.layers = nn.ModuleList(layers)
 
-        # Decoder: hidden → 2 (real, imag).
+        # 输出参考通道复频谱的实部与虚部。
         self.decoder = nn.Linear(in_features=dim_hidden, out_features=2)
 
     def _validate_feature_input(
@@ -1589,7 +1578,7 @@ class SpatialNet(nn.Module):
         n_batch, n_freq, n_times = self._validate_feature_input(features)
         if self.condition_dim is not None:
             if condition_feature is None:
-                raise ValueError("启用 SpatialNetLayer DiXBlock 时必须提供 condition_feature")
+                raise ValueError("启用 SpatialNetLayer ConditionFusionBlock 时必须提供 condition_feature")
             if (
                 condition_feature.ndim != 2
                 or condition_feature.shape[0] != n_batch
@@ -1627,14 +1616,45 @@ class SpatialNet(nn.Module):
         return torch.complex(real_output[:, 0, ...], real_output[:, 1, ...])
 
 
-class MoDiXNet(nn.Module):
-    """组装可选频谱/IPD分支、DiX Module 与 SpatialNet 的 MoDiX-Net。
+class CORE(nn.Module):
+    """以可选双分支 CE 和逐层融合方向条件的 SpatialNet FE 执行目标语音提取。
+
+    参数:
+        stft_length: STFT 窗长和 FFT 点数。
+        stft_shift: STFT 帧移。
+        sample_rate: 输入波形采样率，用于复指数 DOA 编码。
+        n_channels: 输入麦克风通道数。
+        use_spectral_branch: 是否启用频谱分支。
+        spectral_num_blocks: 频谱分支的方向融合块数量；为 0 时输出
+            原始特征。
+        spectral_ce_hidden_dim: CE 频谱分支的特征通道数。
+        use_ipd_branch: 是否启用 IPD 分支。
+        ipd_num_blocks: IPD 分支的方向融合块数量；为 0 时输出原始特征。
+        ipd_ce_hidden_dim: CE 空间分支的特征通道数。
+        encoding_type: DOA 条件编码类型，可选 one_hot、complex_exp、
+            fourier、spherical_harmonic。
+        one_hot_num_classes: one-hot 编码的方向类别数。
+        fourier_order: Fourier 编码采用的最高展开阶数。
+        spherical_order: 球谐编码阶数。
+        condition_fusion_type: 方向融合块的条件融合类型，可选 tf_gca
+            或 film；默认使用 tf_gca。
+        tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
+            standard_explicit、swapped_explicit、swapped_folded。
+        num_heads: SpatialNet MHSA 与各方向融合块的注意力头数。
+        use_lgm: 是否在条件融合后启用 LGM。
+        ffn_multiplier: LGM 的内部通道扩张倍数，CE 与 FE 共享。
+        conv_mode: LGM 卷积模式，CE 与 FE 共享。
+        conv_groups: 分组卷积组数；为 None 时采用深度卷积。
+        temporal_kernel_size: 时间轴卷积核大小。
+        frequency_kernel_size: 频率轴卷积核大小。
+        dropout: CE 与 FE 中方向融合层和 LGM 的丢弃概率。
+        fe_projection_dim: FE 输入投影维度；为 None 时不使用投影。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
         target_dirs: 单位为度；球谐编码支持 [B] 方位角或 [B, 2] 方位角与
-            俯仰角，其他编码仅支持 [B] 水平面方位角。启用任一 DiX 或同时
-            旁路频谱/IPD分支时必须提供；当前 SpatialNetLayer DiX 始终启用。
+            仰角，其他编码仅支持 [B] 水平面方位角。FE 各层均需方向条件，
+            因此不可为 None。
 
     输出:
         [B, samples] 参考通道上的增强波形。
@@ -1648,10 +1668,10 @@ class MoDiXNet(nn.Module):
         n_channels: int = 6,
         use_spectral_branch: bool = True,
         spectral_num_blocks: int = 1,
-        spectral_dix_hidden_dim: int = 64,
+        spectral_ce_hidden_dim: int = 64,
         use_ipd_branch: bool = True,
         ipd_num_blocks: int = 1,
-        ipd_dix_hidden_dim: int = 64,
+        ipd_ce_hidden_dim: int = 64,
         encoding_type: str = "spherical_harmonic",
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
@@ -1659,48 +1679,16 @@ class MoDiXNet(nn.Module):
         condition_fusion_type: str = "tf_gca",
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
-        use_ce_swiglu: bool = True,
+        use_lgm: bool = True,
         ffn_multiplier: int = 1,
         conv_mode: str = "T-GConv",
         conv_groups: int | None = 16,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         dropout: float = 0.0,
-        backbone_projection_dim: int | None = None,
+        fe_projection_dim: int | None = None,
     ):
-        """初始化可配置的 MoDiX-Net。
-
-        参数:
-            stft_length: STFT 窗长和 FFT 点数。
-            stft_shift: STFT 帧移。
-            sample_rate: 输入波形采样率，用于复指数 DOA 编码。
-            n_channels: 输入麦克风通道数。
-            use_spectral_branch: 是否启用频谱分支。
-            spectral_num_blocks: 频谱分支的 DiX Block 数量；为 0 时输出
-                原始特征。
-            spectral_dix_hidden_dim: 频谱 DiX 分支的特征通道数。
-            use_ipd_branch: 是否启用 IPD 分支。
-            ipd_num_blocks: IPD 分支的 DiX Block 数量；为 0 时输出原始特征。
-            ipd_dix_hidden_dim: IPD DiX 分支的特征通道数。
-            encoding_type: DOA 条件编码类型，可选 one_hot、complex_exp、
-                fourier、spherical_harmonic。
-            one_hot_num_classes: one-hot 编码的方向类别数。
-            fourier_order: Fourier 编码采用的最高展开阶数。
-            spherical_order: 球谐编码阶数。
-            condition_fusion_type: DiX Block 的条件融合类型，可选 tf_gca
-                或 film；默认使用 film。
-            tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
-                standard_explicit、swapped_explicit、swapped_folded。
-            num_heads: SpatialNet MHSA 与各 DiX Block 的注意力头数。
-            use_ce_swiglu: 是否在条件融合后启用 CE-SwiGLU。
-            ffn_multiplier: CE-SwiGLU 的内部通道扩张倍数，前端与主干共享。
-            conv_mode: CE-SwiGLU 卷积模式，前端与主干共享。
-            conv_groups: 分组卷积组数；为 None 时采用深度卷积。
-            temporal_kernel_size: 时间轴卷积核大小。
-            frequency_kernel_size: 频率轴卷积核大小。
-            dropout: 前端与主干 DiXBlock 中条件融合层和 CE-SwiGLU 的丢弃概率。
-            backbone_projection_dim: 主干输入投影维度；为 None 时不使用投影。
-        """
+        """初始化模型的分支、方向条件和精细增强器。"""
         super().__init__()
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
@@ -1726,8 +1714,8 @@ class MoDiXNet(nn.Module):
                 f"当前为 {tf_gca_mode!r}"
             )
         hidden_dims = {
-            "spectral_dix_hidden_dim": spectral_dix_hidden_dim,
-            "ipd_dix_hidden_dim": ipd_dix_hidden_dim,
+            "spectral_ce_hidden_dim": spectral_ce_hidden_dim,
+            "ipd_ce_hidden_dim": ipd_ce_hidden_dim,
         }
         for name, hidden_dim in hidden_dims.items():
             if (
@@ -1751,27 +1739,27 @@ class MoDiXNet(nn.Module):
             raise TypeError("use_spectral_branch 必须是 bool")
         if not isinstance(use_ipd_branch, bool):
             raise TypeError("use_ipd_branch 必须是 bool")
-        if not isinstance(use_ce_swiglu, bool):
-            raise TypeError("use_ce_swiglu 必须是 bool")
+        if not isinstance(use_lgm, bool):
+            raise TypeError("use_lgm 必须是 bool")
         if not use_spectral_branch and not use_ipd_branch:
             raise ValueError("频谱分支和 IPD 分支不能同时关闭")
-        if backbone_projection_dim is not None:
+        if fe_projection_dim is not None:
             if (
-                not isinstance(backbone_projection_dim, int)
-                or isinstance(backbone_projection_dim, bool)
-                or backbone_projection_dim <= 0
+                not isinstance(fe_projection_dim, int)
+                or isinstance(fe_projection_dim, bool)
+                or fe_projection_dim <= 0
             ):
                 raise ValueError(
-                    "backbone_projection_dim 必须为正整数或 None，"
-                    f"当前为 {backbone_projection_dim}"
+                    "fe_projection_dim 必须为正整数或 None，"
+                    f"当前为 {fe_projection_dim}"
                 )
 
         self.stft_length = stft_length
         self.stft_shift = stft_shift
         self.n_channels = n_channels
         self.sample_rate = sample_rate
-        self.spectral_dix_hidden_dim = spectral_dix_hidden_dim
-        self.ipd_dix_hidden_dim = ipd_dix_hidden_dim
+        self.spectral_ce_hidden_dim = spectral_ce_hidden_dim
+        self.ipd_ce_hidden_dim = ipd_ce_hidden_dim
         self.spectral_num_blocks = spectral_num_blocks
         self.ipd_num_blocks = ipd_num_blocks
         self.use_spectral_branch = use_spectral_branch
@@ -1782,11 +1770,11 @@ class MoDiXNet(nn.Module):
             and use_ipd_branch
             and ipd_num_blocks == 0
         )
-        self.backbone_projection_dim = backbone_projection_dim
+        self.fe_projection_dim = fe_projection_dim
         self.encoding_type = encoding_type
         self.condition_fusion_type = condition_fusion_type
         self.tf_gca_mode = tf_gca_mode
-        self.use_ce_swiglu = use_ce_swiglu
+        self.use_lgm = use_lgm
         self.conv_mode = conv_mode
 
         self.register_buffer(
@@ -1821,7 +1809,7 @@ class MoDiXNet(nn.Module):
             "condition_fusion_type": condition_fusion_type,
             "tf_gca_mode": tf_gca_mode,
             "num_heads": num_heads,
-            "use_ce_swiglu": use_ce_swiglu,
+            "use_lgm": use_lgm,
             "ffn_multiplier": ffn_multiplier,
             "temporal_kernel_size": temporal_kernel_size,
             "frequency_kernel_size": frequency_kernel_size,
@@ -1830,76 +1818,106 @@ class MoDiXNet(nn.Module):
             "dropout": dropout,
         }
 
-        # DiX 消融时不创建无效投影和分支参数，原始特征直接参与拼接。
+        # 分支旁路时直接拼接原始特征，不创建投影和融合参数。
         self.spectral_feature_projection = None
-        self.signal_dix_module = None
+        self.spectral_ce_branch = None
         if use_spectral_branch and spectral_num_blocks > 0:
             self.spectral_feature_projection = nn.Conv2d(
                 input_feature_dim,
-                spectral_dix_hidden_dim,
+                spectral_ce_hidden_dim,
                 kernel_size=1,
             )
-            self.signal_dix_module = DiXModule(
-                hidden_dim=spectral_dix_hidden_dim,
+            self.spectral_ce_branch = CoarseExtractorBranch(
+                hidden_dim=spectral_ce_hidden_dim,
                 num_blocks=spectral_num_blocks,
                 **shared_stack_kwargs,
             )
 
         self.spatial_feature_projection = None
-        self.spatial_dix_module = None
+        self.spatial_ce_branch = None
         if use_ipd_branch and ipd_num_blocks > 0:
             self.spatial_feature_projection = nn.Conv2d(
                 input_feature_dim,
-                ipd_dix_hidden_dim,
+                ipd_ce_hidden_dim,
                 kernel_size=1,
             )
-            self.spatial_dix_module = DiXModule(
-                hidden_dim=ipd_dix_hidden_dim,
+            self.spatial_ce_branch = CoarseExtractorBranch(
+                hidden_dim=ipd_ce_hidden_dim,
                 num_blocks=ipd_num_blocks,
                 **shared_stack_kwargs,
             )
 
-        self.frontend_output_dim = 0
+        self.ce_output_dim = 0
         if use_spectral_branch:
-            self.frontend_output_dim += (
-                spectral_dix_hidden_dim
+            self.ce_output_dim += (
+                spectral_ce_hidden_dim
                 if spectral_num_blocks > 0
                 else input_feature_dim
             )
         if use_ipd_branch:
-            self.frontend_output_dim += (
-                ipd_dix_hidden_dim
+            self.ce_output_dim += (
+                ipd_ce_hidden_dim
                 if ipd_num_blocks > 0
                 else input_feature_dim
             )
         if self.concat_direct_doa_feature:
-            self.frontend_output_dim += self.condition_dim
-        self.backbone_input_dim = (
-            backbone_projection_dim
-            if backbone_projection_dim is not None
-            else self.frontend_output_dim
+            self.ce_output_dim += self.condition_dim
+        self.fe_input_dim = (
+            fe_projection_dim
+            if fe_projection_dim is not None
+            else self.ce_output_dim
         )
-        self.backbone_input_projection = None
-        if backbone_projection_dim is not None:
-            self.backbone_input_projection = nn.Conv2d(
-                self.frontend_output_dim,
-                backbone_projection_dim,
+        self.fe_input_projection = None
+        if fe_projection_dim is not None:
+            self.fe_input_projection = nn.Conv2d(
+                self.ce_output_dim,
+                fe_projection_dim,
                 kernel_size=1,
             )
         self.spatial_net = SpatialNet(
-            input_dim=self.backbone_input_dim,
+            input_dim=self.fe_input_dim,
             num_freqs=stft_length // 2 + 1,
             condition_dim=self.condition_dim,
             condition_fusion_type=condition_fusion_type,
             tf_gca_mode=tf_gca_mode,
-            dix_num_heads=num_heads,
-            use_ce_swiglu=use_ce_swiglu,
-            dix_ffn_multiplier=ffn_multiplier,
-            dix_temporal_kernel_size=temporal_kernel_size,
-            dix_frequency_kernel_size=frequency_kernel_size,
-            dix_conv_mode=conv_mode,
-            dix_conv_groups=conv_groups,
-            dix_dropout=dropout,
+            fusion_num_heads=num_heads,
+            use_lgm=use_lgm,
+            fusion_ffn_multiplier=ffn_multiplier,
+            fusion_temporal_kernel_size=temporal_kernel_size,
+            fusion_frequency_kernel_size=frequency_kernel_size,
+            fusion_conv_mode=conv_mode,
+            fusion_conv_groups=conv_groups,
+            fusion_dropout=dropout,
+        )
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict,
+        missing_keys, unexpected_keys, error_msgs,
+    ):
+        """加载模型权重，并处理分支、条件融合与 LGM 参数键的兼容性。"""
+        compatible_names = {
+            "signal_dix_module": "spectral_ce_branch",
+            "spatial_dix_module": "spatial_ce_branch",
+            "ce_swiglu": "lgm",
+            "dix_block": "condition_fusion_block",
+            "backbone_input_projection": "fe_input_projection",
+        }
+        for key in list(state_dict):
+            if not key.startswith(prefix):
+                continue
+            relative_key = key[len(prefix):]
+            renamed_key = prefix + ".".join(
+                compatible_names.get(part, part) for part in relative_key.split(".")
+            )
+            if renamed_key != key:
+                if renamed_key in state_dict:
+                    error_msgs.append(f"检查点同时包含兼容键 {key} 与模型键 {renamed_key}")
+                else:
+                    state_dict[renamed_key] = state_dict[key]
+                del state_dict[key]
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict,
+            missing_keys, unexpected_keys, error_msgs,
         )
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
@@ -1952,20 +1970,20 @@ class MoDiXNet(nn.Module):
             length=original_length,
         )
 
-    def _run_frontend(
+    def extract_ce_feature(
         self,
         noisy_stft: torch.Tensor,
         target_dirs: torch.Tensor | None,
         condition_feature: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """生成分支特征，并在双分支旁路时直接拼接 DOA 编码。"""
-        uses_dix = (
+        uses_ce = (
             self.use_spectral_branch and self.spectral_num_blocks > 0
         ) or (self.use_ipd_branch and self.ipd_num_blocks > 0)
-        if (uses_dix or self.concat_direct_doa_feature) and condition_feature is None:
+        if (uses_ce or self.concat_direct_doa_feature) and condition_feature is None:
             if target_dirs is None:
                 raise ValueError(
-                    "启用 DiX 或同时旁路频谱/IPD分支时必须提供 target_dirs"
+                    "启用 CE 或同时旁路频谱/IPD分支时必须提供 target_dirs"
                 )
             condition_feature = self.condition_encoder(target_dirs).to(
                 device=noisy_stft.device,
@@ -1982,7 +2000,7 @@ class MoDiXNet(nn.Module):
                 spectral_feature = self.spectral_feature_projection(
                     spectral_feature
                 )
-                spectral_feature = self.signal_dix_module(
+                spectral_feature = self.spectral_ce_branch(
                     spectral_feature,
                     condition_feature,
                 )
@@ -1994,7 +2012,7 @@ class MoDiXNet(nn.Module):
                 spatial_feature = self.spatial_feature_projection(
                     spatial_feature
                 )
-                spatial_feature = self.spatial_dix_module(
+                spatial_feature = self.spatial_ce_branch(
                     spatial_feature,
                     condition_feature,
                 )
@@ -2021,27 +2039,27 @@ class MoDiXNet(nn.Module):
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
         if target_dirs is None:
-            raise ValueError("启用 SpatialNetLayer DiXBlock 时必须提供 target_dirs")
+            raise ValueError("启用 SpatialNetLayer ConditionFusionBlock 时必须提供 target_dirs")
         condition_feature = self.condition_encoder(target_dirs).to(
             device=noisy_stft.device,
             dtype=noisy_stft.real.dtype,
         )
-        fused_feature = self._run_frontend(
+        fused_feature = self.extract_ce_feature(
             noisy_stft,
             target_dirs,
             condition_feature,
         )
-        if self.backbone_input_projection is not None:
-            fused_feature = self.backbone_input_projection(fused_feature)
+        if self.fe_input_projection is not None:
+            fused_feature = self.fe_input_projection(fused_feature)
         estimated_stft = self.spatial_net(fused_feature, condition_feature)
         return self._get_istft(estimated_stft, original_length)
 
     def extra_repr(self) -> str:
-        """返回可选分支、DiX Module 与 SpatialNet 的主要配置。"""
+        """返回可选分支、CE 分支 与 SpatialNet 的主要配置。"""
         return (
             f"n_channels={self.n_channels}, "
-            f"spectral_dix_hidden_dim={self.spectral_dix_hidden_dim}, "
-            f"ipd_dix_hidden_dim={self.ipd_dix_hidden_dim}, "
+            f"spectral_ce_hidden_dim={self.spectral_ce_hidden_dim}, "
+            f"ipd_ce_hidden_dim={self.ipd_ce_hidden_dim}, "
             f"spectral_num_blocks={self.spectral_num_blocks}, "
             f"ipd_num_blocks={self.ipd_num_blocks}, conv_mode={self.conv_mode!r}, "
             f"use_spectral_branch={self.use_spectral_branch}, "
@@ -2050,24 +2068,24 @@ class MoDiXNet(nn.Module):
             f"encoding_type={self.encoding_type!r}, "
             f"condition_fusion_type={self.condition_fusion_type!r}, "
             f"tf_gca_mode={self.tf_gca_mode!r}, "
-            f"use_ce_swiglu={self.use_ce_swiglu}, "
-            f"frontend_output_dim={self.frontend_output_dim}, "
-            f"backbone_input_dim={self.backbone_input_dim}"
+            f"use_lgm={self.use_lgm}, "
+            f"ce_output_dim={self.ce_output_dim}, "
+            f"fe_input_dim={self.fe_input_dim}"
         )
 
 
-class MoDiXComplexityProfiler:
-    """统一统计 MoDiX-Net 各模块的 MACs、参数量及占比。
+class COREComplexityProfiler:
+    """统一统计 CORE 各模块的 MACs、参数量及占比。
 
     参数:
-        model: 待统计的 MoDiXNet 模型。
+        model: 待统计的 CORE 模型。
         n_samples: 输入波形采样点数，用于确定 STFT 时频尺寸。
         batch_size: 统计所对应的 batch 大小；MACs 随其线性缩放。
 
     统计边界:
-        Frontend 包含已启用的分支输入投影、DiXModule 和可选主干输入投影，
+        CE 包含已启用的分支输入投影、CoarseExtractorBranch 和可选 FE 输入投影，
         不包含 STFT、IPD、ConditionEncoder、复频谱组合或 ISTFT；Total 为
-        Frontend 与 Backbone 之和。TF-GCA 与 FiLM 的条件投影和逐点运算
+        CE 与 FE 之和。TF-GCA 与 FiLM 的条件投影和逐点运算
         按所选类型由自定义 ptflops Hook 统一统计。
     """
 
@@ -2091,7 +2109,7 @@ class MoDiXComplexityProfiler:
             return self.module(main_feature, condition_feature)
 
     class _SpatialNetProfileWrapper(nn.Module):
-        """为含逐层 DiX 条件输入的 SpatialNet 提供单输入统计接口。"""
+        """为含逐层 CE 条件输入的 SpatialNet 提供单输入统计接口。"""
 
         def __init__(self, module: nn.Module):
             super().__init__()
@@ -2114,12 +2132,12 @@ class MoDiXComplexityProfiler:
 
     def __init__(
         self,
-        model: MoDiXNet,
+        model: CORE,
         n_samples: int = 16000,
         batch_size: int = 1,
     ):
-        if not isinstance(model, MoDiXNet):
-            raise TypeError("model 必须是 MoDiXNet 实例")
+        if not isinstance(model, CORE):
+            raise TypeError("model 必须是 CORE 实例")
         if n_samples <= 0 or batch_size <= 0:
             raise ValueError("n_samples 和 batch_size 必须为正数")
 
@@ -2258,7 +2276,7 @@ class MoDiXComplexityProfiler:
         )
 
     def profile(self) -> dict[str, float | int]:
-        """统计分支投影、DiX、主干输入投影和 Backbone。"""
+        """统计分支投影、CE、主干输入投影和 FE。"""
         input_projection_macs = 0
         input_projection_params = 0
         projections = (
@@ -2279,16 +2297,16 @@ class MoDiXComplexityProfiler:
         tf_gca_params = 0
         film_macs = 0
         film_params = 0
-        ce_swiglu_macs = 0
-        ce_swiglu_params = 0
-        dix_modules = (
-            self.model.signal_dix_module,
-            self.model.spatial_dix_module,
+        lgm_macs = 0
+        lgm_params = 0
+        ce_branches = (
+            self.model.spectral_ce_branch,
+            self.model.spatial_ce_branch,
         )
-        for dix_module in dix_modules:
-            if dix_module is None:
+        for ce_branch in ce_branches:
+            if ce_branch is None:
                 continue
-            for block in dix_module.blocks:
+            for block in ce_branch.blocks:
                 if block.tf_gca is not None:
                     macs, params = self._profile_condition_fusion(block.tf_gca)
                     tf_gca_macs += macs
@@ -2298,51 +2316,51 @@ class MoDiXComplexityProfiler:
                     film_macs += macs
                     film_params += params
 
-                ce_swiglu = block.ce_swiglu
-                if ce_swiglu is not None:
+                lgm = block.lgm
+                if lgm is not None:
                     macs, params = self._profile_module(
-                        ce_swiglu,
-                        (ce_swiglu.hidden_dim, self.n_freq, self.n_times),
+                        lgm,
+                        (lgm.hidden_dim, self.n_freq, self.n_times),
                     )
-                    ce_swiglu_macs += macs
-                    ce_swiglu_params += params
+                    lgm_macs += macs
+                    lgm_params += params
 
-        backbone_projection_macs = 0
-        backbone_projection_params = 0
-        if self.model.backbone_input_projection is not None:
-            projection = self.model.backbone_input_projection
-            backbone_projection_macs, backbone_projection_params = (
+        fe_projection_macs = 0
+        fe_projection_params = 0
+        if self.model.fe_input_projection is not None:
+            projection = self.model.fe_input_projection
+            fe_projection_macs, fe_projection_params = (
                 self._profile_module(
                     projection,
                     (projection.in_channels, self.n_freq, self.n_times),
                 )
             )
 
-        frontend_macs = (
+        ce_macs = (
             input_projection_macs
             + tf_gca_macs
             + film_macs
-            + ce_swiglu_macs
-            + backbone_projection_macs
+            + lgm_macs
+            + fe_projection_macs
         )
-        frontend_params = (
+        ce_params = (
             input_projection_params
             + tf_gca_params
             + film_params
-            + ce_swiglu_params
-            + backbone_projection_params
+            + lgm_params
+            + fe_projection_params
         )
         spatial_wrapper = self._SpatialNetProfileWrapper(self.model.spatial_net)
-        backbone_macs, backbone_params = self._profile_module(
+        fe_macs, fe_params = self._profile_module(
             spatial_wrapper,
-            (self.model.backbone_input_dim, self.n_freq, self.n_times),
+            (self.model.fe_input_dim, self.n_freq, self.n_times),
             custom_modules_hooks={
                 TFGCA: self._tf_gca_macs_hook,
                 FiLM: self._film_macs_hook,
             },
         )
-        total_macs = frontend_macs + backbone_macs
-        total_params = frontend_params + backbone_params
+        total_macs = ce_macs + fe_macs
+        total_params = ce_params + fe_params
         unique_model_params = sum(
             parameter.numel()
             for parameter in self.model.parameters()
@@ -2357,148 +2375,165 @@ class MoDiXComplexityProfiler:
             "input_projection_macs": input_projection_macs,
             "tf_gca_macs": tf_gca_macs,
             "film_macs": film_macs,
-            "ce_swiglu_macs": ce_swiglu_macs,
-            "backbone_projection_macs": backbone_projection_macs,
-            "frontend_macs": frontend_macs,
-            "backbone_macs": backbone_macs,
+            "lgm_macs": lgm_macs,
+            "fe_projection_macs": fe_projection_macs,
+            "ce_macs": ce_macs,
+            "fe_macs": fe_macs,
             "total_macs": total_macs,
             "input_projection_params": input_projection_params,
             "tf_gca_params": tf_gca_params,
             "film_params": film_params,
-            "ce_swiglu_params": ce_swiglu_params,
-            "backbone_projection_params": backbone_projection_params,
-            "frontend_params": frontend_params,
-            "backbone_params": backbone_params,
+            "lgm_params": lgm_params,
+            "fe_projection_params": fe_projection_params,
+            "ce_params": ce_params,
+            "fe_params": fe_params,
             "total_params": total_params,
             "input_projection_macs_ratio": (
-                input_projection_macs / frontend_macs
-                if frontend_macs > 0
+                input_projection_macs / ce_macs
+                if ce_macs > 0
                 else 0.0
             ),
             "tf_gca_macs_ratio": (
-                tf_gca_macs / frontend_macs if frontend_macs > 0 else 0.0
+                tf_gca_macs / ce_macs if ce_macs > 0 else 0.0
             ),
             "film_macs_ratio": (
-                film_macs / frontend_macs if frontend_macs > 0 else 0.0
+                film_macs / ce_macs if ce_macs > 0 else 0.0
             ),
-            "ce_swiglu_macs_ratio": (
-                ce_swiglu_macs / frontend_macs if frontend_macs > 0 else 0.0
+            "lgm_macs_ratio": (
+                lgm_macs / ce_macs if ce_macs > 0 else 0.0
             ),
-            "backbone_projection_macs_ratio": (
-                backbone_projection_macs / frontend_macs
-                if frontend_macs > 0
+            "fe_projection_macs_ratio": (
+                fe_projection_macs / ce_macs
+                if ce_macs > 0
                 else 0.0
             ),
             "input_projection_params_ratio": (
-                input_projection_params / frontend_params
-                if frontend_params > 0
+                input_projection_params / ce_params
+                if ce_params > 0
                 else 0.0
             ),
             "tf_gca_params_ratio": (
-                tf_gca_params / frontend_params if frontend_params > 0 else 0.0
+                tf_gca_params / ce_params if ce_params > 0 else 0.0
             ),
             "film_params_ratio": (
-                film_params / frontend_params if frontend_params > 0 else 0.0
+                film_params / ce_params if ce_params > 0 else 0.0
             ),
-            "ce_swiglu_params_ratio": (
-                ce_swiglu_params / frontend_params
-                if frontend_params > 0
+            "lgm_params_ratio": (
+                lgm_params / ce_params
+                if ce_params > 0
                 else 0.0
             ),
-            "backbone_projection_params_ratio": (
-                backbone_projection_params / frontend_params
-                if frontend_params > 0
+            "fe_projection_params_ratio": (
+                fe_projection_params / ce_params
+                if ce_params > 0
                 else 0.0
             ),
-            "frontend_macs_ratio": frontend_macs / total_macs,
-            "frontend_params_ratio": frontend_params / total_params,
+            "ce_macs_ratio": ce_macs / total_macs,
+            "ce_params_ratio": ce_params / total_params,
         }
 
     def print_report(self) -> dict[str, float | int]:
-        """执行统计、打印统一格式报告并返回原始结果。"""
+        """执行统计、打印对齐的复杂度报告并返回原始结果。"""
         stats = self.profile()
-        print("==================== DiX Frontend MACs ========================")
+        print("=========================== CE MACs ===========================")
         print(
             "Input Proj.:        "
-            f"{stats['input_projection_macs'] / 1e9:.3f} GMACs "
-            f"({stats['input_projection_macs_ratio'] * 100:.1f}%)"
+            f"{stats['input_projection_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['input_projection_macs_ratio'] * 100:5.1f}%)"
         )
         print(
             "TF-GCA:             "
-            f"{stats['tf_gca_macs'] / 1e9:.3f} GMACs "
-            f"({stats['tf_gca_macs_ratio'] * 100:.1f}%)"
+            f"{stats['tf_gca_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['tf_gca_macs_ratio'] * 100:5.1f}%)"
         )
         print(
             "FiLM:               "
-            f"{stats['film_macs'] / 1e9:.3f} GMACs "
-            f"({stats['film_macs_ratio'] * 100:.1f}%)"
+            f"{stats['film_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['film_macs_ratio'] * 100:5.1f}%)"
         )
         print(
-            "CE-SwiGLU:          "
-            f"{stats['ce_swiglu_macs'] / 1e9:.3f} GMACs "
-            f"({stats['ce_swiglu_macs_ratio'] * 100:.1f}%)"
+            "LGM:                "
+            f"{stats['lgm_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['lgm_macs_ratio'] * 100:5.1f}%)"
         )
         print(
-            "Backbone Proj.:     "
-            f"{stats['backbone_projection_macs'] / 1e9:.3f} GMACs "
-            f"({stats['backbone_projection_macs_ratio'] * 100:.1f}%)"
+            "FE Input Proj.:     "
+            f"{stats['fe_projection_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['fe_projection_macs_ratio'] * 100:5.1f}%)"
         )
-        print(f"Frontend:           {stats['frontend_macs'] / 1e9:.3f} GMACs")
+        print(
+            "CE:                 "
+            f"{stats['ce_macs'] / 1e9:10.3f} GMACs"
+        )
         print("===============================================================\n")
 
-        print("=============== DiX Frontend Params ===========================")
+        print("========================== CE Params ==========================")
         print(
             "Input Proj.:        "
-            f"{stats['input_projection_params'] / 1e6:.3f} M "
-            f"({stats['input_projection_params_ratio'] * 100:.1f}%)"
+            f"{stats['input_projection_params'] / 1e6:10.3f} M     "
+            f"({stats['input_projection_params_ratio'] * 100:5.1f}%)"
         )
         print(
             "TF-GCA:             "
-            f"{stats['tf_gca_params'] / 1e6:.3f} M "
-            f"({stats['tf_gca_params_ratio'] * 100:.1f}%)"
+            f"{stats['tf_gca_params'] / 1e6:10.3f} M     "
+            f"({stats['tf_gca_params_ratio'] * 100:5.1f}%)"
         )
         print(
             "FiLM:               "
-            f"{stats['film_params'] / 1e6:.3f} M "
-            f"({stats['film_params_ratio'] * 100:.1f}%)"
+            f"{stats['film_params'] / 1e6:10.3f} M     "
+            f"({stats['film_params_ratio'] * 100:5.1f}%)"
         )
         print(
-            "CE-SwiGLU:          "
-            f"{stats['ce_swiglu_params'] / 1e6:.3f} M "
-            f"({stats['ce_swiglu_params_ratio'] * 100:.1f}%)"
+            "LGM:                "
+            f"{stats['lgm_params'] / 1e6:10.3f} M     "
+            f"({stats['lgm_params_ratio'] * 100:5.1f}%)"
         )
         print(
-            "Backbone Proj.:     "
-            f"{stats['backbone_projection_params'] / 1e6:.3f} M "
-            f"({stats['backbone_projection_params_ratio'] * 100:.1f}%)"
+            "FE Input Proj.:     "
+            f"{stats['fe_projection_params'] / 1e6:10.3f} M     "
+            f"({stats['fe_projection_params_ratio'] * 100:5.1f}%)"
         )
-        print(f"Frontend:           {stats['frontend_params'] / 1e6:.3f} M")
+        print(
+            "CE:                 "
+            f"{stats['ce_params'] / 1e6:10.3f} M"
+        )
         print("===============================================================\n")
 
-        print("================ Total Complexity (ptflops) ==================")
+        print("================= Total Complexity (ptflops) ==================")
         print(
-            "Frontend MACs:   "
-            f"{stats['frontend_macs'] / 1e9:.3f} GMACs "
-            f"({stats['frontend_macs_ratio'] * 100:.1f}%)"
+            "CE MACs:            "
+            f"{stats['ce_macs'] / 1e9:10.3f} GMACs "
+            f"({stats['ce_macs_ratio'] * 100:5.1f}%)"
         )
-        print(f"Backbone MACs:   {stats['backbone_macs'] / 1e9:.3f} GMACs")
-        print(f"Total MACs:      {stats['total_macs'] / 1e9:.3f} GMACs")
         print(
-            "Frontend Params: "
-            f"{stats['frontend_params'] / 1e6:.3f} M "
-            f"({stats['frontend_params_ratio'] * 100:.1f}%)"
+            "FE MACs:            "
+            f"{stats['fe_macs'] / 1e9:10.3f} GMACs"
         )
-        print(f"Backbone Params: {stats['backbone_params'] / 1e6:.3f} M")
-        print(f"Total Params:    {stats['total_params'] / 1e6:.3f} M")
+        print(
+            "Total MACs:         "
+            f"{stats['total_macs'] / 1e9:10.3f} GMACs"
+        )
+        print(
+            "CE Params:          "
+            f"{stats['ce_params'] / 1e6:10.3f} M     "
+            f"({stats['ce_params_ratio'] * 100:5.1f}%)"
+        )
+        print(
+            "FE Params:          "
+            f"{stats['fe_params'] / 1e6:10.3f} M"
+        )
+        print(
+            "Total Params:       "
+            f"{stats['total_params'] / 1e6:10.3f} M"
+        )
         print("===============================================================\n")
         return stats
 
 
 if __name__ == "__main__":
-    # 直接使用模型与统一统计类的默认参数。
     torch.manual_seed(16)
-    modix_net = MoDiXNet().cpu().eval()
+    core_net = CORE().cpu().eval()
     try:
-        MoDiXComplexityProfiler(modix_net).print_report()
+        COREComplexityProfiler(core_net).print_report()
     except Exception as error:
         print(f"ptflops complexity check failed (optional): {error}")
