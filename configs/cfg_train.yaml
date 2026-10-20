@@ -1,4 +1,3 @@
-# 本次修改：固定 T-GConv 与球谐 DOA 编码，不再配置模式选择参数。
 exp_info: 
   "数据集：Joint_Task_Normal；模型：CORE；主干：JNF。"
 

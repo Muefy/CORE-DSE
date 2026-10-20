@@ -1,3 +1,5 @@
+"""使用 TorchMetrics 批量计算语音质量指标及相对带噪输入的改善量。"""
+
 import argparse
 import logging
 from pathlib import Path
@@ -31,6 +33,7 @@ METRICS = (
 
 
 def read_scp(path):
+    """读取由样本标识和音频路径组成的 SCP 索引。"""
     entries = {}
     with open(path, "r", encoding="utf-8") as f:
         for line_no, line in enumerate(f, start=1):
@@ -46,6 +49,7 @@ def read_scp(path):
 
 
 def first_channel(audio):
+    """将音频转换为 float32 数组，多通道时取第一通道。"""
     audio = np.asarray(audio, dtype=np.float32)
     if audio.ndim > 1:
         audio = audio[:, 0]
@@ -53,16 +57,19 @@ def first_channel(audio):
 
 
 def to_tensor(audio):
+    """将音频数组转换为内存连续的 float32 张量。"""
     return torch.from_numpy(np.ascontiguousarray(audio, dtype=np.float32))
 
 
 def tensor_to_float(value):
+    """将标量张量或数值转换为 Python 浮点数。"""
     if isinstance(value, torch.Tensor):
         return float(value.detach().cpu().item())
     return float(value)
 
 
 def pesq_mode_and_audio(ref, inf, fs):
+    """选择 PESQ 模式，并将高于 16 kHz 的音频重采样。"""
     assert ref.shape == inf.shape, (ref.shape, inf.shape)
     if fs == 8000:
         return "nb", fs, ref, inf
@@ -76,6 +83,7 @@ def pesq_mode_and_audio(ref, inf, fs):
 
 
 def pesq_metric(ref, inf, fs):
+    """计算 PESQ 分数，计算失败时记录警告并返回 NaN。"""
     mode, fs, ref, inf = pesq_mode_and_audio(ref, inf, fs)
     try:
         score = perceptual_evaluation_speech_quality(
@@ -91,6 +99,7 @@ def pesq_metric(ref, inf, fs):
 
 
 def stoi_metric(ref, inf, fs, extended=False):
+    """计算 STOI 或 ESTOI 分数，计算失败时返回 NaN。"""
     try:
         score = short_time_objective_intelligibility(
             to_tensor(inf),
@@ -106,6 +115,7 @@ def stoi_metric(ref, inf, fs, extended=False):
 
 
 def sdr_metric(ref, inf):
+    """计算信号失真比 SDR，计算失败时返回 NaN。"""
     try:
         score = signal_distortion_ratio(
             to_tensor(inf),
@@ -120,6 +130,7 @@ def sdr_metric(ref, inf):
 
 
 def sisdr_metric(ref, inf):
+    """计算尺度不变信号失真比 SI-SDR，计算失败时返回 NaN。"""
     try:
         score = scale_invariant_signal_distortion_ratio(
             to_tensor(inf),
@@ -133,11 +144,13 @@ def sisdr_metric(ref, inf):
 
 
 def read_audio(path):
+    """读取音频的第一通道及采样率。"""
     audio, fs = sf.read(path, dtype="float32")
     return first_channel(audio), fs
 
 
 def check_pair(uid, ref, inf, noisy, fs, fs_inf, fs_noisy):
+    """检查参考、增强和带噪音频的采样率与形状是否一致。"""
     assert fs == fs_inf, (uid, fs, fs_inf)
     assert fs == fs_noisy, (uid, fs, fs_noisy)
     assert ref.shape == inf.shape, (uid, ref.shape, inf.shape)
@@ -145,6 +158,7 @@ def check_pair(uid, ref, inf, noisy, fs, fs_inf, fs_noisy):
 
 
 def process_one_pair(data_pair):
+    """计算单条增强音频的质量分数及相对带噪输入的改善量。"""
     uid, ref_path, inf_path, noisy_path = data_pair
 
     ref, fs = read_audio(ref_path)
@@ -170,6 +184,7 @@ def process_one_pair(data_pair):
 
 
 def infer_noisy_path(inf_path):
+    """从增强音频的目录或文件名推断已有的带噪音频路径。"""
     path = Path(inf_path)
     candidates = []
 
@@ -196,6 +211,7 @@ def infer_noisy_path(inf_path):
 
 
 def resolve_noisy_scp(inf_scp, noisy_scp):
+    """优先使用指定索引，否则查找同目录下的 noisy.scp。"""
     if noisy_scp:
         return noisy_scp
     candidate = Path(inf_scp).with_name("noisy.scp")
@@ -205,6 +221,7 @@ def resolve_noisy_scp(inf_scp, noisy_scp):
 
 
 def build_data_pairs(ref_scp, inf_scp, noisy_scp):
+    """按样本标识匹配参考、增强和带噪音频路径。"""
     refs = read_scp(ref_scp)
     infs = read_scp(inf_scp)
     noisys = read_scp(noisy_scp) if noisy_scp else None
@@ -231,6 +248,7 @@ def build_data_pairs(ref_scp, inf_scp, noisy_scp):
 
 
 def write_results(ret, output_dir):
+    """写入逐条指标分数及忽略 NaN 后的平均分数。"""
     outdir = Path(output_dir)
     outdir.mkdir(parents=True, exist_ok=True)
 
@@ -252,6 +270,7 @@ def write_results(ret, output_dir):
 
 
 def main(args):
+    """匹配三类音频，计算质量指标与改善量并保存结果。"""
     noisy_scp = resolve_noisy_scp(args.inf_scp, args.noisy_scp)
     data_pairs = build_data_pairs(args.ref_scp, args.inf_scp, noisy_scp)
 

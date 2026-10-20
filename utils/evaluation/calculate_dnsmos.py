@@ -1,34 +1,32 @@
+"""批量计算音频的 DNSMOS 指标，支持任务分片并输出逐条及平均分数。"""
+
 # Copyright (c) 2024 urgent2024_challenge.
 # Licensed under the Apache License, Version 2.0.
 
 from distutils.util import (
     strtobool,
-)  # 工具函数，用于把字符串转换为布尔值（比如 "true" -> True）
-from pathlib import Path  # 更方便的文件/路径操作类
+)
+from pathlib import Path
 
 import numpy as np
-import soundfile as sf  # 读写音频文件
-import librosa  # 常用的音频处理库
+import soundfile as sf
+import librosa
 import torch
-from tqdm import tqdm  # 显示进度条
+from tqdm import tqdm
 
 from espnet2.enh.layers.dnsmos import (
     DNSMOS_local,
-)  # DNSMOS 模型的本地封装（ESPnet 提供）
+)
 
-# 需要计算的指标名称
 METRICS = ("OVRL", "SIG", "BAK", "P808_MOS")
-TARGET_FS = 16000  # 统一的采样率（Hz）
+TARGET_FS = 16000
 
 
 def str2bool(value: str) -> bool:
-    """把字符串转成布尔值，比如 'true' -> True, 'false' -> False"""
+    """将命令行布尔字符串转换为布尔值。"""
     return bool(strtobool(value))
 
 
-################################################################
-# 定义 DNSMOS 指标计算函数
-################################################################
 def dnsmos_metric(model, audio, fs=16000):
     """
     计算 DNSMOS 指标（深度学习 MOS 预测模型）
@@ -42,37 +40,30 @@ def dnsmos_metric(model, audio, fs=16000):
         dnsmos_score (dict): 一个字典，包含 DNSMOS 输出的各类分数，例如
             OVRL_raw, SIG_raw, BAK_raw, OVRL, SIG, BAK, P808_MOS
     """
-    # 如果采样率不是 16kHz，则统一重采样到 16kHz
     if fs != TARGET_FS:
         audio = librosa.resample(audio, orig_sr=fs, target_sr=TARGET_FS)
         fs = TARGET_FS
 
-    # 禁用梯度计算，加快推理速度并节省显存
     with torch.no_grad():
-        dnsmos_score = model(audio, fs)  # 前向推理，得到 DNSMOS 分数
+        dnsmos_score = model(audio, fs)
 
-    # 把 tensor 转换为 Python float，存到字典里
     dnsmos_score = {k: v.item() for k, v in dnsmos_score.items()}
 
     return dnsmos_score
 
 
-################################################################
-# 主程序入口
-################################################################
 def main(args):
-    # 读取 inf.scp 文件，得到增强语音路径 (uid, path) 列表
+    """处理当前任务分片的音频，保存 DNSMOS 逐条分数与均值。"""
     data_pairs = []
     with open(args.inf_scp, "r") as f:
         for line in f:
-            uid, audio_path = line.strip().split()  # 每行格式: "uid 路径"
+            uid, audio_path = line.strip().split()
             data_pairs.append((uid, audio_path))
 
     size = len(data_pairs)
-    # 确保任务切分参数合理：job ∈ [1, nsplits]，且样本数量足够
     assert 1 <= args.job <= args.nsplits <= size
 
-    # 按照任务总数 nsplits，把样本均匀分配到不同的 job 上
+    # 按任务编号分片，最后一个任务包含剩余样本。
     interval = size // args.nsplits
     start = (args.job - 1) * interval
     end = size if args.job == args.nsplits else start + interval
@@ -83,19 +74,15 @@ def main(args):
         flush=True,
     )
 
-    # 如果只有一个任务，就不加后缀，否则在输出文件名加上 .jobID
     suffix = "" if args.nsplits == args.job == 1 else f".{args.job}"
 
-    # 创建输出目录
     outdir = Path(args.output_dir)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    # 为每个指标建立一个写文件（保存每个样本的分数）
     writers = {
         metric: (outdir / f"{metric}{suffix}.scp").open("w") for metric in METRICS
     }
 
-    # 检查模型文件是否存在，否则报错并提示下载地址
     if not Path(args.primary_model).exists():
         raise ValueError(
             f"The primary model '{args.primary_model}' doesn't exist."
@@ -109,10 +96,8 @@ def main(args):
             "DNS-Challenge/tree/master/DNSMOS/DNSMOS/model_v8.onnx"
         )
 
-    # 判断是否使用 GPU
     use_gpu = True if "cuda" in args.device else False
 
-    # 初始化 DNSMOS 模型
     model = DNSMOS_local(
         args.primary_model,
         args.p808_model,
@@ -120,21 +105,17 @@ def main(args):
         convert_to_torch=args.convert_to_torch,
     )
 
-    # 遍历样本，逐个计算分数
     ret = []
     for uid, inf_audio in tqdm(data_pairs):
         _, score = process_one_pair((uid, inf_audio), model=model)
         ret.append((uid, score))
 
-        # 把每个指标写入对应文件
         for metric, value in score.items():
             writers[metric].write(f"{uid} {value}\n")
 
-    # 关闭文件
     for metric in METRICS:
         writers[metric].close()
 
-    # 如果任务只有 1 个，计算平均分并写到 RESULTS.txt
     if args.nsplits == args.job == 1:
         with (outdir / "RESULTS.txt").open("w") as f:
             for metric in METRICS:
@@ -156,17 +137,13 @@ def process_one_pair(data_pair, model=None):
     """
     uid, inf_path = data_pair
 
-    # 读取音频文件
     inf, fs = sf.read(inf_path, dtype="float32")
 
-    # 如果是多通道，只保留第一个通道
     if inf.ndim > 1:
         inf = inf[:, 0]
 
-    # 计算 DNSMOS 分数
     scores_all = dnsmos_metric(model, inf, fs=fs)
 
-    # 只保留关心的几个指标
     scores = {}
     for metric in METRICS:
         scores[metric] = scores_all[metric]

@@ -1,5 +1,4 @@
-"""CORE-DSE：以粗提取器 CE 和 SpatialNet 精细增强器 FE 实现方向性语音提取。"""
-# 本次修改：固定 T-GConv 与球谐 DOA 编码，移除模式选择、频率卷积参数及旧配置兼容入口。
+"""实现由粗提取器 CE 和 SpatialNet 精细增强器 FE 组成的 CORE-DSE 模型。"""
 
 import copy
 import math
@@ -655,13 +654,8 @@ class GroupNorm(nn.GroupNorm):
         return o
 
 
-# ============================================================
-# SpatialNet core layer
-# 当前版本固定使用默认 LN/GN 组合，不保留归一化消融实现。
-# ============================================================
-
 class SpatialNetLayer(nn.Module):
-    """Cross-band (frequency) + narrow-band (time) dual-path block."""
+    """结合跨频带处理与窄带时间建模，使用固定的 LN/GN 归一化。"""
 
     def __init__(
         self,
@@ -682,7 +676,7 @@ class SpatialNetLayer(nn.Module):
         f_kernel_size = kernel_size[0]
         t_kernel_size = kernel_size[1]
 
-        # cross-band block: frequency-convolutional module
+        # 跨频带分组卷积。
         self.fconv1 = nn.ModuleList([
             LayerNorm(normalized_shape=dim_hidden, seq_last=True),
             nn.Conv1d(
@@ -696,7 +690,7 @@ class SpatialNetLayer(nn.Module):
             nn.PReLU(dim_hidden),
         ])
 
-        # full-band linear module
+        # 全频带线性映射。
         self.norm_full = LayerNorm(normalized_shape=dim_hidden, seq_last=False)
         self.full_share = full is not None
         self.squeeze = nn.Sequential(
@@ -727,7 +721,7 @@ class SpatialNetLayer(nn.Module):
             nn.PReLU(dim_hidden),
         ])
 
-        # narrow-band block: MHSA + T-ConvFFN
+        # 逐频点执行时间注意力与卷积前馈。
         self.norm_mhsa = LayerNorm(normalized_shape=dim_hidden, seq_last=False)
         self.mhsa = MultiheadAttention(
             embed_dim=dim_hidden, num_heads=num_heads, batch_first=True
@@ -840,10 +834,6 @@ class SpatialNetLayer(nn.Module):
         return f"full_share={self.full_share}"
 
 
-# ============================================================
-# SpatialNet 复频谱映射主干
-# ============================================================
-
 class SpatialNet(nn.Module):
     """
     用作精细增强器（Fine Enhancer，FE）的 SpatialNet 频域主干。
@@ -900,7 +890,7 @@ class SpatialNet(nn.Module):
         self.num_layers = num_layers
         self.dim_hidden = dim_hidden
 
-        # Encoder: 1D conv along time axis, each freq bin independently.
+        # 各频点独立执行时间卷积编码。
         self.encoder = nn.Conv1d(
             in_channels=input_dim,
             out_channels=dim_hidden,
@@ -909,7 +899,6 @@ class SpatialNet(nn.Module):
             padding="same",
         )
 
-        # Stack SpatialNetLayer blocks.
         full = None
         layers = []
         for l in range(num_layers):
@@ -929,7 +918,7 @@ class SpatialNet(nn.Module):
             layers.append(layer)
         self.layers = nn.ModuleList(layers)
 
-        # Decoder: hidden → 2 (real, imag).
+        # 输出参考通道复频谱的实部与虚部。
         self.decoder = nn.Linear(in_features=dim_hidden, out_features=2)
 
     def _validate_feature_input(
@@ -1507,7 +1496,6 @@ class COREComplexityProfiler:
 
 
 if __name__ == "__main__":
-    # 直接使用模型与统一统计类的默认参数。
     torch.manual_seed(16)
     core_net = CORE().cpu().eval()
     try:

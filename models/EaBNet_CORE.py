@@ -1,10 +1,4 @@
-"""CORE-DSE：以粗提取器 CE 和 EaBNet 精细增强器 FE 实现方向性语音提取。
-
-当前脚本以 JNF_CORE 为CE 基线，仅将 FT-JNF 替换为支持
-MIMO/MISO 与 C-BF/R-BF 组合的 EaBNet 主干。CE 时间卷积支持可选
-因果填充且默认启用，复杂度统计同时验证固定 DOA 下的频域逐帧因果性。
-"""
-# 本次修改：固定 T-GConv 与球谐 DOA 编码，移除模式选择、频率卷积参数及旧配置兼容入口。
+"""实现由粗提取器 CE 和 EaBNet 精细增强器 FE 组成的 CORE-DSE 模型。"""
 
 import copy
 import math
@@ -1801,7 +1795,6 @@ class COREComplexityProfiler:
 
 
 if __name__ == "__main__":
-    # 直接使用模型与统一统计类的默认参数。
     torch.manual_seed(16)
     core_net = CORE().cpu().eval()
     try:

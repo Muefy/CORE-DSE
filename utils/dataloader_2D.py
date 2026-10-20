@@ -1,5 +1,5 @@
-# 功能：加载带二维目标方位角标注的 LibriSpeech 联合任务数据。
-# 本次修改：模块由 dataloader_libri 更名为 dataloader_2D。
+"""加载带二维目标方位角标注的 LibriSpeech 音频，支持分轮抽样、截取与补零。"""
+
 import random
 from pathlib import Path
 
@@ -11,7 +11,7 @@ from torch.utils import data
 
 class LibriSpeechJointDataset(data.Dataset):
     """
-    用于读取 Joint_task_data_generator.py 生成结果的数据集。
+    读取带二维目标方位角标注的 LibriSpeech 联合任务样本。
 
     期望目录结构:
         split/noisy/0001.wav
@@ -72,6 +72,7 @@ class LibriSpeechJointDataset(data.Dataset):
 
     @staticmethod
     def _replace_path_part(path, old, new):
+        """替换路径中最后一个指定目录名，保留其余路径部分。"""
         parts = list(Path(path).parts)
         matching = [idx for idx, part in enumerate(parts) if part == old]
         if not matching:
@@ -80,6 +81,7 @@ class LibriSpeechJointDataset(data.Dataset):
         return Path(*parts)
 
     def _load_samples(self):
+        """读取 CSV 标注并校验文件、重复条目和目标方向。"""
         df = pd.read_csv(self.csv_path)
         required = {"filename", self.doa_column}
         missing = sorted(required - set(df.columns))
@@ -144,9 +146,11 @@ class LibriSpeechJointDataset(data.Dataset):
         return samples
 
     def sample_data_per_epoch(self):
+        """从训练样本中无放回抽取当前轮次的数据。"""
         self.noisy_data_train = random.sample(self.samples, self.num_data_per_epoch)
 
     def _read_segment(self, file_path):
+        """读取指定长度的音频片段，对短音频补零。"""
         info = sf.info(file_path)
         if info.samplerate != self.fs:
             raise ValueError(
@@ -178,6 +182,7 @@ class LibriSpeechJointDataset(data.Dataset):
         return audio[: self.L]
 
     def __getitem__(self, idx):
+        """返回当前样本的带噪音频、参考音频和目标方向。"""
         if self.train:
             if self.noisy_data_train is None:
                 self.sample_data_per_epoch()
@@ -203,6 +208,7 @@ class LibriSpeechJointDataset(data.Dataset):
         )
 
     def __len__(self):
+        """返回当前训练轮次或验证集的样本数量。"""
         if self.train:
             return self.num_data_per_epoch
         return len(self.samples)
