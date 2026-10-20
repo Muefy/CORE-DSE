@@ -1083,7 +1083,7 @@ class CORE(nn.Module):
         self, state_dict, prefix, local_metadata, strict,
         missing_keys, unexpected_keys, error_msgs,
     ):
-        """将历史检查点中的分支与 LGM 参数键迁移到论文命名。"""
+        """加载模型权重，并处理分支与 LGM 参数键的兼容性。"""
         legacy_names = {
             "signal_dix_module": "spectral_ce_branch",
             "spatial_dix_module": "spatial_ce_branch",
