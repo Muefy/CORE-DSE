@@ -1,0 +1,83 @@
+exp_info: 
+  "数据集：Joint_Task_Normal；模型：MoDiX-Net；主干：JNF。"
+
+network: MoDiX-Net_JNF
+
+network_config:
+  dix_hidden_dim: 64
+  num_blocks: 1
+  spherical_order: 7
+  num_heads: 4
+  ffn_multiplier: 1
+  temporal_kernel_size: 5
+  conv_mode: T-GConv
+  conv_groups: 16
+
+Data:
+  fs: 16000
+  dataset: LibriSpeech
+  type: Joint_Task_Normal
+
+FFT:
+  n_fft: 512
+  hop_length: 256
+  win_length: 512
+
+DDP:
+  world_size: 2
+
+optimizer:
+  lr: 0.001
+
+scheduler:
+  kwargs:
+    warmup_steps: 31250  # steps * 25 / world_size
+    decay_until_step: 312500  # steps * 250 / world_size
+    max_lr: 1e-3
+    min_lr: 1e-6
+  update_interval: step  # 可选step/epoch
+  use_plateau: False  # 是否使用plateau策略
+
+loss:
+  n_fft: ${FFT.n_fft}
+  hop_len: ${FFT.hop_length}
+  win_len: ${FFT.win_length}
+  compress_factor: 0.3
+  eps: 1e-12
+  lamda_ri: 30
+  lamda_mag: 70
+
+train_dataset: 
+  data_path: /data/ssd1/wentao.hua/DataSet/${Data.type}/train/noisy
+  csv_path: /data/ssd1/wentao.hua/DataSet/${Data.type}/train/train.csv
+  length_in_seconds: 4
+  num_data_tot: 60000
+  num_data_per_epoch: 10000
+  random_start_point: False
+  train: True
+
+train_dataloader: 
+  batch_size: 4
+  num_workers: 4
+  drop_last: True
+  pin_memory: True
+
+validation_dataset: 
+  data_path: /data/ssd1/wentao.hua/DataSet/${Data.type}/valid/noisy
+  csv_path: /data/ssd1/wentao.hua/DataSet/${Data.type}/valid/valid.csv
+  length_in_seconds: 4
+  random_start_point: False
+  train: False
+
+validation_dataloader:
+  batch_size: 4
+  num_workers: 4
+  pin_memory: True
+
+trainer:
+  epochs: 250
+  save_checkpoint_interval: 1
+  clip_grad_norm_value: 3.0
+  exp_path: /data/ssd1/yifei.yang/EXP_Results/${Data.dataset}/${Data.type}/${network}
+  resume: false
+  resume_path: /data/ssd1/yifei.yang/EXP_Results/LibriSpeech/Joint_Task_Harder_v1/MoDiX_TFGridNet_v1_2026-09-10-21h31m

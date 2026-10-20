@@ -1,0 +1,11 @@
+Data:
+  train_dataset: Librispeech
+  train_type: Joint_Task_Normal
+  exp_name: XXX
+  ckpt_name: best_model_XXX
+
+network:
+  # TODO: 填写本地已有实验的外部目录。
+  exp_path: XXX
+  config: ${network.exp_path}/config.yaml
+  checkpoint: ${network.exp_path}/checkpoints/${Data.ckpt_name}.tar
