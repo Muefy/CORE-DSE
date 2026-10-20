@@ -1,3 +1,5 @@
+# 功能：对二维目标方向数据执行 CORE-DSE 推理与评估。
+# 本次修改：模型导入路径更新为 models.JNF_CORE.CORE。
 import os
 import shutil
 import torch
@@ -8,7 +10,7 @@ from tqdm import tqdm
 from omegaconf import OmegaConf
 import datetime
 
-from models.MoDiXNet_JNF import MoDiXNet as Model
+from models.JNF_CORE import CORE as Model
 
 def main(args):
     # 加载配置文件

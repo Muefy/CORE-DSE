@@ -1,3 +1,5 @@
+# 功能：训练使用三维目标方向的 CORE-DSE 模型。
+# 本次修改：模型导入路径更新为 models.SpatialNet_CORE.CORE。
 import os  # 用于操作文件和目录
 import torch  # PyTorch库，用于深度学习
 import random  # 用于生成随机数和进行随机操作
@@ -16,7 +18,7 @@ import torch.distributed as dist  # 用于分布式训练
 from torch.utils.tensorboard import SummaryWriter  # 用于TensorBoard可视化
 from utils.distributed_utils import reduce_value  # 用于处理分布式训练时的梯度归约
 
-from models.MoDiXNet_SpatialNet import MoDiXNet as Model
+from models.SpatialNet_CORE import CORE as Model
 
 from utils.loss_factory import HybridLoss as Loss
 from utils.dataloader_3D import LibriSpeechJoint3DDataset as Dataset

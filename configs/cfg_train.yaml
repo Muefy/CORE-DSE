@@ -1,10 +1,11 @@
+# 本次修改：模型名称统一为 CORE，分支通道参数使用 ce_hidden_dim。
 exp_info: 
-  "数据集：Joint_Task_Normal；模型：MoDiX-Net；主干：JNF。"
+  "数据集：Joint_Task_Normal；模型：CORE；主干：JNF。"
 
-network: MoDiX-Net_JNF
+network: JNF_CORE
 
 network_config:
-  dix_hidden_dim: 64
+  ce_hidden_dim: 64
   num_blocks: 1
   spherical_order: 7
   num_heads: 4

@@ -1,3 +1,5 @@
+# 功能：对三维目标方向数据执行 CORE-DSE 推理与评估。
+# 本次修改：模型导入路径更新为 models.SpatialNet_CORE.CORE。
 import os
 import shutil
 import ast
@@ -10,7 +12,7 @@ from tqdm import tqdm
 from omegaconf import OmegaConf
 import datetime
 
-from models.MoDiXNet_SpatialNet import MoDiXNet as Model
+from models.SpatialNet_CORE import CORE as Model
 
 def parse_spherical_doa(value):
     """将 CSV 中的 "(方位角,俯仰角)" 解析为两个浮点数。"""
