@@ -1110,7 +1110,7 @@ class COREComplexityProfiler:
     def print_report(self) -> dict[str, float | int]:
         """执行统计、打印统一格式报告并返回原始结果。"""
         stats = self.profile()
-        print("==================== Coarse Extractor (CE) MACs ========================")
+        print("==================== CE MACs ========================")
         print(
             "Input Proj.:        "
             f"{stats['input_projection_macs'] / 1e9:.3f} GMACs "
@@ -1126,10 +1126,10 @@ class COREComplexityProfiler:
             f"{stats['lgm_macs'] / 1e9:.3f} GMACs "
             f"({stats['lgm_macs_ratio'] * 100:.1f}%)"
         )
-        print(f"Coarse Extractor (CE):           {stats['ce_macs'] / 1e9:.3f} GMACs")
+        print(f"CE:           {stats['ce_macs'] / 1e9:.3f} GMACs")
         print("===============================================================\n")
 
-        print("=============== Coarse Extractor (CE) Params ===========================")
+        print("=============== CE Params ===========================")
         print(
             "Input Proj.:        "
             f"{stats['input_projection_params'] / 1e6:.3f} M "
@@ -1145,23 +1145,23 @@ class COREComplexityProfiler:
             f"{stats['lgm_params'] / 1e6:.3f} M "
             f"({stats['lgm_params_ratio'] * 100:.1f}%)"
         )
-        print(f"Coarse Extractor (CE):           {stats['ce_params'] / 1e6:.3f} M")
+        print(f"CE:           {stats['ce_params'] / 1e6:.3f} M")
         print("===============================================================\n")
 
         print("================ Total Complexity (ptflops) ==================")
         print(
-            "Coarse Extractor (CE) MACs:   "
+            "CE MACs:   "
             f"{stats['ce_macs'] / 1e9:.3f} GMACs "
             f"({stats['ce_macs_ratio'] * 100:.1f}%)"
         )
-        print(f"Fine Enhancer (FE) MACs:   {stats['fe_macs'] / 1e9:.3f} GMACs")
+        print(f"FE MACs:   {stats['fe_macs'] / 1e9:.3f} GMACs")
         print(f"Total MACs:      {stats['total_macs'] / 1e9:.3f} GMACs")
         print(
-            "Coarse Extractor (CE) Params: "
+            "CE Params: "
             f"{stats['ce_params'] / 1e6:.3f} M "
             f"({stats['ce_params_ratio'] * 100:.1f}%)"
         )
-        print(f"Fine Enhancer (FE) Params: {stats['fe_params'] / 1e6:.3f} M")
+        print(f"FE Params: {stats['fe_params'] / 1e6:.3f} M")
         print(f"Total Params:    {stats['total_params'] / 1e6:.3f} M")
         print("===============================================================\n")
         return stats

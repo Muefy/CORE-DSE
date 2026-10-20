@@ -1726,7 +1726,7 @@ class COREComplexityProfiler:
         """执行复杂度与因果性统计，打印中文报告并返回原始结果。"""
         stats = self.profile()
         stats.update(self.check_causality())
-        print("===================== CE 前端计算量 ==========================")
+        print("===================== CE 计算量 ==========================")
         print(
             "输入投影：          "
             f"{stats['input_projection_macs'] / 1e9:.3f} GMACs "
@@ -1742,10 +1742,10 @@ class COREComplexityProfiler:
             f"{stats['lgm_macs'] / 1e9:.3f} GMACs "
             f"({stats['lgm_macs_ratio'] * 100:.1f}%)"
         )
-        print(f"前端合计：          {stats['ce_macs'] / 1e9:.3f} GMACs")
+        print(f"CE 合计：          {stats['ce_macs'] / 1e9:.3f} GMACs")
         print("===============================================================\n")
 
-        print("===================== CE 前端参数量 ==========================")
+        print("===================== CE 参数量 ==========================")
         print(
             "输入投影：          "
             f"{stats['input_projection_params'] / 1e6:.3f} M "
@@ -1761,23 +1761,23 @@ class COREComplexityProfiler:
             f"{stats['lgm_params'] / 1e6:.3f} M "
             f"({stats['lgm_params_ratio'] * 100:.1f}%)"
         )
-        print(f"前端合计：          {stats['ce_params'] / 1e6:.3f} M")
+        print(f"CE 合计：          {stats['ce_params'] / 1e6:.3f} M")
         print("===============================================================\n")
 
         print("=================== 总复杂度（ptflops）=======================")
         print(
-            "前端计算量：      "
+            "CE 计算量：      "
             f"{stats['ce_macs'] / 1e9:.3f} GMACs "
             f"({stats['ce_macs_ratio'] * 100:.1f}%)"
         )
-        print(f"主干计算量：      {stats['fe_macs'] / 1e9:.3f} GMACs")
+        print(f"FE 计算量：      {stats['fe_macs'] / 1e9:.3f} GMACs")
         print(f"总计算量：        {stats['total_macs'] / 1e9:.3f} GMACs")
         print(
-            "前端参数量：      "
+            "CE 参数量：      "
             f"{stats['ce_params'] / 1e6:.3f} M "
             f"({stats['ce_params_ratio'] * 100:.1f}%)"
         )
-        print(f"主干参数量：      {stats['fe_params'] / 1e6:.3f} M")
+        print(f"FE 参数量：      {stats['fe_params'] / 1e6:.3f} M")
         print(f"总参数量：        {stats['total_params'] / 1e6:.3f} M")
         print("===============================================================\n")
 
