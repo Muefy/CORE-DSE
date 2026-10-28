@@ -347,7 +347,7 @@ class TFGCA(nn.Module):
 class LGM(nn.Module):
     """局部门控混合器（Local Gated Mixer，LGM）。
 
-    固定使用 T-GConv 建模局部时间上下文，再执行门控混合。
+    使用 T-GConv 建模局部时间上下文，再执行门控混合。
 
     参数:
         hidden_dim: 输入和输出特征通道数 C。

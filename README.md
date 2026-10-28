@@ -38,4 +38,4 @@ CE 为粗提取器，FE 为精细增强器；所有模型的主类均为 `CORE`�
 | `utils/evaluation/calculate_intrusive.py` | 独立批量计算 SDR、SI-SNR、PESQ、ESTOI。 |
 | `utils/evaluation/calculate_dnsmos.py` | 批量计算 DNSMOS，供推理脚本调用。 |
 
-配置：`configs/cfg_train.yaml` 用于训练；`configs/cfg_infer.yaml` 指定推理使用的实验目录与检查点。
+配置：`configs/cfg_train.yaml` 用于训练；`configs/cfg_infer.yaml` 指定推理使用的实验目录与检查点。各模型可共用一个配置文件`configs/cfg_train.yaml`，其中注释掉的内容为 SpatialNet-CORE 的默认训练配置

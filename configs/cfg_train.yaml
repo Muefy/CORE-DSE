@@ -1,12 +1,14 @@
 exp_info: 
   "数据集：Joint_Task_Normal；模型：CORE；主干：JNF。"
+  # "数据集：Joint_Task_Harder_v1；模型：CORE；主干：SpatialNet。"
 
 network: JNF_CORE
+# network: SpatialNet_CORE
 
 network_config:
   ce_hidden_dim: 64
   num_blocks: 1
-  spherical_order: 7
+  spherical_order: 5
   num_heads: 4
   ffn_multiplier: 1
   temporal_kernel_size: 5
@@ -16,6 +18,7 @@ Data:
   fs: 16000
   dataset: LibriSpeech
   type: Joint_Task_Normal
+  # type: Joint_Task_Harder_v1
 
 FFT:
   n_fft: 512
@@ -23,7 +26,7 @@ FFT:
   win_length: 512
 
 DDP:
-  world_size: 2
+  world_size: 2  # 由训练脚本自动修改
 
 optimizer:
   lr: 0.001
@@ -51,12 +54,14 @@ train_dataset:
   csv_path: /data/ssd1/wentao.hua/DataSet/${Data.type}/train/train.csv
   length_in_seconds: 4
   num_data_tot: 60000
+  # num_data_tot: 100000
   num_data_per_epoch: 10000
   random_start_point: False
   train: True
 
 train_dataloader: 
   batch_size: 4
+  # batch_size: 2
   num_workers: 4
   drop_last: True
   pin_memory: True
@@ -70,6 +75,7 @@ validation_dataset:
 
 validation_dataloader:
   batch_size: 4
+  # batch_size: 2
   num_workers: 4
   pin_memory: True
 
@@ -77,6 +83,8 @@ trainer:
   epochs: 250
   save_checkpoint_interval: 1
   clip_grad_norm_value: 3.0
-  exp_path: /data/ssd1/yifei.yang/EXP_Results/${Data.dataset}/${Data.type}/${network}
+  # TODO: 填写输出路径
+  exp_path: XXX/${Data.dataset}/${Data.type}/${network}
   resume: false
-  resume_path: /data/ssd1/yifei.yang/EXP_Results/LibriSpeech/Joint_Task_Harder_v1/MoDiX_TFGridNet_v1_2026-09-10-21h31m
+  # TODO: 若恢复训练，填写检查点实验路径
+  resume_path: XXX

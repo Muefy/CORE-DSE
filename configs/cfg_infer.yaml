@@ -5,7 +5,7 @@ Data:
   ckpt_name: best_model_XXX
 
 network:
-  # TODO: 填写本地已有实验的外部目录。
+  # TODO: 填写已有实验的外部目录
   exp_path: XXX
   config: ${network.exp_path}/config.yaml
   checkpoint: ${network.exp_path}/checkpoints/${Data.ckpt_name}.tar

@@ -37,7 +37,7 @@ def main(args):
     cfg = OmegaConf.load(args.config)
 
     test_dirs = [
-        "E:/Programs/Python/Speech_Enhancement/Datasets/LibriSpeech/data_test_260607_harder_v1",
+        "/data/hdd0/wentao.hua/DataSets/Joint_Task_Harder_v1/test",
     ]
 
     device = torch.device(f"cuda:{args.device}" if torch.cuda.is_available() else "cpu")
