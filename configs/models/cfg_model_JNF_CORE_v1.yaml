@@ -1,0 +1,26 @@
+network: JNF_CORE_v1
+
+network_config:
+  stft_length: 512
+  stft_shift: 256
+  sample_rate: 16000
+  n_channels: 6
+  use_spectral_branch: true
+  spectral_num_blocks: 1
+  spectral_ce_hidden_dim: 64
+  use_ipd_branch: true
+  ipd_num_blocks: 1
+  ipd_ce_hidden_dim: 64
+  encoding_type: spherical_harmonic
+  one_hot_num_classes: 360
+  fourier_order: 16
+  spherical_order: 5
+  tf_gca_mode: swapped_explicit
+  num_heads: 4
+  ffn_multiplier: 1
+  conv_mode: SwiGLU
+  conv_groups: 16
+  temporal_kernel_size: 5
+  frequency_kernel_size: 3
+  dropout: 0.0
+  fe_projection_dim: null

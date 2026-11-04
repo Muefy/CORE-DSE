@@ -1,0 +1,13 @@
+# 选择共享默认值、模型和数据预设；下方可覆盖任意已支持参数。
+
+includes:
+  - ../defaults/cfg_training_defaults.yaml
+  - ../defaults/cfg_runtime_defaults.yaml
+  - ../defaults/cfg_loss_hybrid.yaml
+  - ../models/cfg_model_JNF_CORE.yaml
+  - ../datasets/cfg_dataset_normal_2D.yaml
+
+task: extraction_2d
+
+exp_info: |
+  模型：JNF_CORE；任务：extraction_2d。

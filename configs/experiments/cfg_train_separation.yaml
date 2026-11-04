@@ -1,0 +1,17 @@
+# 选择共享默认值、模型和数据预设；下方可覆盖任意已支持参数。
+
+includes:
+  - ../defaults/cfg_training_defaults.yaml
+  - ../defaults/cfg_runtime_defaults.yaml
+  - ../datasets/cfg_dataset_separation.yaml
+
+task: separation
+
+network: bind_actual_model
+
+network_config: {}
+
+exp_info: |
+  接入入口：请直接导入实际模型，并补齐模型构造参数。
+
+loss: {}

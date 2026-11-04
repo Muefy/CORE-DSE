@@ -1,0 +1,11 @@
+# Python 3.10及以上；PyTorch按设备选择相应发行包。
+torch>=2.8
+numpy>=1.24
+soundfile>=0.12
+omegaconf>=2.3
+PyYAML>=6
+einops>=0.8
+scipy>=1.10
+pesq>=0.0.4
+rich>=13
+tensorboard>=2.14

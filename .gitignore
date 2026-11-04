@@ -1,3 +1,7 @@
-# 忽略 Python 运行缓存。
+# Python缓存及运行产物。
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.venv/
+/experiments/
+*.tmp

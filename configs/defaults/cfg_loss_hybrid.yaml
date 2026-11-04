@@ -1,0 +1,10 @@
+# 原 HybridLoss 的参数预设。
+
+loss:
+  n_fft: 512                   # 原 HybridLoss 的 FFT 点数
+  hop_len: 256                 # STFT 帧移
+  win_len: 512                 # STFT 窗长
+  compress_factor: 0.3         # 谱压缩指数
+  eps: 1.0e-12                 # 原数值稳定项
+  lamda_ri: 30                 # 复谱损失权重
+  lamda_mag: 70                # 幅度谱损失权重

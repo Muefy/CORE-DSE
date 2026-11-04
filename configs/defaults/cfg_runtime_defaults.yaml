@@ -1,0 +1,15 @@
+# 共享运行默认值；一个 seed 管理模型和全部数据随机流。
+
+runtime:
+  device: auto                 # auto、cpu 或 cuda
+  gpu_ids: [0]                 # 当前进程可见的 GPU 编号
+  cpu_processes: 1             # CPU/Gloo 进程数
+  cpu_threads: 4               # 每进程 CPU 计算线程数
+  num_workers: 4               # 每进程数据读取 worker 数
+  seed: 10                    # 唯一根随机种子
+  deterministic: true         # 不支持确定性计算的算子明确报错
+  resume_path: null           # 完整续训的实验目录
+  init_checkpoint: null       # 新实验的权重初始化文件，与续训互斥
+  log_interval: 20            # 动态面板或文本进度的微批次间隔
+  tensorboard: false           # 是否保存 TensorBoard 日志
+  validation_batch_size: 4     # 每进程验证微批量
