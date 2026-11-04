@@ -1,6 +1,21 @@
 # CORE-DSE 训练框架
 
-原生 PyTorch 训练与验证框架。模型、Dataset、损失由入口直接导入，公共循环集中在 `utils/training/`。现有五个模型源码保持不变；CE 为粗提取器，FE 为精细增强器。
+原生 PyTorch 训练与验证框架。模型、Dataset、损失由入口直接导入，公共循环集中在 `utils/training/`。模型文件统一放在 `models/` 根目录；CE 为粗提取器，FE 为精细增强器。
+
+## 模型命名
+
+| 文件系列 | 模型主类 | 说明 |
+|---|---|---|
+| `JNF_CORE*.py` | `CORE` | FT-JNF 系列，v4 为不含 CE 的特征融合消融模型 |
+| `SpatialNet_CORE*.py` | `CORE` | SpatialNet 系列及逐层条件融合变体 |
+| `EaBNet_CORE*.py` | `CORE` | EaBNet 系列 |
+| `TFGridNet_CORE_v1.py` | `CORE` | TFGridNet 作为 FE 的模型 |
+| `SCFusion_JNF*.py` | `SCFusionJNF` | SoundCompass 风格特征融合与 FT-JNF |
+| `SoundCompass_DSE.py` | `SoundCompassDSE` | SoundCompass/DeepASA 的 DSE 改编 |
+
+版本号和 `_probe` 后缀沿用迁移来源；同名文件采用功能更完整的迁移版本，并保留该迁移版本原有的默认参数。CORE 系列使用 `LGM`、`ConditionFusionBlock`、`CoarseExtractorBranch` 及对应的 CE/FE 参数名。JNF v4 和独立架构保留准确的特征融合、前端及主干术语。
+
+内部成员改名会改变 `state_dict` 键和 Probe 捕获中的模块路径；模型文件不提供旧文件名、旧构造参数或旧权重键的兼容层。第三方来源说明和可选扩展回退机制保留。
 
 ## 运行与配置
 

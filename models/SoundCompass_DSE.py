@@ -865,9 +865,9 @@ class SoundCompassDSEComplexityProfiler:
     激活、softmax、STFT/iSTFT 和实/虚部复数组装不计入 MACs。
     """
 
-    def __init__(self, model: "MoDiXNet", n_samples: int = 16000, batch_size: int = 1):
-        if not isinstance(model, MoDiXNet):
-            raise TypeError("model 必须是 MoDiXNet 实例")
+    def __init__(self, model: "SoundCompassDSE", n_samples: int = 16000, batch_size: int = 1):
+        if not isinstance(model, SoundCompassDSE):
+            raise TypeError("model 必须是 SoundCompassDSE 实例")
         if n_samples <= 0 or batch_size <= 0:
             raise ValueError("n_samples 和 batch_size 必须为正数")
         self.model = model
@@ -1371,7 +1371,7 @@ class SoundCompassDSEComplexityProfiler:
         return stats
 
 
-class MoDiXNet(nn.Module):
+class SoundCompassDSE(nn.Module):
     """可直接接入当前 DSE 训练脚本的 SoundCompass-DeepASA 模型。
 
     参数:
@@ -1379,7 +1379,7 @@ class MoDiXNet(nn.Module):
         target_dirs: [B] 方位角，或 [B, 2] 的方位角/俯仰角，单位为度。
         stft_length: STFT 窗长和 FFT 点数，默认 512。
         stft_shift: STFT 帧移，默认 256。
-        n_layers: DeepASA 的 DeFTANblock 层数，默认 6。
+        n_layers: DeepASA 的 DeFTANblock 层数，默认 3。
     """
 
     def __init__(
@@ -1530,16 +1530,13 @@ class MoDiXNet(nn.Module):
         return enhanced_td
 
 
-# 便于在实验脚本中用语义化名称导入，同时保留项目既有 Model=MoDiXNet 用法。
-SoundCompassSpectralMapper = MoDiXNet
-SoundCompassDSE = MoDiXNet
 
 
 if __name__ == "__main__":
     # 直接运行本脚本时只输出三种口径的总计算量和参数量。
     torch.manual_seed(16)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = MoDiXNet().to(device).eval()
+    model = SoundCompassDSE().to(device).eval()
     try:
         SoundCompassDSEComplexityProfiler(model).print_report()
     except Exception as error:

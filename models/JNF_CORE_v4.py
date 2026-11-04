@@ -1,4 +1,4 @@
-"""MoDiX-Net JNF v4：原始频谱与 DOA 时频特征双分支消融模型。
+"""CORE-DSE JNF v4：原始频谱与 DOA 时频特征双分支消融模型。
 
 本脚本仅保留原始多通道复数频谱分支、beam/phase_distance 二选一的
 DOA 特征分支、主干输入投影和 FT-JNF 主干，用于对比不同 DOA 融合方式。
@@ -63,6 +63,7 @@ class DASBeamFeature(nn.Module):
         sound_speed: float = 343.0,
         reference_channel: int = 0,
     ):
+        """初始化延迟求和波束特征的阵列与传播参数。"""
         super().__init__()
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
@@ -149,6 +150,7 @@ class PhaseDistanceFeature(nn.Module):
         sound_speed: float = 343.0,
         eps: float = 1.0e-8,
     ):
+        """初始化相位距离特征的阵列与传播参数。"""
         super().__init__()
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
@@ -253,6 +255,7 @@ class FTJNF(nn.Module):
         n_lstm_hidden2: int = 128,
         dropout: float = 0.0,
     ):
+        """初始化频率与时间维度的 JNF 增强网络。"""
         super().__init__()
         if input_dim <= 0:
             raise ValueError(f"input_dim 必须为正数，当前为 {input_dim}")
@@ -308,7 +311,7 @@ class FTJNF(nn.Module):
         return self.mask_activation(x)
 
 
-class MoDiXNet(nn.Module):
+class CORE(nn.Module):
     """组装原始频谱与 DOA 特征双分支的 FT-JNF 增强模型。
 
     输入参数:
@@ -327,7 +330,7 @@ class MoDiXNet(nn.Module):
         use_spectral_branch: bool = True,
         use_doa_branch: bool = True,
         doa_feature_type: str = "phase_distance",
-        backbone_projection_dim: int | None = 128,
+        fe_projection_dim: int | None = 128,
     ):
         """初始化 v4 模型及其可选的 beam/phase_distance DOA 分支。"""
         super().__init__()
@@ -339,7 +342,7 @@ class MoDiXNet(nn.Module):
             raise ValueError(f"sample_rate 必须为正数，当前为 {sample_rate}")
         if n_channels != 6:
             raise ValueError(
-                "MoDiXNet v4 固定使用六麦水平圆阵，n_channels 必须为 6"
+                "CORE v4 固定使用六麦水平圆阵，n_channels 必须为 6"
             )
         if not isinstance(use_spectral_branch, bool):
             raise TypeError("use_spectral_branch 必须是 bool")
@@ -352,14 +355,14 @@ class MoDiXNet(nn.Module):
                 f"doa_feature_type 必须是 {DOA_FEATURE_TYPES} 之一，"
                 f"当前为 {doa_feature_type!r}"
             )
-        if backbone_projection_dim is not None and (
-            not isinstance(backbone_projection_dim, int)
-            or isinstance(backbone_projection_dim, bool)
-            or backbone_projection_dim <= 0
+        if fe_projection_dim is not None and (
+            not isinstance(fe_projection_dim, int)
+            or isinstance(fe_projection_dim, bool)
+            or fe_projection_dim <= 0
         ):
             raise ValueError(
-                "backbone_projection_dim 必须为正整数或 None，"
-                f"当前为 {backbone_projection_dim}"
+                "fe_projection_dim 必须为正整数或 None，"
+                f"当前为 {fe_projection_dim}"
             )
 
         self.stft_length = stft_length
@@ -369,7 +372,7 @@ class MoDiXNet(nn.Module):
         self.use_spectral_branch = use_spectral_branch
         self.use_doa_branch = use_doa_branch
         self.doa_feature_type = doa_feature_type
-        self.backbone_projection_dim = backbone_projection_dim
+        self.fe_projection_dim = fe_projection_dim
         self.reference_channel = 0
         self.cirm_K = 10.0
         self.cirm_C = 0.1
@@ -394,25 +397,25 @@ class MoDiXNet(nn.Module):
 
         spectral_feature_channels = 2 * n_channels
         doa_feature_channels = self.doa_feature_encoder.output_channels
-        self.frontend_output_dim = 0
+        self.feature_fusion_output_dim = 0
         if use_spectral_branch:
-            self.frontend_output_dim += spectral_feature_channels
+            self.feature_fusion_output_dim += spectral_feature_channels
         if use_doa_branch:
-            self.frontend_output_dim += doa_feature_channels
+            self.feature_fusion_output_dim += doa_feature_channels
 
-        self.backbone_input_dim = (
-            backbone_projection_dim
-            if backbone_projection_dim is not None
-            else self.frontend_output_dim
+        self.fe_input_dim = (
+            fe_projection_dim
+            if fe_projection_dim is not None
+            else self.feature_fusion_output_dim
         )
-        self.backbone_input_projection = None
-        if backbone_projection_dim is not None:
-            self.backbone_input_projection = nn.Conv2d(
-                self.frontend_output_dim,
-                backbone_projection_dim,
+        self.fe_input_projection = None
+        if fe_projection_dim is not None:
+            self.fe_input_projection = nn.Conv2d(
+                self.feature_fusion_output_dim,
+                fe_projection_dim,
                 kernel_size=1,
             )
-        self.ft_jnf = FTJNF(input_dim=self.backbone_input_dim)
+        self.ft_jnf = FTJNF(input_dim=self.fe_input_dim)
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
         """将 [B, 6, samples] 时域信号转换为 [B, 6, F, T] 复数 STFT。"""
@@ -465,7 +468,7 @@ class MoDiXNet(nn.Module):
             / (self.cirm_K + self.cirm_K * compressed_mask)
         )
 
-    def _run_frontend(
+    def _build_fused_feature_from_stft(
         self,
         noisy_stft: torch.Tensor,
         target_dirs: torch.Tensor | None,
@@ -492,9 +495,9 @@ class MoDiXNet(nn.Module):
         """执行双分支特征融合、CRM 估计和参考通道波形重建。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
-        fused_feature = self._run_frontend(noisy_stft, target_dirs)
-        if self.backbone_input_projection is not None:
-            fused_feature = self.backbone_input_projection(fused_feature)
+        fused_feature = self._build_fused_feature_from_stft(noisy_stft, target_dirs)
+        if self.fe_input_projection is not None:
+            fused_feature = self.fe_input_projection(fused_feature)
         compressed_mask = self.ft_jnf(fused_feature)
         speech_mask = self._get_complex_masks_from_stacked(compressed_mask)
         estimated_stft = noisy_stft[:, self.reference_channel, ...] * speech_mask
@@ -507,22 +510,23 @@ class MoDiXNet(nn.Module):
             f"use_spectral_branch={self.use_spectral_branch}, "
             f"use_doa_branch={self.use_doa_branch}, "
             f"doa_feature_type={self.doa_feature_type!r}, "
-            f"frontend_output_dim={self.frontend_output_dim}, "
-            f"backbone_input_dim={self.backbone_input_dim}"
+            f"feature_fusion_output_dim={self.feature_fusion_output_dim}, "
+            f"fe_input_dim={self.fe_input_dim}"
         )
 
 
-class MoDiXComplexityProfiler:
+class COREComplexityProfiler:
     """统计 v4 的主干输入投影、FT-JNF 主干和总复杂度。"""
 
     def __init__(
         self,
-        model: MoDiXNet,
+        model: CORE,
         n_samples: int = 16000,
         batch_size: int = 1,
     ):
-        if not isinstance(model, MoDiXNet):
-            raise TypeError("model 必须是 MoDiXNet 实例")
+        """配置待统计模型、输入长度及批量大小。"""
+        if not isinstance(model, CORE):
+            raise TypeError("model 必须是 CORE 实例")
         if n_samples <= 0 or batch_size <= 0:
             raise ValueError("n_samples 和 batch_size 必须为正数")
         self.model = model
@@ -558,26 +562,26 @@ class MoDiXComplexityProfiler:
         """统计主干输入投影、FT-JNF 主干及总量。"""
         projection_macs = 0
         projection_params = 0
-        if self.model.backbone_input_projection is not None:
+        if self.model.fe_input_projection is not None:
             projection_macs, projection_params = self._profile_module(
-                self.model.backbone_input_projection,
+                self.model.fe_input_projection,
                 (
-                    self.model.backbone_input_projection.in_channels,
+                    self.model.fe_input_projection.in_channels,
                     self.n_freq,
                     self.n_times,
                 ),
                 self.batch_size,
             )
 
-        backbone_macs, backbone_params = self._profile_module(
+        fe_macs, fe_params = self._profile_module(
             self.model.ft_jnf,
-            (self.model.backbone_input_dim, self.n_freq, self.n_times),
+            (self.model.fe_input_dim, self.n_freq, self.n_times),
             self.batch_size,
         )
-        frontend_macs = projection_macs
-        frontend_params = projection_params
-        total_macs = frontend_macs + backbone_macs
-        total_params = frontend_params + backbone_params
+        feature_fusion_macs = projection_macs
+        feature_fusion_params = projection_params
+        total_macs = feature_fusion_macs + fe_macs
+        total_params = feature_fusion_params + fe_params
         unique_model_params = sum(
             parameter.numel()
             for parameter in self.model.parameters()
@@ -587,18 +591,18 @@ class MoDiXComplexityProfiler:
             raise RuntimeError("分模块参数量之和与模型唯一可训练参数量不一致")
 
         return {
-            "backbone_projection_macs": projection_macs,
-            "frontend_macs": frontend_macs,
-            "backbone_macs": backbone_macs,
+            "fe_projection_macs": projection_macs,
+            "feature_fusion_macs": feature_fusion_macs,
+            "fe_macs": fe_macs,
             "total_macs": total_macs,
-            "backbone_projection_params": projection_params,
-            "frontend_params": frontend_params,
-            "backbone_params": backbone_params,
+            "fe_projection_params": projection_params,
+            "feature_fusion_params": feature_fusion_params,
+            "fe_params": fe_params,
             "total_params": total_params,
-            "frontend_macs_ratio": frontend_macs / total_macs
+            "feature_fusion_macs_ratio": feature_fusion_macs / total_macs
             if total_macs > 0
             else 0.0,
-            "frontend_params_ratio": frontend_params / total_params
+            "feature_fusion_params_ratio": feature_fusion_params / total_params
             if total_params > 0
             else 0.0,
         }
@@ -606,20 +610,20 @@ class MoDiXComplexityProfiler:
     def print_report(self) -> dict[str, float | int]:
         """打印复杂度统计结果并返回原始统计字典。"""
         stats = self.profile()
-        print("==================== v4 Frontend MACs ========================")
-        print(f"Backbone Proj.: {stats['backbone_projection_macs'] / 1e9:.3f} GMACs")
-        print(f"Frontend:       {stats['frontend_macs'] / 1e9:.3f} GMACs")
+        print("==================== v4 Feature Fusion MACs ========================")
+        print(f"FE Input Proj.: {stats['fe_projection_macs'] / 1e9:.3f} GMACs")
+        print(f"Feature Fusion:       {stats['feature_fusion_macs'] / 1e9:.3f} GMACs")
         print("===============================================================\n")
-        print("==================== v4 Frontend Params ======================")
-        print(f"Backbone Proj.: {stats['backbone_projection_params'] / 1e6:.3f} M")
-        print(f"Frontend:       {stats['frontend_params'] / 1e6:.3f} M")
+        print("==================== v4 Feature Fusion Params ======================")
+        print(f"FE Input Proj.: {stats['fe_projection_params'] / 1e6:.3f} M")
+        print(f"Feature Fusion:       {stats['feature_fusion_params'] / 1e6:.3f} M")
         print("===============================================================\n")
         print("==================== v4 Total Complexity =====================")
-        print(f"Frontend MACs:  {stats['frontend_macs'] / 1e9:.3f} GMACs")
-        print(f"Backbone MACs:  {stats['backbone_macs'] / 1e9:.3f} GMACs")
+        print(f"Feature Fusion MACs:  {stats['feature_fusion_macs'] / 1e9:.3f} GMACs")
+        print(f"FE MACs:  {stats['fe_macs'] / 1e9:.3f} GMACs")
         print(f"Total MACs:     {stats['total_macs'] / 1e9:.3f} GMACs")
-        print(f"Frontend Params:{stats['frontend_params'] / 1e6:.3f} M")
-        print(f"Backbone Params:{stats['backbone_params'] / 1e6:.3f} M")
+        print(f"Feature Fusion Params:{stats['feature_fusion_params'] / 1e6:.3f} M")
+        print(f"FE Params:{stats['fe_params'] / 1e6:.3f} M")
         print(f"Total Params:   {stats['total_params'] / 1e6:.3f} M")
         print("===============================================================")
         return stats
@@ -635,11 +639,11 @@ if __name__ == "__main__":
         "use_spectral_branch": True,
         "use_doa_branch": True,
         "doa_feature_type": "beam",
-        "backbone_projection_dim": 128,
+        "fe_projection_dim": 128,
     }
-    model = MoDiXNet(**args).cpu().eval()
+    model = CORE(**args).cpu().eval()
     print(model)
     try:
-        MoDiXComplexityProfiler(model).print_report()
+        COREComplexityProfiler(model).print_report()
     except Exception as error:
         print(f"ptflops complexity check failed (optional): {error}")

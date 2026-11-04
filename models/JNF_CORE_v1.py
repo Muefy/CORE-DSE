@@ -1,4 +1,4 @@
-"""实现支持频谱与空间分支、方向编码及融合方式消融的 FT-JNF CORE-DSE 模型。"""
+"""CORE-DSE：支持分支选择、CE 绕过和主干输入投影的 FT-JNF 增强模型。"""
 
 import copy
 import math
@@ -58,6 +58,7 @@ class _OneHotEncoder(nn.Module):
     """
 
     def __init__(self, num_classes: int = 360):
+        """初始化水平方位角类别数量。"""
         super().__init__()
         if (
             not isinstance(num_classes, int)
@@ -91,6 +92,7 @@ class _ComplexExponentialEncoder(nn.Module):
     """
 
     def __init__(self, stft_length: int = 512, sample_rate: int = 16000):
+        """初始化复指数方向编码的频率和阵列参数。"""
         super().__init__()
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
@@ -125,6 +127,7 @@ class _FourierEncoder(nn.Module):
     """
 
     def __init__(self, fourier_order: int = 16):
+        """初始化傅里叶方向编码阶数。"""
         super().__init__()
         if (
             not isinstance(fourier_order, int)
@@ -152,6 +155,7 @@ class _SphericalHarmonicEncoder(nn.Module):
     """将一维或二维 DOA 编码为复球谐系数的实值堆叠。"""
 
     def __init__(self, spherical_order: int = 7):
+        """初始化球谐方向编码阶数和输出维度。"""
         super().__init__()
         if spherical_order < 0:
             raise ValueError(
@@ -279,7 +283,7 @@ class _SphericalHarmonicEncoder(nn.Module):
 
 
 class ConditionEncoder(nn.Module):
-    """将原始 DOA 编码为供 CE 分支使用的方向条件特征。
+    """将原始 DOA 转换为供 CE 分支 使用的多类型条件特征。
 
     参数:
         encoding_type: 条件编码类型，支持 one-hot、复指数、Fourier 和球谐。
@@ -299,6 +303,7 @@ class ConditionEncoder(nn.Module):
         stft_length: int = 512,
         sample_rate: int = 16000,
     ):
+        """按所选方式创建方向条件编码器。"""
         super().__init__()
         if encoding_type not in CONDITION_ENCODING_TYPES:
             raise ValueError(
@@ -331,9 +336,9 @@ class ConditionEncoder(nn.Module):
 
 
 class TFGCA(nn.Module):
-    """支持四种 Q/K/V 计算模式的时频门控交叉注意力（TF-GCA）。
+    """支持三种 Q/K/V 计算方式的时频点级门控交叉注意力（TF-GCA）。
 
-    TF-GCA 的全称为 Time-Frequency Gated Cross-Attention（时频门控交叉注意力）。
+    TF-GCA 的全称为 Time-Frequency Bin-Wise Gated Cross-Attention。
 
     ``standard_folded`` 和 ``standard_explicit`` 均使用主特征作为 Query、
     方向条件作为 Key/Value；``swapped_explicit`` 和 ``swapped_folded``
@@ -360,6 +365,7 @@ class TFGCA(nn.Module):
         norm_eps: float = 1.0e-5,
         bias: bool = True,
     ):
+        """初始化条件交叉注意力的投影与门控参数。"""
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
@@ -725,9 +731,7 @@ class TFGCA(nn.Module):
 
 
 class LGM(nn.Module):
-    """局部门控混合器（Local Gated Mixer，LGM），支持多种卷积消融配置。
-
-    T-GConv 使用时间分组卷积；SwiGLU 旁路卷积，其他模式使用指定的频率或时频卷积。
+    """卷积增强的 Swish 门控线性单元（Convolution-Enhanced SwiGLU）。
 
     参数:
         hidden_dim: 输入和输出特征通道数 C。
@@ -753,6 +757,7 @@ class LGM(nn.Module):
         norm_eps: float = 1.0e-5,
         bias: bool = True,
     ):
+        """初始化局部门控模块的投影、卷积与残差路径。"""
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
@@ -886,8 +891,8 @@ class LGM(nn.Module):
         )
 
 
-class CoarseExtractionBlock(nn.Module):
-    """依次执行 TF-GCA 方向匹配与 LGM 特征混合。
+class ConditionFusionBlock(nn.Module):
+    """由 TF-GCA 和 LGM 顺序组成的即插即用 条件融合块。
 
     参数:
         hidden_dim: 主特征通道数，对应输入 [B, C, F, T] 中的 C。
@@ -919,6 +924,7 @@ class CoarseExtractionBlock(nn.Module):
         conv_groups: int | None = None,
         dropout: float = 0.0,
     ):
+        """初始化方向条件融合与局部门控处理模块。"""
         super().__init__()
         self.tf_gca = TFGCA(
             hidden_dim=hidden_dim,
@@ -942,26 +948,26 @@ class CoarseExtractionBlock(nn.Module):
         main_feature: torch.Tensor,
         condition_feature: torch.Tensor,
     ) -> torch.Tensor:
-        """先执行方向门控交叉注意力，再执行局部门控混合器 LGM。"""
+        """先执行方向门控交叉注意力，再执行卷积增强 SwiGLU。"""
         x = self.tf_gca(main_feature, condition_feature)
         return self.lgm(x)
 
 
 class CoarseExtractorBranch(nn.Module):
-    """粗提取器 CE 的频谱或空间分支，可堆叠多个方向融合块。
+    """将已编码方向条件注入多个独立 条件融合块。
 
     参数:
         hidden_dim: 主特征通道数，对应输入 [B, C, F, T] 中的 C。
         condition_dim: 已编码方向条件的特征维度。
-        num_blocks: 顺序堆叠的方向融合块数量。
-        tf_gca_mode: 每个方向融合块使用的 TF-GCA 计算模式。
-        num_heads: 每个方向融合块中 TF-GCA 的注意力头数。
+        num_blocks: 顺序堆叠的 条件融合块 数量。
+        tf_gca_mode: 每个 条件融合块 使用的 TF-GCA 计算模式。
+        num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
         ffn_multiplier: 每个 LGM 的隐藏通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
         conv_mode: LGM 的卷积模式。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
-        dropout: 所有方向融合块共享的丢弃概率配置。
+        dropout: 所有 条件融合块 共享的丢弃概率配置。
 
     输入:
         main_feature: [B, hidden_dim, F, T] 主特征。
@@ -982,6 +988,7 @@ class CoarseExtractorBranch(nn.Module):
         conv_groups: int | None = None,
         dropout: float = 0.0,
     ):
+        """按配置堆叠粗提取分支的条件融合块。"""
         super().__init__()
         if not isinstance(num_blocks, int) or isinstance(num_blocks, bool):
             raise ValueError(f"num_blocks 必须为正整数，当前为 {num_blocks}")
@@ -995,7 +1002,7 @@ class CoarseExtractorBranch(nn.Module):
         self.output_dim = hidden_dim
         self.blocks = nn.ModuleList(
             [
-                CoarseExtractionBlock(
+                ConditionFusionBlock(
                     hidden_dim=hidden_dim,
                     condition_dim=condition_dim,
                     tf_gca_mode=tf_gca_mode,
@@ -1016,14 +1023,14 @@ class CoarseExtractorBranch(nn.Module):
         main_feature: torch.Tensor,
         condition_feature: torch.Tensor,
     ) -> torch.Tensor:
-        """将同一条件特征依次注入全部方向融合块。"""
+        """将同一条件特征依次注入全部 条件融合块。"""
         x = main_feature
         for block in self.blocks:
             x = block(x, condition_feature)
         return x
 
     def extra_repr(self) -> str:
-        """返回 CE 分支的主要堆叠配置。"""
+        """返回 CE 分支 的主要堆叠配置。"""
         return (
             f"hidden_dim={self.hidden_dim}, num_blocks={self.num_blocks}, "
             f"condition_dim={self.condition_dim}, "
@@ -1054,6 +1061,7 @@ class FTJNF(nn.Module):
         n_lstm_hidden2: int = 128,
         dropout: float = 0.0,
     ):
+        """初始化频率与时间维度的 JNF 增强网络。"""
         super().__init__()
         if input_dim <= 0:
             raise ValueError(f"input_dim 必须为正数，当前为 {input_dim}")
@@ -1114,40 +1122,12 @@ class FTJNF(nn.Module):
 
 
 class CORE(nn.Module):
-    """以可选频谱与空间 CE 分支及 FT-JNF FE 执行目标语音提取。
-
-    参数:
-        stft_length: STFT 窗长和 FFT 点数。
-        stft_shift: STFT 帧移。
-        sample_rate: 输入波形采样率，用于复指数 DOA 编码。
-        n_channels: 输入麦克风通道数。
-        use_spectral_branch: 是否启用频谱分支。
-        spectral_num_blocks: 频谱分支的方向融合块数量；为 0 时输出
-            原始特征。
-        spectral_ce_hidden_dim: CE 频谱分支的特征通道数。
-        use_ipd_branch: 是否启用 IPD 分支。
-        ipd_num_blocks: IPD 分支的方向融合块数量；为 0 时输出原始特征。
-        ipd_ce_hidden_dim: CE 空间分支的特征通道数。
-        encoding_type: DOA 条件编码类型，可选 one_hot、complex_exp、
-            fourier、spherical_harmonic。
-        one_hot_num_classes: one-hot 编码的方向类别数。
-        fourier_order: Fourier 编码采用的最高展开阶数。
-        spherical_order: 球谐编码阶数。
-        tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
-            standard_explicit、swapped_explicit、swapped_folded。
-        num_heads: 每个方向融合块中 TF-GCA 的注意力头数。
-        ffn_multiplier: LGM 的内部通道扩张倍数。
-        conv_mode: 两个分支共享的 LGM 卷积模式。
-        conv_groups: 分组卷积组数；为 None 时采用深度卷积。
-        temporal_kernel_size: 时间轴卷积核大小。
-        frequency_kernel_size: 频率轴卷积核大小。
-        dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
-        fe_projection_dim: FE 输入投影维度；为 None 时不使用投影。
+    """组装可选频谱/IPD分支、CE 分支 与 FT-JNF 的 CORE-DSE。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
         target_dirs: 单位为度；球谐编码支持 [B] 方位角或 [B, 2] 方位角与
-            俯仰角，其他编码仅支持 [B] 水平面方位角。启用任一 CE 分支处理或同时
+            俯仰角，其他编码仅支持 [B] 水平面方位角。启用任一 CE 或同时
             旁路频谱/IPD分支时必须提供；仅使用单个旁路分支时可为 None。
 
     输出:
@@ -1170,17 +1150,46 @@ class CORE(nn.Module):
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
         spherical_order: int = 5,
-        tf_gca_mode: str = "swapped_explicit",
+        tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
         ffn_multiplier: int = 1,
-        conv_mode: str = "SwiGLU",
+        conv_mode: str = "T-GConv",
         conv_groups: int | None = 16,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         dropout: float = 0.0,
         fe_projection_dim: int | None = None,
     ):
-        """初始化模型的分支、方向条件和精细增强器。"""
+        """初始化可配置的 CORE-DSE。
+
+        参数:
+            stft_length: STFT 窗长和 FFT 点数。
+            stft_shift: STFT 帧移。
+            sample_rate: 输入波形采样率，用于复指数 DOA 编码。
+            n_channels: 输入麦克风通道数。
+            use_spectral_branch: 是否启用频谱分支。
+            spectral_num_blocks: 频谱分支的 条件融合块 数量；为 0 时输出
+                原始特征。
+            spectral_ce_hidden_dim: 频谱 CE 分支的特征通道数。
+            use_ipd_branch: 是否启用 IPD 分支。
+            ipd_num_blocks: IPD 分支的 条件融合块 数量；为 0 时输出原始特征。
+            ipd_ce_hidden_dim: IPD CE 分支的特征通道数。
+            encoding_type: DOA 条件编码类型，可选 one_hot、complex_exp、
+                fourier、spherical_harmonic。
+            one_hot_num_classes: one-hot 编码的方向类别数。
+            fourier_order: Fourier 编码采用的最高展开阶数。
+            spherical_order: 球谐编码阶数。
+            tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
+                standard_explicit、swapped_explicit、swapped_folded。
+            num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
+            ffn_multiplier: LGM 的内部通道扩张倍数。
+            conv_mode: 两个分支共享的 LGM 卷积模式。
+            conv_groups: 分组卷积组数；为 None 时采用深度卷积。
+            temporal_kernel_size: 时间轴卷积核大小。
+            frequency_kernel_size: 频率轴卷积核大小。
+            dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
+            fe_projection_dim: 主干输入投影维度；为 None 时不使用投影。
+        """
         super().__init__()
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
@@ -1307,7 +1316,7 @@ class CORE(nn.Module):
             "dropout": dropout,
         }
 
-        # 分支旁路时直接拼接原始特征，不创建投影和融合参数。
+        # CE 消融时不创建无效投影和分支参数，原始特征直接参与拼接。
         self.spectral_feature_projection = None
         self.spectral_ce_branch = None
         if use_spectral_branch and spectral_num_blocks > 0:
@@ -1362,36 +1371,6 @@ class CORE(nn.Module):
                 kernel_size=1,
             )
         self.ft_jnf = FTJNF(input_dim=self.fe_input_dim)
-
-    def _load_from_state_dict(
-        self, state_dict, prefix, local_metadata, strict,
-        missing_keys, unexpected_keys, error_msgs,
-    ):
-        """加载模型权重，并处理分支、条件融合与 LGM 参数键的兼容性。"""
-        compatible_names = {
-            "signal_dix_module": "spectral_ce_branch",
-            "spatial_dix_module": "spatial_ce_branch",
-            "ce_swiglu": "lgm",
-            "dix_block": "condition_fusion_block",
-            "backbone_input_projection": "fe_input_projection",
-        }
-        for key in list(state_dict):
-            if not key.startswith(prefix):
-                continue
-            relative_key = key[len(prefix):]
-            renamed_key = prefix + ".".join(
-                compatible_names.get(part, part) for part in relative_key.split(".")
-            )
-            if renamed_key != key:
-                if renamed_key in state_dict:
-                    error_msgs.append(f"检查点同时包含兼容键 {key} 与模型键 {renamed_key}")
-                else:
-                    state_dict[renamed_key] = state_dict[key]
-                del state_dict[key]
-        super()._load_from_state_dict(
-            state_dict, prefix, local_metadata, strict,
-            missing_keys, unexpected_keys, error_msgs,
-        )
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
         """将 [B, C, samples] 时域信号转换为复数 STFT。"""
@@ -1452,7 +1431,7 @@ class CORE(nn.Module):
             / (self.cirm_K + self.cirm_K * compressed_mask)
         )
 
-    def extract_ce_feature(
+    def _extract_ce_feature_from_stft(
         self,
         noisy_stft: torch.Tensor,
         target_dirs: torch.Tensor | None,
@@ -1516,7 +1495,7 @@ class CORE(nn.Module):
         """执行可选分支融合、CRM 估计和参考通道波形重建。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
-        fused_feature = self.extract_ce_feature(noisy_stft, target_dirs)
+        fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
         if self.fe_input_projection is not None:
             fused_feature = self.fe_input_projection(fused_feature)
         compressed_mask = self.ft_jnf(fused_feature)
@@ -1543,7 +1522,7 @@ class CORE(nn.Module):
 
 
 class COREComplexityProfiler:
-    """统一统计 CORE 各模块的 MACs、参数量及占比。
+    """统一统计 CORE-DSE 各模块的 MACs、参数量及占比。
 
     参数:
         model: 待统计的 CORE 模型。
@@ -1551,7 +1530,7 @@ class COREComplexityProfiler:
         batch_size: 统计所对应的 batch 大小；MACs 随其线性缩放。
 
     统计边界:
-        CE 包含已启用的分支输入投影、CoarseExtractorBranch 和可选 FE 输入投影，
+        CE 包含已启用的分支输入投影、CoarseExtractorBranch 和可选主干输入投影，
         不包含 STFT、IPD、ConditionEncoder、CRM 恢复或 ISTFT；Total 为
         CE 与 FE 之和。TF-GCA 的投影、门控、权重折叠和 BMM
         按所选模式由自定义 ptflops Hook 统一统计。
@@ -1561,6 +1540,7 @@ class COREComplexityProfiler:
         """将双输入 TF-GCA 适配为 ptflops 所需的单输入模块。"""
 
         def __init__(self, module: nn.Module):
+            """初始化复杂度统计使用的固定方向条件。"""
             super().__init__()
             self.module = module
             self.register_buffer(
@@ -1582,6 +1562,7 @@ class COREComplexityProfiler:
         n_samples: int = 16000,
         batch_size: int = 1,
     ):
+        """配置待统计模型、输入长度及批量大小。"""
         if not isinstance(model, CORE):
             raise TypeError("model 必须是 CORE 实例")
         if n_samples <= 0 or batch_size <= 0:
@@ -1799,94 +1780,77 @@ class COREComplexityProfiler:
         }
 
     def print_report(self) -> dict[str, float | int]:
-        """执行统计、打印对齐的复杂度报告并返回原始结果。"""
+        """执行统计、打印统一格式报告并返回原始结果。"""
         stats = self.profile()
-        print("=========================== CE MACs ===========================")
+        print("==================== CE MACs ========================")
         print(
             "Input Proj.:        "
-            f"{stats['input_projection_macs'] / 1e9:10.3f} GMACs "
-            f"({stats['input_projection_macs_ratio'] * 100:5.1f}%)"
+            f"{stats['input_projection_macs'] / 1e9:.3f} GMACs "
+            f"({stats['input_projection_macs_ratio'] * 100:.1f}%)"
         )
         print(
             "TF-GCA:             "
-            f"{stats['tf_gca_macs'] / 1e9:10.3f} GMACs "
-            f"({stats['tf_gca_macs_ratio'] * 100:5.1f}%)"
+            f"{stats['tf_gca_macs'] / 1e9:.3f} GMACs "
+            f"({stats['tf_gca_macs_ratio'] * 100:.1f}%)"
         )
         print(
-            "LGM:                "
-            f"{stats['lgm_macs'] / 1e9:10.3f} GMACs "
-            f"({stats['lgm_macs_ratio'] * 100:5.1f}%)"
+            "LGM:          "
+            f"{stats['lgm_macs'] / 1e9:.3f} GMACs "
+            f"({stats['lgm_macs_ratio'] * 100:.1f}%)"
         )
         print(
             "FE Input Proj.:     "
-            f"{stats['fe_projection_macs'] / 1e9:10.3f} GMACs "
-            f"({stats['fe_projection_macs_ratio'] * 100:5.1f}%)"
+            f"{stats['fe_projection_macs'] / 1e9:.3f} GMACs "
+            f"({stats['fe_projection_macs_ratio'] * 100:.1f}%)"
         )
-        print(
-            "CE:                 "
-            f"{stats['ce_macs'] / 1e9:10.3f} GMACs"
-        )
+        print(f"CE:           {stats['ce_macs'] / 1e9:.3f} GMACs")
         print("===============================================================\n")
 
-        print("========================== CE Params ==========================")
+        print("=============== CE Params ===========================")
         print(
             "Input Proj.:        "
-            f"{stats['input_projection_params'] / 1e6:10.3f} M     "
-            f"({stats['input_projection_params_ratio'] * 100:5.1f}%)"
+            f"{stats['input_projection_params'] / 1e6:.3f} M "
+            f"({stats['input_projection_params_ratio'] * 100:.1f}%)"
         )
         print(
             "TF-GCA:             "
-            f"{stats['tf_gca_params'] / 1e6:10.3f} M     "
-            f"({stats['tf_gca_params_ratio'] * 100:5.1f}%)"
+            f"{stats['tf_gca_params'] / 1e6:.3f} M "
+            f"({stats['tf_gca_params_ratio'] * 100:.1f}%)"
         )
         print(
-            "LGM:                "
-            f"{stats['lgm_params'] / 1e6:10.3f} M     "
-            f"({stats['lgm_params_ratio'] * 100:5.1f}%)"
+            "LGM:          "
+            f"{stats['lgm_params'] / 1e6:.3f} M "
+            f"({stats['lgm_params_ratio'] * 100:.1f}%)"
         )
         print(
             "FE Input Proj.:     "
-            f"{stats['fe_projection_params'] / 1e6:10.3f} M     "
-            f"({stats['fe_projection_params_ratio'] * 100:5.1f}%)"
+            f"{stats['fe_projection_params'] / 1e6:.3f} M "
+            f"({stats['fe_projection_params_ratio'] * 100:.1f}%)"
         )
-        print(
-            "CE:                 "
-            f"{stats['ce_params'] / 1e6:10.3f} M"
-        )
+        print(f"CE:           {stats['ce_params'] / 1e6:.3f} M")
         print("===============================================================\n")
 
-        print("================= Total Complexity (ptflops) ==================")
+        print("================ Total Complexity (ptflops) ==================")
         print(
-            "CE MACs:            "
-            f"{stats['ce_macs'] / 1e9:10.3f} GMACs "
-            f"({stats['ce_macs_ratio'] * 100:5.1f}%)"
+            "CE MACs:   "
+            f"{stats['ce_macs'] / 1e9:.3f} GMACs "
+            f"({stats['ce_macs_ratio'] * 100:.1f}%)"
         )
+        print(f"FE MACs:   {stats['fe_macs'] / 1e9:.3f} GMACs")
+        print(f"Total MACs:      {stats['total_macs'] / 1e9:.3f} GMACs")
         print(
-            "FE MACs:            "
-            f"{stats['fe_macs'] / 1e9:10.3f} GMACs"
+            "CE Params: "
+            f"{stats['ce_params'] / 1e6:.3f} M "
+            f"({stats['ce_params_ratio'] * 100:.1f}%)"
         )
-        print(
-            "Total MACs:         "
-            f"{stats['total_macs'] / 1e9:10.3f} GMACs"
-        )
-        print(
-            "CE Params:          "
-            f"{stats['ce_params'] / 1e6:10.3f} M     "
-            f"({stats['ce_params_ratio'] * 100:5.1f}%)"
-        )
-        print(
-            "FE Params:          "
-            f"{stats['fe_params'] / 1e6:10.3f} M"
-        )
-        print(
-            "Total Params:       "
-            f"{stats['total_params'] / 1e6:10.3f} M"
-        )
+        print(f"FE Params: {stats['fe_params'] / 1e6:.3f} M")
+        print(f"Total Params:    {stats['total_params'] / 1e6:.3f} M")
         print("===============================================================\n")
         return stats
 
 
 if __name__ == "__main__":
+    # 直接使用模型与统一统计类的默认参数。
     torch.manual_seed(16)
     core_net = CORE().cpu().eval()
     try:

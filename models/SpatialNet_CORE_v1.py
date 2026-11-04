@@ -1,15 +1,15 @@
-# MoDiX-Net v5 Probe：参考通道频谱模型，支持 gate/掩码捕获与冻结 CE 特征提取。
-"""MoDiX-Net v5 Probe：频谱分支使用参考通道幅度或实虚部的独立端到端增强模型。
-
-IPD 分支保留多通道空间特征，支持分支选择、DiX 绕过和主干输入投影。
-观测默认关闭；开启后仅缓存激活后的 gate 与最终掩码，并可单独提取 CE 特征用于 Probe。
-"""
+"""SpatialNet-CORE v1：支持分支消融、CE 绕过和主干输入投影。"""
 
 import copy
 import math
+from typing import Optional, Tuple
 
 import torch
-from torch import nn
+import torch.nn.init as init
+from torch import Tensor, nn
+from torch.nn import MultiheadAttention
+from torch.nn.parameter import Parameter
+
 
 CONDITION_ENCODING_TYPES = (
     "one_hot",
@@ -17,17 +17,13 @@ CONDITION_ENCODING_TYPES = (
     "fourier",
     "spherical_harmonic",
 )
-SPECTRAL_INPUT_TYPES = (
-    "magnitude",
-    "real_imag",
-)
 TF_GCA_MODES = (
     "standard_folded",
     "standard_explicit",
     "swapped_explicit",
     "swapped_folded",
 )
-CE_SWIGLU_CONV_MODES = (
+LGM_CONV_MODES = (
     "SwiGLU",
     "T-GConv",
     "F-GConv",
@@ -35,7 +31,6 @@ CE_SWIGLU_CONV_MODES = (
     "FT-DPGConv",
     "2D-GConv",
 )
-
 
 def _channel_layer_norm(x: torch.Tensor, norm: nn.LayerNorm) -> torch.Tensor:
     """对 [B, C, F, T] 张量的通道维应用 LayerNorm。"""
@@ -80,7 +75,9 @@ class _OneHotEncoder(nn.Module):
     def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
         """将 [B] 方位角编码为 [B, num_classes] one-hot 特征。"""
         azimuth_deg = _validate_planar_target_dirs(target_dirs)
-        direction_indices = torch.round(azimuth_deg * self.num_classes / 360.0).long()
+        direction_indices = torch.round(
+            azimuth_deg * self.num_classes / 360.0
+        ).long()
         direction_indices = torch.remainder(
             direction_indices,
             self.num_classes,
@@ -121,7 +118,10 @@ class _ComplexExponentialEncoder(nn.Module):
         azimuth_deg = _validate_planar_target_dirs(target_dirs)
         theta_cycles = azimuth_deg / 360.0
         phase = (
-            2.0 * math.pi * theta_cycles.unsqueeze(-1) * self.digital_frequency_cycles
+            2.0
+            * math.pi
+            * theta_cycles.unsqueeze(-1)
+            * self.digital_frequency_cycles
         )
         return torch.cat((torch.cos(phase), torch.sin(phase)), dim=-1)
 
@@ -153,7 +153,12 @@ class _FourierEncoder(nn.Module):
         """将 [B] 方位角编码为 [B, 2K] Fourier 周期特征。"""
         azimuth_deg = _validate_planar_target_dirs(target_dirs)
         theta_cycles = azimuth_deg / 360.0
-        phase = 2.0 * math.pi * theta_cycles.unsqueeze(-1) * self.fourier_orders
+        phase = (
+            2.0
+            * math.pi
+            * theta_cycles.unsqueeze(-1)
+            * self.fourier_orders
+        )
         return torch.cat((torch.cos(phase), torch.sin(phase)), dim=-1)
 
 
@@ -246,10 +251,9 @@ class _SphericalHarmonicEncoder(nn.Module):
 
         if azimuth_deg.numel() == 0:
             raise ValueError("target_dirs 的 batch 维不能为空")
-        if (
-            not torch.isfinite(azimuth_deg).all()
-            or not torch.isfinite(elevation_deg).all()
-        ):
+        if not torch.isfinite(azimuth_deg).all() or not torch.isfinite(
+            elevation_deg
+        ).all():
             raise ValueError("target_dirs 不能包含 NaN 或 Inf")
         if torch.any((elevation_deg < -90.0) | (elevation_deg > 90.0)):
             raise ValueError("目标俯仰角必须位于 [-90, 90] 度")
@@ -288,7 +292,7 @@ class _SphericalHarmonicEncoder(nn.Module):
 
 
 class ConditionEncoder(nn.Module):
-    """将原始 DOA 转换为供 DiX Module 使用的多类型条件特征。
+    """将原始 DOA 转换为供 CE 分支 使用的多类型条件特征。
 
     参数:
         encoding_type: 条件编码类型，支持 one-hot、复指数、Fourier 和球谐。
@@ -375,7 +379,9 @@ class TFGCA(nn.Module):
         if condition_dim <= 0:
             raise ValueError(f"condition_dim 必须为正数，当前为 {condition_dim}")
         if mode not in TF_GCA_MODES:
-            raise ValueError(f"mode 必须是 {TF_GCA_MODES} 之一，当前为 {mode!r}")
+            raise ValueError(
+                f"mode 必须是 {TF_GCA_MODES} 之一，当前为 {mode!r}"
+            )
         if num_heads <= 0:
             raise ValueError(f"num_heads 必须为正数，当前为 {num_heads}")
         if hidden_dim % num_heads != 0:
@@ -439,24 +445,6 @@ class TFGCA(nn.Module):
             bias=bias,
         )
         self.output_dropout = nn.Dropout(dropout)
-        # 观测缓存不属于参数或持久 buffer，不进入 state_dict。
-        self.capture_gate = False
-        self.last_gates = None
-
-    def _record_gate(
-        self,
-        gates: torch.Tensor,
-    ) -> None:
-        """在推理观测开启时仅缓存 [B, H, F, T] 的激活后 gate。"""
-        if not self.capture_gate:
-            return
-        if gates.ndim != 4:
-            raise RuntimeError(
-                "TF-GCA gate 在记录前必须整理为 [B, H, F, T]，"
-                f"当前为 gates={tuple(gates.shape)}"
-            )
-        self.last_gates = gates.detach().float().cpu()
-
 
     def _build_standard_dynamic_gate(
         self,
@@ -557,16 +545,14 @@ class TFGCA(nn.Module):
             self.head_dim,
         )
 
-        dynamic_gate_weight, dynamic_gate_bias = self._build_standard_dynamic_gate(
-            key_heads
+        dynamic_gate_weight, dynamic_gate_bias = (
+            self._build_standard_dynamic_gate(key_heads)
         )
         gate_logits = (
-            torch.bmm(dynamic_gate_weight, query_flat) + dynamic_gate_bias.unsqueeze(-1)
+            torch.bmm(dynamic_gate_weight, query_flat)
+            + dynamic_gate_bias.unsqueeze(-1)
         ) * self.scale
         gates = self.gate_activation(gate_logits)
-        self._record_gate(
-            gates.reshape(n_batch, self.num_heads, n_freq, n_times),
-        )
 
         dynamic_output_basis = self._build_dynamic_output_basis(value_heads)
         attention_output = torch.bmm(dynamic_output_basis, gates)
@@ -611,7 +597,6 @@ class TFGCA(nn.Module):
         )
         gate_logits = (query_heads * key_heads).sum(dim=2) * self.scale
         gates = self.gate_activation(gate_logits).unsqueeze(2)
-        self._record_gate(gates.squeeze(2))
         gated_value = (gates * value_heads).reshape(
             n_batch,
             self.hidden_dim,
@@ -650,7 +635,6 @@ class TFGCA(nn.Module):
         )
         gate_logits = (query_heads * key_heads).sum(dim=2) * self.scale
         gates = self.gate_activation(gate_logits).unsqueeze(2)
-        self._record_gate(gates.squeeze(2))
         gated_value = (gates * value_heads).reshape(
             n_batch,
             self.hidden_dim,
@@ -672,8 +656,8 @@ class TFGCA(nn.Module):
             self.num_heads,
             self.head_dim,
         )
-        dynamic_gate_weight, dynamic_gate_bias = self._build_swapped_dynamic_gate(
-            query_heads
+        dynamic_gate_weight, dynamic_gate_bias = (
+            self._build_swapped_dynamic_gate(query_heads)
         )
         gate_logits = (
             torch.bmm(dynamic_gate_weight, feature_flat)
@@ -685,9 +669,6 @@ class TFGCA(nn.Module):
             1,
             n_freq,
             n_times,
-        )
-        self._record_gate(
-            gates.squeeze(2),
         )
 
         value_heads = self.value_projection(feature_norm).reshape(
@@ -759,8 +740,8 @@ class TFGCA(nn.Module):
         )
 
 
-class CESwiGLU(nn.Module):
-    """卷积增强的 Swish 门控线性单元（Convolution-Enhanced SwiGLU）。
+class LGM(nn.Module):
+    """局部门控混合器（Local Gated Mixer，LGM）。
 
     参数:
         hidden_dim: 输入和输出特征通道数 C。
@@ -791,9 +772,9 @@ class CESwiGLU(nn.Module):
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
         if ffn_multiplier <= 0:
             raise ValueError(f"ffn_multiplier 必须为正数，当前为 {ffn_multiplier}")
-        if conv_mode not in CE_SWIGLU_CONV_MODES:
+        if conv_mode not in LGM_CONV_MODES:
             raise ValueError(
-                f"conv_mode 必须是 {CE_SWIGLU_CONV_MODES} 之一，"
+                f"conv_mode 必须是 {LGM_CONV_MODES} 之一，"
                 f"当前为 {conv_mode!r}"
             )
         if not 0.0 <= dropout <= 1.0:
@@ -806,7 +787,9 @@ class CESwiGLU(nn.Module):
         self.temporal_kernel_size = temporal_kernel_size
         self.frequency_kernel_size = frequency_kernel_size
         self.conv_mode = conv_mode
-        self.conv_groups = self.ffn_hidden_dim if conv_groups is None else conv_groups
+        self.conv_groups = (
+            self.ffn_hidden_dim if conv_groups is None else conv_groups
+        )
 
         if self.conv_groups <= 0:
             raise ValueError(f"conv_groups 必须为正数，当前为 {self.conv_groups}")
@@ -822,13 +805,15 @@ class CESwiGLU(nn.Module):
             temporal_kernel_size <= 0 or temporal_kernel_size % 2 == 0
         ):
             raise ValueError(
-                "temporal_kernel_size 必须为正奇数，" f"当前为 {temporal_kernel_size}"
+                "temporal_kernel_size 必须为正奇数，"
+                f"当前为 {temporal_kernel_size}"
             )
         if conv_mode in frequency_modes and (
             frequency_kernel_size <= 0 or frequency_kernel_size % 2 == 0
         ):
             raise ValueError(
-                "frequency_kernel_size 必须为正奇数，" f"当前为 {frequency_kernel_size}"
+                "frequency_kernel_size 必须为正奇数，"
+                f"当前为 {frequency_kernel_size}"
             )
 
         self.norm = nn.LayerNorm(hidden_dim, eps=norm_eps)
@@ -919,20 +904,20 @@ class CESwiGLU(nn.Module):
         )
 
 
-class DiXBlock(nn.Module):
-    """由 TF-GCA 和 CE-SwiGLU 顺序组成的即插即用 DiX Block。
+class ConditionFusionBlock(nn.Module):
+    """由 TF-GCA 和 LGM 顺序组成的即插即用 条件融合块。
 
     参数:
         hidden_dim: 主特征通道数，对应输入 [B, C, F, T] 中的 C。
         condition_dim: ConditionEncoder 输出或其他已编码 DOA 的特征维度。
         tf_gca_mode: TF-GCA 的 Q/K/V 计算模式。
         num_heads: TF-GCA 的注意力头数。
-        ffn_multiplier: CE-SwiGLU 的内部通道扩张倍数。
+        ffn_multiplier: LGM 的内部通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
-        conv_mode: CE-SwiGLU 卷积模式，默认使用 T-GConv。
+        conv_mode: LGM 卷积模式，默认使用 T-GConv。
         conv_groups: 分组卷积组数；为 None 时自动采用深度卷积。
-        dropout: TF-GCA 与 CE-SwiGLU 共享的丢弃概率。
+        dropout: TF-GCA 与 LGM 共享的丢弃概率。
 
     输入:
         main_feature: [B, hidden_dim, F, T] 主特征。
@@ -960,7 +945,7 @@ class DiXBlock(nn.Module):
             num_heads=num_heads,
             dropout=dropout,
         )
-        self.ce_swiglu = CESwiGLU(
+        self.lgm = LGM(
             hidden_dim=hidden_dim,
             ffn_multiplier=ffn_multiplier,
             temporal_kernel_size=temporal_kernel_size,
@@ -975,26 +960,26 @@ class DiXBlock(nn.Module):
         main_feature: torch.Tensor,
         condition_feature: torch.Tensor,
     ) -> torch.Tensor:
-        """先执行方向门控交叉注意力，再执行卷积增强 SwiGLU。"""
+        """先执行方向门控交叉注意力，再执行局部门控混合器 LGM。"""
         x = self.tf_gca(main_feature, condition_feature)
-        return self.ce_swiglu(x)
+        return self.lgm(x)
 
 
-class DiXModule(nn.Module):
-    """将已编码方向条件注入多个独立 DiX Block。
+class CoarseExtractorBranch(nn.Module):
+    """将已编码方向条件注入多个独立 条件融合块。
 
     参数:
         hidden_dim: 主特征通道数，对应输入 [B, C, F, T] 中的 C。
         condition_dim: 已编码方向条件的特征维度。
-        num_blocks: 顺序堆叠的 DiX Block 数量。
-        tf_gca_mode: 每个 DiX Block 使用的 TF-GCA 计算模式。
-        num_heads: 每个 DiX Block 中 TF-GCA 的注意力头数。
-        ffn_multiplier: 每个 CE-SwiGLU 的隐藏通道扩张倍数。
+        num_blocks: 顺序堆叠的 条件融合块 数量。
+        tf_gca_mode: 每个 条件融合块 使用的 TF-GCA 计算模式。
+        num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
+        ffn_multiplier: 每个 LGM 的隐藏通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
-        conv_mode: CE-SwiGLU 的卷积模式。
+        conv_mode: LGM 的卷积模式。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
-        dropout: 所有 DiX Block 共享的丢弃概率配置。
+        dropout: 所有 条件融合块 共享的丢弃概率配置。
 
     输入:
         main_feature: [B, hidden_dim, F, T] 主特征。
@@ -1028,7 +1013,7 @@ class DiXModule(nn.Module):
         self.output_dim = hidden_dim
         self.blocks = nn.ModuleList(
             [
-                DiXBlock(
+                ConditionFusionBlock(
                     hidden_dim=hidden_dim,
                     condition_dim=condition_dim,
                     tf_gca_mode=tf_gca_mode,
@@ -1049,14 +1034,14 @@ class DiXModule(nn.Module):
         main_feature: torch.Tensor,
         condition_feature: torch.Tensor,
     ) -> torch.Tensor:
-        """将同一条件特征依次注入全部 DiX Block。"""
+        """将同一条件特征依次注入全部 条件融合块。"""
         x = main_feature
         for block in self.blocks:
             x = block(x, condition_feature)
         return x
 
     def extra_repr(self) -> str:
-        """返回 DiX Module 的主要堆叠配置。"""
+        """返回 CE 分支 的主要堆叠配置。"""
         return (
             f"hidden_dim={self.hidden_dim}, num_blocks={self.num_blocks}, "
             f"condition_dim={self.condition_dim}, "
@@ -1064,97 +1049,411 @@ class DiXModule(nn.Module):
         )
 
 
-class FTJNF(nn.Module):
-    """沿频率轴和时间轴依次建模的独立 FT-JNF 主干。
+class LinearGroup(nn.Module):
+    """为每个压缩通道独立执行全频带线性映射。"""
 
-    参数:
-        input_dim: 输入融合特征的通道数。
-        n_lstm_hidden1: 频率轴双向 LSTM 的单向隐藏维度。
-        n_lstm_hidden2: 时间轴双向 LSTM 的单向隐藏维度。
-        dropout: 两层 LSTM 输出后的丢弃概率。
+    def __init__(
+        self, in_features: int, out_features: int, num_groups: int, bias: bool = True
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.num_groups = num_groups
+        self.weight = Parameter(torch.empty((num_groups, out_features, in_features)))
+        if bias:
+            self.bias = Parameter(torch.empty(num_groups, out_features))
+        else:
+            self.register_parameter("bias", None)
+        self.reset_parameters()
 
-    输入:
-        fused_feature: [B, input_dim, F, T] 融合特征。
+    def reset_parameters(self) -> None:
+        """使用与标准线性层一致的方式初始化权重和偏置。"""
+        init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+        if self.bias is not None:
+            fan_in, _ = init._calculate_fan_in_and_fan_out(self.weight)
+            bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
+            init.uniform_(self.bias, -bound, bound)
 
-    输出:
-        [B, 2, F, T] 压缩复数掩码。
+    def forward(self, x: Tensor) -> Tensor:
+        """shape [..., group, feature]"""
+        x = torch.einsum("...gh,gkh->...gk", x, self.weight)
+        if self.bias is not None:
+            x = x + self.bias
+        return x
+
+    def extra_repr(self) -> str:
+        """返回分组线性层的主要维度配置。"""
+        return (
+            f"{self.in_features}, {self.out_features}, "
+            f"num_groups={self.num_groups}, "
+            f"bias={self.bias is not None}"
+        )
+
+class LayerNorm(nn.LayerNorm):
+    """兼容通道前置或通道后置布局的 LayerNorm。"""
+
+    def __init__(self, seq_last: bool, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.seq_last = seq_last
+
+    def forward(self, input: Tensor) -> Tensor:
+        """在配置的隐藏维上执行层归一化。"""
+        if self.seq_last:
+            input = input.transpose(-1, 1)
+        o = super().forward(input)
+        if self.seq_last:
+            o = o.transpose(-1, 1)
+        return o
+
+
+class GroupNorm(nn.GroupNorm):
+    """兼容两种序列布局的 GroupNorm。"""
+
+    def __init__(self, seq_last: bool, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.seq_last = seq_last
+
+    def forward(self, input: Tensor) -> Tensor:
+        """按 seq_last 配置调整布局后执行 GroupNorm。"""
+        if not self.seq_last:
+            input = input.transpose(-1, 1)
+        o = super().forward(input)
+        if not self.seq_last:
+            o = o.transpose(-1, 1)
+        return o
+
+
+# ============================================================
+# SpatialNet core layer
+# 当前版本固定使用默认 LN/GN 组合，不保留归一化消融实现。
+# ============================================================
+
+class SpatialNetLayer(nn.Module):
+    """Cross-band (frequency) + narrow-band (time) dual-path block."""
+
+    def __init__(
+        self,
+        dim_hidden: int,
+        dim_ffn: int,
+        dim_squeeze: int,
+        num_freqs: int,
+        num_heads: int,
+        dropout: Tuple[float, float, float] = (0, 0, 0),
+        kernel_size: Tuple[int, int] = (5, 3),
+        conv_groups: Tuple[int, int] = (8, 8),
+        padding: str = "zeros",
+        full: nn.Module = None,
+    ) -> None:
+        super().__init__()
+        f_conv_groups = conv_groups[0]
+        t_conv_groups = conv_groups[1]
+        f_kernel_size = kernel_size[0]
+        t_kernel_size = kernel_size[1]
+
+        # cross-band block: frequency-convolutional module
+        self.fconv1 = nn.ModuleList([
+            LayerNorm(normalized_shape=dim_hidden, seq_last=True),
+            nn.Conv1d(
+                in_channels=dim_hidden,
+                out_channels=dim_hidden,
+                kernel_size=f_kernel_size,
+                groups=f_conv_groups,
+                padding="same",
+                padding_mode=padding,
+            ),
+            nn.PReLU(dim_hidden),
+        ])
+
+        # full-band linear module
+        self.norm_full = LayerNorm(normalized_shape=dim_hidden, seq_last=False)
+        self.full_share = full is not None
+        self.squeeze = nn.Sequential(
+            nn.Conv1d(in_channels=dim_hidden, out_channels=dim_squeeze, kernel_size=1),
+            nn.SiLU(),
+        )
+        self.dropout_full = nn.Dropout2d(dropout[2]) if dropout[2] > 0 else None
+        self.full = (
+            LinearGroup(num_freqs, num_freqs, num_groups=dim_squeeze)
+            if full is None
+            else full
+        )
+        self.unsqueeze = nn.Sequential(
+            nn.Conv1d(in_channels=dim_squeeze, out_channels=dim_hidden, kernel_size=1),
+            nn.SiLU(),
+        )
+
+        self.fconv2 = nn.ModuleList([
+            LayerNorm(normalized_shape=dim_hidden, seq_last=True),
+            nn.Conv1d(
+                in_channels=dim_hidden,
+                out_channels=dim_hidden,
+                kernel_size=f_kernel_size,
+                groups=f_conv_groups,
+                padding="same",
+                padding_mode=padding,
+            ),
+            nn.PReLU(dim_hidden),
+        ])
+
+        # narrow-band block: MHSA + T-ConvFFN
+        self.norm_mhsa = LayerNorm(normalized_shape=dim_hidden, seq_last=False)
+        self.mhsa = MultiheadAttention(
+            embed_dim=dim_hidden, num_heads=num_heads, batch_first=True
+        )
+        self.dropout_mhsa = nn.Dropout(dropout[0])
+
+        self.tconvffn = nn.ModuleList([
+            LayerNorm(normalized_shape=dim_hidden, seq_last=True),
+            nn.Conv1d(in_channels=dim_hidden, out_channels=dim_ffn, kernel_size=1),
+            nn.SiLU(),
+            nn.Conv1d(
+                in_channels=dim_ffn,
+                out_channels=dim_ffn,
+                kernel_size=t_kernel_size,
+                padding="same",
+                groups=t_conv_groups,
+            ),
+            nn.SiLU(),
+            nn.Conv1d(
+                in_channels=dim_ffn,
+                out_channels=dim_ffn,
+                kernel_size=t_kernel_size,
+                padding="same",
+                groups=t_conv_groups,
+            ),
+            GroupNorm(
+                num_groups=t_conv_groups,
+                num_channels=dim_ffn,
+                seq_last=True,
+            ),
+            nn.SiLU(),
+            nn.Conv1d(
+                in_channels=dim_ffn,
+                out_channels=dim_ffn,
+                kernel_size=t_kernel_size,
+                padding="same",
+                groups=t_conv_groups,
+            ),
+            nn.SiLU(),
+            nn.Conv1d(in_channels=dim_ffn, out_channels=dim_hidden, kernel_size=1),
+        ])
+        self.dropout_tconvffn = nn.Dropout(dropout[1])
+
+    def forward(self, x: Tensor, att_mask: Optional[Tensor] = None) -> Tensor:
+        """x: [B, F, T, H] → [B, F, T, H]"""
+        x = x + self._fconv(self.fconv1, x)
+        x = x + self._full(x)
+        x = x + self._fconv(self.fconv2, x)
+        x = x + self._tsa(x, att_mask)
+        x = x + self._tconvffn(x)
+        return x
+
+    def _tsa(self, x: Tensor, attn_mask: Optional[Tensor]) -> Tensor:
+        """沿时间轴执行窄带多头自注意力。"""
+        B, F, T, H = x.shape
+        x = self.norm_mhsa(x)
+        x = x.reshape(B * F, T, H)
+        x, _ = self.mhsa(
+            x, x, x,
+            need_weights=False,
+            average_attn_weights=False,
+            attn_mask=attn_mask,
+        )
+        x = x.reshape(B, F, T, H)
+        return self.dropout_mhsa(x)
+
+    def _tconvffn(self, x: Tensor) -> Tensor:
+        """对每个频点独立执行时间卷积前馈网络。"""
+        B, F, T, H0 = x.shape
+        x = x.transpose(-1, -2)  # [B, F, H, T]
+        x = x.reshape(B * F, H0, T)
+        for m in self.tconvffn:
+            x = m(x)
+        x = x.reshape(B, F, H0, T)
+        x = x.transpose(-1, -2)  # [B, F, T, H]
+        return self.dropout_tconvffn(x)
+
+    def _fconv(self, ml: nn.ModuleList, x: Tensor) -> Tensor:
+        """对每一帧独立执行局部频率卷积。"""
+        B, F, T, H = x.shape
+        x = x.permute(0, 2, 3, 1)  # [B, T, H, F]
+        x = x.reshape(B * T, H, F)
+        for m in ml:
+            x = m(x)
+        x = x.reshape(B, T, H, F)
+        x = x.permute(0, 3, 1, 2)  # [B, F, T, H]
+        return x
+
+    def _full(self, x: Tensor) -> Tensor:
+        """在压缩通道空间中执行全频带线性映射。"""
+        B, F, T, H = x.shape
+        x = self.norm_full(x)
+        x = x.permute(0, 2, 3, 1)  # [B, T, H, F]
+        x = x.reshape(B * T, H, F)
+        x = self.squeeze(x)  # [B*T, H', F]
+        if self.dropout_full is not None:
+            x = x.reshape(B, T, -1, F)
+            x = x.transpose(1, 3)  # [B, F, H', T]
+            x = self.dropout_full(x)
+            x = x.transpose(1, 3)  # [B, T, H', F]
+            x = x.reshape(B * T, -1, F)
+        x = self.full(x)  # [B*T, H', F]
+        x = self.unsqueeze(x)  # [B*T, H, F]
+        x = x.reshape(B, T, H, F)
+        x = x.permute(0, 3, 1, 2)  # [B, F, T, H]
+        return x
+
+    def extra_repr(self) -> str:
+        """指示当前层是否共享全频带线性参数。"""
+        return f"full_share={self.full_share}"
+
+
+# ============================================================
+# SpatialNet 复频谱映射主干
+# ============================================================
+
+class SpatialNet(nn.Module):
+    """
+    SpatialNet frequency-domain FE.
+
+    Dual-path architecture: cross-band (frequency-axis conv + full-band linear)
+    and narrow-band (time-axis MHSA + T-ConvFFN) blocks stacked repeatedly.
+
+    Parameters:
+        input_dim: CE 双分支融合特征的输入通道数，默认 128。
+        num_freqs: Number of frequency bins (controls Full-band LinearGroup weight
+            shape). Defaults to 257, matching a 512-point STFT.
+        num_layers: Number of SpatialNetLayer blocks.
+        dim_hidden: Hidden embedding dimension.
+        dim_ffn: T-ConvFFN intermediate dimension.
+        dim_squeeze: Full-band compression dimension.
+        num_heads: MHSA attention heads.
+        dropout: (mhsa, tconvffn, full_freq) dropout rates.
+        kernel_size: (freq_conv_kernel, time_conv_kernel).
+        conv_groups: (freq_conv_groups, time_conv_groups).
+        padding: Conv padding mode.
+        full_share: Layer index from which Full-band LinearGroup is shared.
+        encoder_kernel_size: Kernel size of the input Conv1d encoder.
     """
 
     def __init__(
         self,
-        input_dim: int,
-        n_lstm_hidden1: int = 256,
-        n_lstm_hidden2: int = 128,
-        dropout: float = 0.0,
+        input_dim: int = 128,
+        num_freqs: int = 257,
+        num_layers: int = 6,
+        dim_hidden: int = 128,
+        dim_ffn: int = 256,
+        dim_squeeze: int = 4,
+        num_heads: int = 4,
+        dropout: Tuple[float, float, float] = (0, 0, 0),
+        kernel_size: Tuple[int, int] = (5, 3),
+        conv_groups: Tuple[int, int] = (8, 8),
+        padding: str = "zeros",
+        full_share: int = 0,
+        encoder_kernel_size: int = 5,
     ):
         super().__init__()
+
         if input_dim <= 0:
             raise ValueError(f"input_dim 必须为正数，当前为 {input_dim}")
-        if n_lstm_hidden1 <= 0:
-            raise ValueError(f"n_lstm_hidden1 必须为正数，当前为 {n_lstm_hidden1}")
-        if n_lstm_hidden2 <= 0:
-            raise ValueError(f"n_lstm_hidden2 必须为正数，当前为 {n_lstm_hidden2}")
-        if not 0.0 <= dropout <= 1.0:
-            raise ValueError(f"dropout 必须位于 [0, 1]，当前为 {dropout}")
+        if num_freqs <= 0:
+            raise ValueError(f"num_freqs 必须为正数，当前为 {num_freqs}")
+        if num_layers <= 0:
+            raise ValueError(f"num_layers 必须为正数，当前为 {num_layers}")
+        if dim_hidden <= 0:
+            raise ValueError(f"dim_hidden 必须为正数，当前为 {dim_hidden}")
 
         self.input_dim = input_dim
-        self.lstm1 = nn.LSTM(
-            input_size=input_dim,
-            hidden_size=n_lstm_hidden1,
-            bidirectional=True,
-            batch_first=False,
-        )
-        self.lstm1_out = 2 * n_lstm_hidden1
-        self.lstm2 = nn.LSTM(
-            input_size=self.lstm1_out,
-            hidden_size=n_lstm_hidden2,
-            bidirectional=True,
-            batch_first=False,
-        )
-        self.lstm2_out = 2 * n_lstm_hidden2
-        self.dropout_layer = nn.Dropout(dropout)
-        self.ff = nn.Linear(self.lstm2_out, 2)
-        self.mask_activation = nn.Tanh()
+        self.num_freqs = num_freqs
+        self.num_layers = num_layers
+        self.dim_hidden = dim_hidden
 
-    def forward(self, fused_feature: torch.Tensor) -> torch.Tensor:
-        """将 [B, C, F, T] 融合特征映射为两通道 CRM。"""
-        if fused_feature.ndim != 4 or fused_feature.shape[1] != self.input_dim:
-            raise ValueError(
-                "fused_feature 必须为 [B, input_dim, F, T]，且 "
-                f"input_dim={self.input_dim}，当前为 {tuple(fused_feature.shape)}"
+        # Encoder: 1D conv along time axis, each freq bin independently.
+        self.encoder = nn.Conv1d(
+            in_channels=input_dim,
+            out_channels=dim_hidden,
+            kernel_size=encoder_kernel_size,
+            stride=1,
+            padding="same",
+        )
+
+        # Stack SpatialNetLayer blocks.
+        full = None
+        layers = []
+        for l in range(num_layers):
+            layer = SpatialNetLayer(
+                dim_hidden=dim_hidden,
+                dim_ffn=dim_ffn,
+                dim_squeeze=dim_squeeze,
+                num_freqs=num_freqs,
+                num_heads=num_heads,
+                dropout=dropout,
+                kernel_size=kernel_size,
+                conv_groups=conv_groups,
+                padding=padding,
+                full=full if l > full_share else None,
             )
+            full = layer.full
+            layers.append(layer)
+        self.layers = nn.ModuleList(layers)
 
-        n_batch, n_channel, n_freq, n_times = fused_feature.shape
-        x = fused_feature.permute(2, 0, 3, 1).reshape(
-            n_freq,
-            n_batch * n_times,
-            n_channel,
-        )
-        x, _ = self.lstm1(x)
-        x = self.dropout_layer(x)
+        # Decoder: hidden → 2 (real, imag).
+        self.decoder = nn.Linear(in_features=dim_hidden, out_features=2)
 
-        x = (
-            x.reshape(n_freq, n_batch, n_times, self.lstm1_out)
-            .permute(2, 1, 0, 3)
-            .reshape(n_times, n_batch * n_freq, self.lstm1_out)
-        )
-        x, _ = self.lstm2(x)
-        x = self.dropout_layer(x)
+    def _validate_feature_input(
+        self,
+        features: torch.Tensor,
+    ) -> tuple[int, int, int]:
+        """校验融合特征并返回 batch、频点和帧数。"""
+        if features.ndim != 4:
+            raise ValueError(
+                "主干输入 features 必须是 [B, C, F, T]，"
+                f"当前为 {tuple(features.shape)}"
+            )
+        n_batch, n_channels, n_freq, n_times = features.shape
+        if n_channels != self.input_dim:
+            raise ValueError(
+                f"期望 input_dim={self.input_dim}，实际为 {n_channels}"
+            )
+        return n_batch, n_freq, n_times
 
-        x = self.ff(x)
-        x = x.reshape(n_times, n_batch, n_freq, 2).permute(1, 3, 2, 0)
-        return self.mask_activation(x)
+    def _predict_real_output(self, features: torch.Tensor) -> torch.Tensor:
+        """features [B, C, F, T] → real output [B, 2, F, T]."""
+        n_batch, n_freq, n_times = self._validate_feature_input(features)
+        n_channel = features.shape[1]
+
+        # [B, C, F, T] → [B, F, T, C] → [B*F, T, C] → [B*F, C, T]
+        x = features.permute(0, 2, 3, 1).reshape(n_batch * n_freq, n_times, n_channel)
+        x = x.permute(0, 2, 1)  # [B*F, C, T]
+        x = self.encoder(x)  # [B*F, H, T]
+        x = x.permute(0, 2, 1)  # [B*F, T, H]
+        x = x.reshape(n_batch, n_freq, n_times, self.dim_hidden)  # [B, F, T, H]
+
+        for m in self.layers:
+            x = m(x)
+
+        # [B, F, T, H] → Linear → [B, F, T, 2] → [B, 2, F, T]
+        x = self.decoder(x)
+        x = x.permute(0, 3, 1, 2)  # [B, 2, F, T]
+        return x
+
+    def forward(
+        self,
+        features: torch.Tensor,
+    ) -> torch.Tensor:
+        """将融合特征直接映射为单通道复数 STFT。"""
+        self._validate_feature_input(features)
+        real_output = self._predict_real_output(features)
+        return torch.complex(real_output[:, 0, ...], real_output[:, 1, ...])
 
 
-class MoDiXNet(nn.Module):
-    """组装参考通道频谱分支、多通道 IPD 分支与 FT-JNF 的 MoDiX-Net v5 Probe。
-
-    频谱分支仅使用 0 号通道的原始幅度或实虚部，IPD 分支保留全部通道。
+class CORE(nn.Module):
+    """组装可选频谱/IPD分支、CE 分支 与 SpatialNet 的 CORE-DSE。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
         target_dirs: 单位为度；球谐编码支持 [B] 方位角或 [B, 2] 方位角与
-            俯仰角，其他编码仅支持 [B] 水平面方位角。启用任一 DiX 或同时
+            俯仰角，其他编码仅支持 [B] 水平面方位角。启用任一 CE 条件融合块 或同时
             旁路频谱/IPD分支时必须提供；仅使用单个旁路分支时可为 None。
 
     输出:
@@ -1169,15 +1468,15 @@ class MoDiXNet(nn.Module):
         n_channels: int = 6,
         use_spectral_branch: bool = True,
         spectral_num_blocks: int = 1,
-        spectral_dix_hidden_dim: int = 64,
+        spectral_ce_hidden_dim: int = 64,
         use_ipd_branch: bool = True,
         ipd_num_blocks: int = 1,
-        ipd_dix_hidden_dim: int = 64,
+        ipd_ce_hidden_dim: int = 64,
         encoding_type: str = "spherical_harmonic",
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
         spherical_order: int = 5,
-        tf_gca_mode: str = "swapped_explicit",
+        tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
         ffn_multiplier: int = 1,
         conv_mode: str = "T-GConv",
@@ -1185,10 +1484,9 @@ class MoDiXNet(nn.Module):
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         dropout: float = 0.0,
-        backbone_projection_dim: int | None = None,
-        spectral_input_type: str = "magnitude",
+        fe_projection_dim: int | None = None,
     ):
-        """初始化支持两种参考通道频谱输入的独立 MoDiX-Net v5 Probe。
+        """初始化可配置的 CORE-DSE。
 
         参数:
             stft_length: STFT 窗长和 FFT 点数。
@@ -1196,12 +1494,12 @@ class MoDiXNet(nn.Module):
             sample_rate: 输入波形采样率，用于复指数 DOA 编码。
             n_channels: 输入麦克风通道数。
             use_spectral_branch: 是否启用频谱分支。
-            spectral_num_blocks: 频谱分支的 DiX Block 数量；为 0 时输出
+            spectral_num_blocks: 频谱分支的 条件融合块 数量；为 0 时输出
                 原始特征。
-            spectral_dix_hidden_dim: 频谱 DiX 分支的特征通道数。
+            spectral_ce_hidden_dim: 频谱 CE 分支的特征通道数。
             use_ipd_branch: 是否启用 IPD 分支。
-            ipd_num_blocks: IPD 分支的 DiX Block 数量；为 0 时输出原始特征。
-            ipd_dix_hidden_dim: IPD DiX 分支的特征通道数。
+            ipd_num_blocks: IPD 分支的 条件融合块 数量；为 0 时输出原始特征。
+            ipd_ce_hidden_dim: IPD CE 分支的特征通道数。
             encoding_type: DOA 条件编码类型，可选 one_hot、complex_exp、
                 fourier、spherical_harmonic。
             one_hot_num_classes: one-hot 编码的方向类别数。
@@ -1209,16 +1507,14 @@ class MoDiXNet(nn.Module):
             spherical_order: 球谐编码阶数。
             tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
                 standard_explicit、swapped_explicit、swapped_folded。
-            num_heads: 每个 DiX Block 中 TF-GCA 的注意力头数。
-            ffn_multiplier: CE-SwiGLU 的内部通道扩张倍数。
-            conv_mode: 两个分支共享的 CE-SwiGLU 卷积模式。
+            num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
+            ffn_multiplier: LGM 的内部通道扩张倍数。
+            conv_mode: 两个分支共享的 LGM 卷积模式。
             conv_groups: 分组卷积组数；为 None 时采用深度卷积。
             temporal_kernel_size: 时间轴卷积核大小。
             frequency_kernel_size: 频率轴卷积核大小。
-            dropout: 两个 DiX 分支中 TF-GCA 与 CE-SwiGLU 的丢弃概率。
-            backbone_projection_dim: 主干输入投影维度；为 None 时不使用投影。
-            spectral_input_type: 参考通道频谱输入类型；magnitude 使用 1 路原始
-                幅度，real_imag 使用实部、虚部依次拼接的 2 路特征，默认使用 magnitude。
+            dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
+            fe_projection_dim: 主干输入投影维度；为 None 时不使用投影。
         """
         super().__init__()
         if stft_length <= 0:
@@ -1229,11 +1525,6 @@ class MoDiXNet(nn.Module):
             raise ValueError(f"n_channels 必须至少为 2，当前为 {n_channels}")
         if sample_rate <= 0:
             raise ValueError(f"sample_rate 必须为正数，当前为 {sample_rate}")
-        if spectral_input_type not in SPECTRAL_INPUT_TYPES:
-            raise ValueError(
-                f"spectral_input_type 必须是 {SPECTRAL_INPUT_TYPES} 之一，"
-                f"当前为 {spectral_input_type!r}"
-            )
         if encoding_type not in CONDITION_ENCODING_TYPES:
             raise ValueError(
                 f"encoding_type 必须是 {CONDITION_ENCODING_TYPES} 之一，"
@@ -1241,11 +1532,12 @@ class MoDiXNet(nn.Module):
             )
         if tf_gca_mode not in TF_GCA_MODES:
             raise ValueError(
-                f"tf_gca_mode 必须是 {TF_GCA_MODES} 之一，" f"当前为 {tf_gca_mode!r}"
+                f"tf_gca_mode 必须是 {TF_GCA_MODES} 之一，"
+                f"当前为 {tf_gca_mode!r}"
             )
         hidden_dims = {
-            "spectral_dix_hidden_dim": spectral_dix_hidden_dim,
-            "ipd_dix_hidden_dim": ipd_dix_hidden_dim,
+            "spectral_ce_hidden_dim": spectral_ce_hidden_dim,
+            "ipd_ce_hidden_dim": ipd_ce_hidden_dim,
         }
         for name, hidden_dim in hidden_dims.items():
             if (
@@ -1271,26 +1563,23 @@ class MoDiXNet(nn.Module):
             raise TypeError("use_ipd_branch 必须是 bool")
         if not use_spectral_branch and not use_ipd_branch:
             raise ValueError("频谱分支和 IPD 分支不能同时关闭")
-        if backbone_projection_dim is not None:
+        if fe_projection_dim is not None:
             if (
-                not isinstance(backbone_projection_dim, int)
-                or isinstance(backbone_projection_dim, bool)
-                or backbone_projection_dim <= 0
+                not isinstance(fe_projection_dim, int)
+                or isinstance(fe_projection_dim, bool)
+                or fe_projection_dim <= 0
             ):
                 raise ValueError(
-                    "backbone_projection_dim 必须为正整数或 None，"
-                    f"当前为 {backbone_projection_dim}"
+                    "fe_projection_dim 必须为正整数或 None，"
+                    f"当前为 {fe_projection_dim}"
                 )
 
         self.stft_length = stft_length
         self.stft_shift = stft_shift
         self.n_channels = n_channels
         self.sample_rate = sample_rate
-        self.spectral_input_type = spectral_input_type
-        self.spectral_input_dim = 1 if spectral_input_type == "magnitude" else 2
-        self.ipd_input_dim = 2 * n_channels
-        self.spectral_dix_hidden_dim = spectral_dix_hidden_dim
-        self.ipd_dix_hidden_dim = ipd_dix_hidden_dim
+        self.spectral_ce_hidden_dim = spectral_ce_hidden_dim
+        self.ipd_ce_hidden_dim = ipd_ce_hidden_dim
         self.spectral_num_blocks = spectral_num_blocks
         self.ipd_num_blocks = ipd_num_blocks
         self.use_spectral_branch = use_spectral_branch
@@ -1301,12 +1590,10 @@ class MoDiXNet(nn.Module):
             and use_ipd_branch
             and ipd_num_blocks == 0
         )
-        self.backbone_projection_dim = backbone_projection_dim
+        self.fe_projection_dim = fe_projection_dim
         self.encoding_type = encoding_type
         self.tf_gca_mode = tf_gca_mode
         self.conv_mode = conv_mode
-        self.cirm_K = 10.0
-        self.cirm_C = 0.1
 
         self.register_buffer(
             "window",
@@ -1325,12 +1612,13 @@ class MoDiXNet(nn.Module):
             persistent=False,
         )
 
+        input_feature_dim = 2 * n_channels
         self.condition_encoder = None
         self.condition_dim = 0
-        uses_dix = (use_spectral_branch and spectral_num_blocks > 0) or (
-            use_ipd_branch and ipd_num_blocks > 0
-        )
-        if uses_dix or self.concat_direct_doa_feature:
+        uses_ce = (
+            use_spectral_branch and spectral_num_blocks > 0
+        ) or (use_ipd_branch and ipd_num_blocks > 0)
+        if uses_ce or self.concat_direct_doa_feature:
             self.condition_encoder = ConditionEncoder(
                 encoding_type=encoding_type,
                 one_hot_num_classes=one_hot_num_classes,
@@ -1353,108 +1641,66 @@ class MoDiXNet(nn.Module):
             "dropout": dropout,
         }
 
-        # DiX 消融时不创建无效投影和分支参数，原始特征直接参与拼接。
+        # CE 消融时不创建无效投影和分支参数，原始特征直接参与拼接。
         self.spectral_feature_projection = None
-        self.signal_dix_module = None
+        self.spectral_ce_branch = None
         if use_spectral_branch and spectral_num_blocks > 0:
             self.spectral_feature_projection = nn.Conv2d(
-                self.spectral_input_dim,
-                spectral_dix_hidden_dim,
+                input_feature_dim,
+                spectral_ce_hidden_dim,
                 kernel_size=1,
             )
-            self.signal_dix_module = DiXModule(
-                hidden_dim=spectral_dix_hidden_dim,
+            self.spectral_ce_branch = CoarseExtractorBranch(
+                hidden_dim=spectral_ce_hidden_dim,
                 num_blocks=spectral_num_blocks,
                 **shared_stack_kwargs,
             )
 
         self.spatial_feature_projection = None
-        self.spatial_dix_module = None
+        self.spatial_ce_branch = None
         if use_ipd_branch and ipd_num_blocks > 0:
             self.spatial_feature_projection = nn.Conv2d(
-                self.ipd_input_dim,
-                ipd_dix_hidden_dim,
+                input_feature_dim,
+                ipd_ce_hidden_dim,
                 kernel_size=1,
             )
-            self.spatial_dix_module = DiXModule(
-                hidden_dim=ipd_dix_hidden_dim,
+            self.spatial_ce_branch = CoarseExtractorBranch(
+                hidden_dim=ipd_ce_hidden_dim,
                 num_blocks=ipd_num_blocks,
                 **shared_stack_kwargs,
             )
 
-        self.frontend_output_dim = 0
+        self.ce_output_dim = 0
         if use_spectral_branch:
-            self.frontend_output_dim += (
-                spectral_dix_hidden_dim
+            self.ce_output_dim += (
+                spectral_ce_hidden_dim
                 if spectral_num_blocks > 0
-                else self.spectral_input_dim
+                else input_feature_dim
             )
         if use_ipd_branch:
-            self.frontend_output_dim += (
-                ipd_dix_hidden_dim if ipd_num_blocks > 0 else self.ipd_input_dim
+            self.ce_output_dim += (
+                ipd_ce_hidden_dim
+                if ipd_num_blocks > 0
+                else input_feature_dim
             )
         if self.concat_direct_doa_feature:
-            self.frontend_output_dim += self.condition_dim
-        self.backbone_input_dim = (
-            backbone_projection_dim
-            if backbone_projection_dim is not None
-            else self.frontend_output_dim
+            self.ce_output_dim += self.condition_dim
+        self.fe_input_dim = (
+            fe_projection_dim
+            if fe_projection_dim is not None
+            else self.ce_output_dim
         )
-        self.backbone_input_projection = None
-        if backbone_projection_dim is not None:
-            self.backbone_input_projection = nn.Conv2d(
-                self.frontend_output_dim,
-                backbone_projection_dim,
+        self.fe_input_projection = None
+        if fe_projection_dim is not None:
+            self.fe_input_projection = nn.Conv2d(
+                self.ce_output_dim,
+                fe_projection_dim,
                 kernel_size=1,
             )
-        self.ft_jnf = FTJNF(input_dim=self.backbone_input_dim)
-        # 捕获结果只用于分析，默认不产生额外的 CPU 缓存。
-        self.capture_gates = False
-        self.capture_masks = False
-        self.gate_captures = {}
-        self.mask_captures = {}
-
-    def set_capture(
-        self,
-        capture_gates: bool = True,
-        capture_masks: bool = True,
-    ) -> None:
-        """配置推理阶段的 gate 与模型输出掩码捕获。"""
-        if not isinstance(capture_gates, bool):
-            raise TypeError("capture_gates 必须是 bool")
-        if not isinstance(capture_masks, bool):
-            raise TypeError("capture_masks 必须是 bool")
-        self.capture_gates = capture_gates
-        self.capture_masks = capture_masks
-        self.gate_captures = {}
-        self.mask_captures = {}
-        for module in self.modules():
-            if isinstance(module, TFGCA):
-                module.capture_gate = capture_gates
-                module.last_gates = None
-
-
-    def _collect_gate_captures(self) -> None:
-        """收集各个分支和 DiX Block 的 TF-GCA gate。"""
-        captures = {}
-        for name, module in self.named_modules():
-            if not isinstance(module, TFGCA) or not module.capture_gate:
-                continue
-            if module.last_gates is None:
-                continue
-            captures[name] = {
-                "gates": module.last_gates,
-            }
-        self.gate_captures = captures
-
-
-    def get_captures(self) -> dict:
-        """返回最近一次推理缓存的 gate 与输出掩码。"""
-        return {
-            "gates": self.gate_captures,
-            "masks": self.mask_captures,
-        }
-
+        self.spatial_net = SpatialNet(
+            input_dim=self.fe_input_dim,
+            num_freqs=stft_length // 2 + 1,
+        )
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
         """将 [B, C, samples] 时域信号转换为复数 STFT。"""
@@ -1462,7 +1708,9 @@ class MoDiXNet(nn.Module):
             raise ValueError("noisy_td 必须为 [B, C, samples]")
         n_batch, n_channels, n_samples = td_signal.shape
         if n_channels != self.n_channels:
-            raise ValueError(f"期望 {self.n_channels} 个通道，当前为 {n_channels}")
+            raise ValueError(
+                f"期望 {self.n_channels} 个通道，当前为 {n_channels}"
+            )
         stft = torch.stft(
             td_signal.reshape(n_batch * n_channels, n_samples),
             self.stft_length,
@@ -1478,13 +1726,6 @@ class MoDiXNet(nn.Module):
             stft.shape[-2],
             stft.shape[-1],
         )
-
-    def _build_spectral_features(self, noisy_stft: torch.Tensor) -> torch.Tensor:
-        """构建 0 号参考通道的 [B, 1/2, F, T] 幅度或实虚特征。"""
-        reference_stft = noisy_stft[:, 0:1, ...]
-        if self.spectral_input_type == "magnitude":
-            return reference_stft.abs()
-        return torch.cat((reference_stft.real, reference_stft.imag), dim=1)
 
     def _build_ipd_features(self, noisy_stft: torch.Tensor) -> torch.Tensor:
         """构建环形相邻麦克风对的归一化 sin/cos IPD 特征。"""
@@ -1511,31 +1752,20 @@ class MoDiXNet(nn.Module):
             length=original_length,
         )
 
-    def _get_complex_masks_from_stacked(
-        self,
-        real_mask: torch.Tensor,
-    ) -> torch.Tensor:
-        """将压缩的两通道实值掩码恢复为复数掩码。"""
-        compressed_mask = real_mask[:, 0, ...] + 1j * real_mask[:, 1, ...]
-        return (-1 / self.cirm_C) * torch.log(
-            (self.cirm_K - self.cirm_K * compressed_mask)
-            / (self.cirm_K + self.cirm_K * compressed_mask)
-        )
-
-    def _run_frontend(
+    def _extract_ce_feature_from_stft(
         self,
         noisy_stft: torch.Tensor,
         target_dirs: torch.Tensor | None,
     ) -> torch.Tensor:
         """生成分支特征，并在双分支旁路时直接拼接 DOA 编码。"""
         condition_feature = None
-        uses_dix = (self.use_spectral_branch and self.spectral_num_blocks > 0) or (
-            self.use_ipd_branch and self.ipd_num_blocks > 0
-        )
-        if uses_dix or self.concat_direct_doa_feature:
+        uses_ce = (
+            self.use_spectral_branch and self.spectral_num_blocks > 0
+        ) or (self.use_ipd_branch and self.ipd_num_blocks > 0)
+        if uses_ce or self.concat_direct_doa_feature:
             if target_dirs is None:
                 raise ValueError(
-                    "启用 DiX 或同时旁路频谱/IPD分支时必须提供 target_dirs"
+                    "启用 CE 或同时旁路频谱/IPD分支时必须提供 target_dirs"
                 )
             condition_feature = self.condition_encoder(target_dirs).to(
                 device=noisy_stft.device,
@@ -1544,10 +1774,15 @@ class MoDiXNet(nn.Module):
 
         branch_outputs = []
         if self.use_spectral_branch:
-            spectral_feature = self._build_spectral_features(noisy_stft)
+            spectral_feature = torch.cat(
+                (noisy_stft.real, noisy_stft.imag),
+                dim=1,
+            )
             if self.spectral_num_blocks > 0:
-                spectral_feature = self.spectral_feature_projection(spectral_feature)
-                spectral_feature = self.signal_dix_module(
+                spectral_feature = self.spectral_feature_projection(
+                    spectral_feature
+                )
+                spectral_feature = self.spectral_ce_branch(
                     spectral_feature,
                     condition_feature,
                 )
@@ -1556,8 +1791,10 @@ class MoDiXNet(nn.Module):
         if self.use_ipd_branch:
             spatial_feature = self._build_ipd_features(noisy_stft)
             if self.ipd_num_blocks > 0:
-                spatial_feature = self.spatial_feature_projection(spatial_feature)
-                spatial_feature = self.spatial_dix_module(
+                spatial_feature = self.spatial_feature_projection(
+                    spatial_feature
+                )
+                spatial_feature = self.spatial_ce_branch(
                     spatial_feature,
                     condition_feature,
                 )
@@ -1575,67 +1812,26 @@ class MoDiXNet(nn.Module):
 
         return torch.cat(branch_outputs, dim=1)
 
-    def extract_ce_feature(
-        self,
-        noisy_td: torch.Tensor,
-        target_dirs: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """提取主干输入投影之前的 Coarse Extractor 融合特征。
-
-        参数:
-            noisy_td: [B, n_channels, samples] 多通道时域信号。
-            target_dirs: 目标 DOA，格式与 forward 保持一致。
-
-        返回:
-            [B, frontend_output_dim, F, T] 的 CE 输出；不执行主干、CRM
-            解码或 iSTFT，可用于冻结 CE 的轻量 Probe 训练。
-        """
-        if self.capture_gates:
-            self.gate_captures = {}
-        noisy_stft = self._get_stft(noisy_td)
-        ce_feature = self._run_frontend(noisy_stft, target_dirs)
-        if self.capture_gates:
-            self._collect_gate_captures()
-        return ce_feature
-
-
     def forward(
         self,
         noisy_td: torch.Tensor,
         target_dirs: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """执行可选分支融合、CRM 估计和参考通道波形重建。"""
-        if self.capture_gates:
-            self.gate_captures = {}
-        if self.capture_masks:
-            self.mask_captures = {}
+        """执行可选分支融合、复频谱映射和参考通道波形重建。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
-        fused_feature = self._run_frontend(noisy_stft, target_dirs)
-        if self.capture_gates:
-            self._collect_gate_captures()
-        if self.backbone_input_projection is not None:
-            fused_feature = self.backbone_input_projection(fused_feature)
-        compressed_mask = self.ft_jnf(fused_feature)
-        speech_mask = self._get_complex_masks_from_stacked(compressed_mask)
-        if self.capture_masks:
-            self.mask_captures = {
-                "compressed_mask": compressed_mask.detach().float().cpu(),
-                "complex_mask": speech_mask.detach().cpu(),
-            }
-        estimated_stft = noisy_stft[:, 0, ...] * speech_mask
+        fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
+        if self.fe_input_projection is not None:
+            fused_feature = self.fe_input_projection(fused_feature)
+        estimated_stft = self.spatial_net(fused_feature)
         return self._get_istft(estimated_stft, original_length)
 
-
     def extra_repr(self) -> str:
-        """返回可选分支、DiX Module 与 FT-JNF 的主要配置。"""
+        """返回可选分支、CE 分支 与 SpatialNet 的主要配置。"""
         return (
             f"n_channels={self.n_channels}, "
-            f"spectral_input_type={self.spectral_input_type!r}, "
-            f"spectral_input_dim={self.spectral_input_dim}, "
-            f"ipd_input_dim={self.ipd_input_dim}, "
-            f"spectral_dix_hidden_dim={self.spectral_dix_hidden_dim}, "
-            f"ipd_dix_hidden_dim={self.ipd_dix_hidden_dim}, "
+            f"spectral_ce_hidden_dim={self.spectral_ce_hidden_dim}, "
+            f"ipd_ce_hidden_dim={self.ipd_ce_hidden_dim}, "
             f"spectral_num_blocks={self.spectral_num_blocks}, "
             f"ipd_num_blocks={self.ipd_num_blocks}, conv_mode={self.conv_mode!r}, "
             f"use_spectral_branch={self.use_spectral_branch}, "
@@ -1643,23 +1839,23 @@ class MoDiXNet(nn.Module):
             f"concat_direct_doa_feature={self.concat_direct_doa_feature}, "
             f"encoding_type={self.encoding_type!r}, "
             f"tf_gca_mode={self.tf_gca_mode!r}, "
-            f"frontend_output_dim={self.frontend_output_dim}, "
-            f"backbone_input_dim={self.backbone_input_dim}"
+            f"ce_output_dim={self.ce_output_dim}, "
+            f"fe_input_dim={self.fe_input_dim}"
         )
 
 
-class MoDiXComplexityProfiler:
-    """统一统计 MoDiX-Net 各模块的 MACs、参数量及占比。
+class COREComplexityProfiler:
+    """统一统计 CORE-DSE 各模块的 MACs、参数量及占比。
 
     参数:
-        model: 待统计的 MoDiXNet 模型。
+        model: 待统计的 CORE 模型。
         n_samples: 输入波形采样点数，用于确定 STFT 时频尺寸。
         batch_size: 统计所对应的 batch 大小；MACs 随其线性缩放。
 
     统计边界:
-        Frontend 包含已启用的分支输入投影、DiXModule 和可选主干输入投影，
-        不包含 STFT、IPD、ConditionEncoder、CRM 恢复或 ISTFT；Total 为
-        Frontend 与 Backbone 之和。TF-GCA 的投影、门控、权重折叠和 BMM
+        CE 包含已启用的分支输入投影、CoarseExtractorBranch 和可选主干输入投影，
+        不包含 STFT、IPD、ConditionEncoder、复频谱组合或 ISTFT；Total 为
+        CE 与 FE 之和。TF-GCA 的投影、门控、权重折叠和 BMM
         按所选模式由自定义 ptflops Hook 统一统计。
     """
 
@@ -1684,12 +1880,12 @@ class MoDiXComplexityProfiler:
 
     def __init__(
         self,
-        model: MoDiXNet,
+        model: CORE,
         n_samples: int = 16000,
         batch_size: int = 1,
     ):
-        if not isinstance(model, MoDiXNet):
-            raise TypeError("model 必须是 MoDiXNet 实例")
+        if not isinstance(model, CORE):
+            raise TypeError("model 必须是 CORE 实例")
         if n_samples <= 0 or batch_size <= 0:
             raise ValueError("n_samples 和 batch_size 必须为正数")
 
@@ -1712,24 +1908,52 @@ class MoDiXComplexityProfiler:
         hidden_dim = module.hidden_dim
 
         if module.mode == "standard_folded":
-            condition_projection_macs = 2 * n_batch * module.condition_dim * hidden_dim
+            condition_projection_macs = (
+                2 * n_batch * module.condition_dim * hidden_dim
+            )
             weight_folding_macs = 2 * n_batch * hidden_dim**2
-            bmm_macs = 2 * n_batch * n_tf * module.num_heads * hidden_dim
-            total_macs = condition_projection_macs + weight_folding_macs + bmm_macs
+            bmm_macs = (
+                2
+                * n_batch
+                * n_tf
+                * module.num_heads
+                * hidden_dim
+            )
+            total_macs = (
+                condition_projection_macs
+                + weight_folding_macs
+                + bmm_macs
+            )
         elif module.mode == "standard_explicit":
             feature_projection_macs = 2 * n_batch * n_tf * hidden_dim**2
-            condition_projection_macs = 2 * n_batch * module.condition_dim * hidden_dim
+            condition_projection_macs = (
+                2 * n_batch * module.condition_dim * hidden_dim
+            )
             gate_macs = 2 * n_batch * n_tf * hidden_dim
-            total_macs = feature_projection_macs + condition_projection_macs + gate_macs
+            total_macs = (
+                feature_projection_macs
+                + condition_projection_macs
+                + gate_macs
+            )
         elif module.mode == "swapped_explicit":
-            condition_projection_macs = n_batch * module.condition_dim * hidden_dim
+            condition_projection_macs = (
+                n_batch * module.condition_dim * hidden_dim
+            )
             feature_projection_macs = 3 * n_batch * n_tf * hidden_dim**2
             gate_macs = 2 * n_batch * n_tf * hidden_dim
-            total_macs = condition_projection_macs + feature_projection_macs + gate_macs
+            total_macs = (
+                condition_projection_macs
+                + feature_projection_macs
+                + gate_macs
+            )
         else:
-            condition_projection_macs = n_batch * module.condition_dim * hidden_dim
+            condition_projection_macs = (
+                n_batch * module.condition_dim * hidden_dim
+            )
             weight_folding_macs = n_batch * hidden_dim**2
-            dynamic_gate_macs = n_batch * n_tf * module.num_heads * hidden_dim
+            dynamic_gate_macs = (
+                n_batch * n_tf * module.num_heads * hidden_dim
+            )
             feature_projection_macs = 2 * n_batch * n_tf * hidden_dim**2
             value_gate_macs = n_batch * n_tf * hidden_dim
             total_macs = (
@@ -1779,7 +2003,7 @@ class MoDiXComplexityProfiler:
         )
 
     def profile(self) -> dict[str, float | int]:
-        """统计分支投影、DiX、主干输入投影和 Backbone。"""
+        """统计分支投影、CE、主干输入投影和 FE。"""
         input_projection_macs = 0
         input_projection_params = 0
         projections = (
@@ -1798,55 +2022,57 @@ class MoDiXComplexityProfiler:
 
         tf_gca_macs = 0
         tf_gca_params = 0
-        ce_swiglu_macs = 0
-        ce_swiglu_params = 0
-        dix_modules = (
-            self.model.signal_dix_module,
-            self.model.spatial_dix_module,
+        lgm_macs = 0
+        lgm_params = 0
+        ce_branches = (
+            self.model.spectral_ce_branch,
+            self.model.spatial_ce_branch,
         )
-        for dix_module in dix_modules:
-            if dix_module is None:
+        for ce_branch in ce_branches:
+            if ce_branch is None:
                 continue
-            for block in dix_module.blocks:
+            for block in ce_branch.blocks:
                 macs, params = self._profile_tf_gca(block.tf_gca)
                 tf_gca_macs += macs
                 tf_gca_params += params
 
-                ce_swiglu = block.ce_swiglu
+                lgm = block.lgm
                 macs, params = self._profile_module(
-                    ce_swiglu,
-                    (ce_swiglu.hidden_dim, self.n_freq, self.n_times),
+                    lgm,
+                    (lgm.hidden_dim, self.n_freq, self.n_times),
                 )
-                ce_swiglu_macs += macs
-                ce_swiglu_params += params
+                lgm_macs += macs
+                lgm_params += params
 
-        backbone_projection_macs = 0
-        backbone_projection_params = 0
-        if self.model.backbone_input_projection is not None:
-            projection = self.model.backbone_input_projection
-            backbone_projection_macs, backbone_projection_params = self._profile_module(
-                projection,
-                (projection.in_channels, self.n_freq, self.n_times),
+        fe_projection_macs = 0
+        fe_projection_params = 0
+        if self.model.fe_input_projection is not None:
+            projection = self.model.fe_input_projection
+            fe_projection_macs, fe_projection_params = (
+                self._profile_module(
+                    projection,
+                    (projection.in_channels, self.n_freq, self.n_times),
+                )
             )
 
-        frontend_macs = (
+        ce_macs = (
             input_projection_macs
             + tf_gca_macs
-            + ce_swiglu_macs
-            + backbone_projection_macs
+            + lgm_macs
+            + fe_projection_macs
         )
-        frontend_params = (
+        ce_params = (
             input_projection_params
             + tf_gca_params
-            + ce_swiglu_params
-            + backbone_projection_params
+            + lgm_params
+            + fe_projection_params
         )
-        backbone_macs, backbone_params = self._profile_module(
-            self.model.ft_jnf,
-            (self.model.backbone_input_dim, self.n_freq, self.n_times),
+        fe_macs, fe_params = self._profile_module(
+            self.model.spatial_net,
+            (self.model.fe_input_dim, self.n_freq, self.n_times),
         )
-        total_macs = frontend_macs + backbone_macs
-        total_params = frontend_params + backbone_params
+        total_macs = ce_macs + fe_macs
+        total_params = ce_params + fe_params
         unique_model_params = sum(
             parameter.numel()
             for parameter in self.model.parameters()
@@ -1860,54 +2086,60 @@ class MoDiXComplexityProfiler:
         return {
             "input_projection_macs": input_projection_macs,
             "tf_gca_macs": tf_gca_macs,
-            "ce_swiglu_macs": ce_swiglu_macs,
-            "backbone_projection_macs": backbone_projection_macs,
-            "frontend_macs": frontend_macs,
-            "backbone_macs": backbone_macs,
+            "lgm_macs": lgm_macs,
+            "fe_projection_macs": fe_projection_macs,
+            "ce_macs": ce_macs,
+            "fe_macs": fe_macs,
             "total_macs": total_macs,
             "input_projection_params": input_projection_params,
             "tf_gca_params": tf_gca_params,
-            "ce_swiglu_params": ce_swiglu_params,
-            "backbone_projection_params": backbone_projection_params,
-            "frontend_params": frontend_params,
-            "backbone_params": backbone_params,
+            "lgm_params": lgm_params,
+            "fe_projection_params": fe_projection_params,
+            "ce_params": ce_params,
+            "fe_params": fe_params,
             "total_params": total_params,
             "input_projection_macs_ratio": (
-                input_projection_macs / frontend_macs if frontend_macs > 0 else 0.0
+                input_projection_macs / ce_macs
+                if ce_macs > 0
+                else 0.0
             ),
             "tf_gca_macs_ratio": (
-                tf_gca_macs / frontend_macs if frontend_macs > 0 else 0.0
+                tf_gca_macs / ce_macs if ce_macs > 0 else 0.0
             ),
-            "ce_swiglu_macs_ratio": (
-                ce_swiglu_macs / frontend_macs if frontend_macs > 0 else 0.0
+            "lgm_macs_ratio": (
+                lgm_macs / ce_macs if ce_macs > 0 else 0.0
             ),
-            "backbone_projection_macs_ratio": (
-                backbone_projection_macs / frontend_macs if frontend_macs > 0 else 0.0
+            "fe_projection_macs_ratio": (
+                fe_projection_macs / ce_macs
+                if ce_macs > 0
+                else 0.0
             ),
             "input_projection_params_ratio": (
-                input_projection_params / frontend_params
-                if frontend_params > 0
+                input_projection_params / ce_params
+                if ce_params > 0
                 else 0.0
             ),
             "tf_gca_params_ratio": (
-                tf_gca_params / frontend_params if frontend_params > 0 else 0.0
+                tf_gca_params / ce_params if ce_params > 0 else 0.0
             ),
-            "ce_swiglu_params_ratio": (
-                ce_swiglu_params / frontend_params if frontend_params > 0 else 0.0
-            ),
-            "backbone_projection_params_ratio": (
-                backbone_projection_params / frontend_params
-                if frontend_params > 0
+            "lgm_params_ratio": (
+                lgm_params / ce_params
+                if ce_params > 0
                 else 0.0
             ),
-            "frontend_macs_ratio": frontend_macs / total_macs,
-            "frontend_params_ratio": frontend_params / total_params,
+            "fe_projection_params_ratio": (
+                fe_projection_params / ce_params
+                if ce_params > 0
+                else 0.0
+            ),
+            "ce_macs_ratio": ce_macs / total_macs,
+            "ce_params_ratio": ce_params / total_params,
         }
 
     def print_report(self) -> dict[str, float | int]:
         """执行统计、打印统一格式报告并返回原始结果。"""
         stats = self.profile()
-        print("==================== DiX Frontend MACs ========================")
+        print("==================== CE MACs ========================")
         print(
             "Input Proj.:        "
             f"{stats['input_projection_macs'] / 1e9:.3f} GMACs "
@@ -1919,19 +2151,19 @@ class MoDiXComplexityProfiler:
             f"({stats['tf_gca_macs_ratio'] * 100:.1f}%)"
         )
         print(
-            "CE-SwiGLU:          "
-            f"{stats['ce_swiglu_macs'] / 1e9:.3f} GMACs "
-            f"({stats['ce_swiglu_macs_ratio'] * 100:.1f}%)"
+            "LGM:          "
+            f"{stats['lgm_macs'] / 1e9:.3f} GMACs "
+            f"({stats['lgm_macs_ratio'] * 100:.1f}%)"
         )
         print(
-            "Backbone Proj.:     "
-            f"{stats['backbone_projection_macs'] / 1e9:.3f} GMACs "
-            f"({stats['backbone_projection_macs_ratio'] * 100:.1f}%)"
+            "FE Proj.:     "
+            f"{stats['fe_projection_macs'] / 1e9:.3f} GMACs "
+            f"({stats['fe_projection_macs_ratio'] * 100:.1f}%)"
         )
-        print(f"Frontend:           {stats['frontend_macs'] / 1e9:.3f} GMACs")
+        print(f"CE:           {stats['ce_macs'] / 1e9:.3f} GMACs")
         print("===============================================================\n")
 
-        print("=============== DiX Frontend Params ===========================")
+        print("=============== CE Params ===========================")
         print(
             "Input Proj.:        "
             f"{stats['input_projection_params'] / 1e6:.3f} M "
@@ -1943,55 +2175,42 @@ class MoDiXComplexityProfiler:
             f"({stats['tf_gca_params_ratio'] * 100:.1f}%)"
         )
         print(
-            "CE-SwiGLU:          "
-            f"{stats['ce_swiglu_params'] / 1e6:.3f} M "
-            f"({stats['ce_swiglu_params_ratio'] * 100:.1f}%)"
+            "LGM:          "
+            f"{stats['lgm_params'] / 1e6:.3f} M "
+            f"({stats['lgm_params_ratio'] * 100:.1f}%)"
         )
         print(
-            "Backbone Proj.:     "
-            f"{stats['backbone_projection_params'] / 1e6:.3f} M "
-            f"({stats['backbone_projection_params_ratio'] * 100:.1f}%)"
+            "FE Proj.:     "
+            f"{stats['fe_projection_params'] / 1e6:.3f} M "
+            f"({stats['fe_projection_params_ratio'] * 100:.1f}%)"
         )
-        print(f"Frontend:           {stats['frontend_params'] / 1e6:.3f} M")
+        print(f"CE:           {stats['ce_params'] / 1e6:.3f} M")
         print("===============================================================\n")
 
         print("================ Total Complexity (ptflops) ==================")
         print(
-            "Frontend MACs:   "
-            f"{stats['frontend_macs'] / 1e9:.3f} GMACs "
-            f"({stats['frontend_macs_ratio'] * 100:.1f}%)"
+            "CE MACs:   "
+            f"{stats['ce_macs'] / 1e9:.3f} GMACs "
+            f"({stats['ce_macs_ratio'] * 100:.1f}%)"
         )
-        print(f"Backbone MACs:   {stats['backbone_macs'] / 1e9:.3f} GMACs")
+        print(f"FE MACs:   {stats['fe_macs'] / 1e9:.3f} GMACs")
         print(f"Total MACs:      {stats['total_macs'] / 1e9:.3f} GMACs")
         print(
-            "Frontend Params: "
-            f"{stats['frontend_params'] / 1e6:.3f} M "
-            f"({stats['frontend_params_ratio'] * 100:.1f}%)"
+            "CE Params: "
+            f"{stats['ce_params'] / 1e6:.3f} M "
+            f"({stats['ce_params_ratio'] * 100:.1f}%)"
         )
-        print(f"Backbone Params: {stats['backbone_params'] / 1e6:.3f} M")
+        print(f"FE Params: {stats['fe_params'] / 1e6:.3f} M")
         print(f"Total Params:    {stats['total_params'] / 1e6:.3f} M")
         print("===============================================================\n")
         return stats
 
 
 if __name__ == "__main__":
-    # 修改字典即可切换频谱输入方式及复杂度统计配置。
-    args = {
-        "spectral_input_type": "real_imag",  # magnitude：幅度；real_imag：实虚部。
-        "seed": 16,  # 随机种子。
-        "n_samples": 16000,  # 复杂度统计使用的输入采样点数。
-        "batch_size": 1,  # 复杂度统计使用的批大小。
-    }
-    torch.manual_seed(args["seed"])
-    modix_net = MoDiXNet(
-        spectral_input_type=args["spectral_input_type"],
-    ).cpu().eval()
-    print(modix_net.extra_repr())
+    # 直接使用模型与统一统计类的默认参数。
+    torch.manual_seed(16)
+    core_net = CORE().cpu().eval()
     try:
-        MoDiXComplexityProfiler(
-            modix_net,
-            n_samples=args["n_samples"],
-            batch_size=args["batch_size"],
-        ).print_report()
+        COREComplexityProfiler(core_net).print_report()
     except Exception as error:
         print(f"ptflops complexity check failed (optional): {error}")

@@ -1,8 +1,9 @@
-"""SC-Fusion-JNF：SoundCompass 风格 SPIN/DOA 融合与 FT-JNF 主干。
+"""SC-Fusion-JNF v1：可切换空间特征和 BandSplit 消融的增强模型。
 
-本脚本移除了 MoDiXNet_JNF_v1 的频谱/IPD 双分支及 DiX 前端，仅保留：
-标准 Hann STFT、SoundCompass 的 SPIN 相位外积、重叠子带 DOA 融合、
-主特征乘性融合、FT-JNF 主干和 mic0 复数掩码重建。
+本脚本在 SoundCompass 风格单主特征前端上提供 SPIN、环形相邻麦克风
+IPD 和无空间特征三种模式，并支持移除 31 个重叠频带的消融配置。
+前端随后通过 DOA 条件融合、主特征乘性融合、FT-JNF 主干和 mic0
+复数掩码完成时域重建。
 
 SoundCompass 的 BandSplitEnc/AdaNorm/RefinedFiLM 设计基于其 GPL-2.0
 开源实现；保留该来源时应同时遵守原项目许可证。
@@ -50,6 +51,7 @@ class SphericalHarmonicEncoder(nn.Module):
     """将 [B] 或 [B, 2] 的 DOA 编码为实部/虚部球谐特征。"""
 
     def __init__(self, spherical_order: int = 5):
+        """初始化球谐方向编码阶数。"""
         super().__init__()
         if not isinstance(spherical_order, int) or spherical_order < 0:
             raise ValueError("spherical_order 必须为非负整数")
@@ -139,6 +141,7 @@ class AdaNorm(nn.Module):
     """SoundCompass 子带编码使用的自适应归一化。"""
 
     def __init__(self, normalized_shape: int, k: float = 0.1, eps: float = 1.0e-5):
+        """初始化由条件向量控制的自适应归一化模块。"""
         super().__init__()
         self.k = k
         self.eps = eps
@@ -157,6 +160,7 @@ class RefinedFiLM(nn.Module):
     """使用 DOA 条件生成子带级 FiLM 调制。"""
 
     def __init__(self, feature_dim: int, condition_dim: int):
+        """初始化按条件调制特征的缩放与偏移模块。"""
         super().__init__()
         self.gamma = nn.Sequential(
             nn.Linear(condition_dim, feature_dim),
@@ -239,6 +243,7 @@ class BandSplitEnc(nn.Module):
         emb_dim: int,
         target_dim: int,
     ):
+        """初始化重叠子带划分及其特征编码模块。"""
         super().__init__()
         self.bandsplits = bandsplits
         self.freq_weights = freq_weights
@@ -295,6 +300,7 @@ class SPINFeature(nn.Module):
     """计算 SoundCompass 的多通道相位两两外积特征。"""
 
     def __init__(self, n_mics: int):
+        """初始化麦克风相位外积特征的索引与通道布局。"""
         super().__init__()
         if n_mics < 1:
             raise ValueError("n_mics 必须为正数")
@@ -313,8 +319,103 @@ class SPINFeature(nn.Module):
         return spin.reshape(spin.shape[0], self.output_channels, spin.shape[-2], spin.shape[-1])
 
 
+class IPDFeature(nn.Module):
+    """计算 v1 使用的环形相邻麦克风归一化 IPD 特征。"""
+
+    def __init__(self, n_mics: int):
+        """初始化环形相邻麦克风的相位差特征。"""
+        super().__init__()
+        if n_mics < 2:
+            raise ValueError("n_mics 必须至少为 2")
+        self.n_mics = n_mics
+        self.output_channels = 2 * n_mics
+        pair_first = torch.arange(n_mics, dtype=torch.long)
+        pair_second = torch.remainder(pair_first + 1, n_mics)
+        self.register_buffer("pair_first", pair_first, persistent=False)
+        self.register_buffer("pair_second", pair_second, persistent=False)
+
+    def forward(self, noisy_stft: torch.Tensor) -> torch.Tensor:
+        """输入 [B, M, F, T] 复谱，输出 [B, 2M, T, F] 的 sin/cos IPD。"""
+        if noisy_stft.ndim != 4 or not torch.is_complex(noisy_stft):
+            raise ValueError("noisy_stft 必须为复数 [B, M, F, T]")
+        if noisy_stft.shape[1] != self.n_mics:
+            raise ValueError("输入麦克风通道数与 IPD 配置不一致")
+        first = noisy_stft[:, self.pair_first, ...]
+        second = noisy_stft[:, self.pair_second, ...]
+        cross = first * second.conj()
+        cross = cross / cross.abs().clamp_min(1.0e-8)
+        ipd = torch.cat((cross.imag, cross.real), dim=1)
+        return ipd.permute(0, 1, 3, 2).contiguous()
+
+
+class GlobalSpatialDOAFusion(nn.Module):
+    """在不使用 BandSplit 时对整段频率轴执行一次 SPIN/IPD-DOA 融合。"""
+
+    def __init__(
+        self,
+        feature_dim: int,
+        clue_dim: int,
+        emb_dim: int,
+        target_dim: int,
+    ):
+        """初始化全频带空间与方向条件融合模块。"""
+        super().__init__()
+        self.feature_encoder = nn.Sequential(
+            nn.Linear(feature_dim, emb_dim),
+            AdaNorm(emb_dim),
+            nn.PReLU(),
+        )
+        self.clue_encoder = RefinedFiLM(emb_dim, clue_dim)
+        self.target_decoder = nn.Sequential(
+            nn.Linear(emb_dim, target_dim),
+            AdaNorm(target_dim),
+            nn.PReLU(),
+        )
+
+    def forward(
+        self,
+        spatial_feature: torch.Tensor,
+        clue_vec: torch.Tensor,
+    ) -> torch.Tensor:
+        """将整频带空间特征与 DOA 融合为 [B, target_dim, T, F]。"""
+        if spatial_feature.ndim != 4:
+            raise ValueError("spatial_feature 必须为 [B, C, T, F]")
+        encoded = self.feature_encoder(
+            spatial_feature.permute(0, 2, 3, 1).contiguous()
+        )
+        encoded = encoded.permute(0, 3, 1, 2).contiguous()
+        encoded = encoded + self.clue_encoder(encoded, clue_vec)
+        decoded = self.target_decoder(
+            encoded.permute(0, 2, 3, 1).contiguous()
+        )
+        return decoded.permute(0, 3, 1, 2).contiguous()
+
+
+class DOAOnlyFusion(nn.Module):
+    """在移除 SPIN/IPD 时将 DOA 条件映射为全时频融合特征。"""
+
+    def __init__(self, clue_dim: int, target_dim: int):
+        """初始化无空间特征时的方向条件融合模块。"""
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Linear(clue_dim, target_dim),
+            AdaNorm(target_dim),
+            nn.PReLU(),
+        )
+
+    def forward(
+        self,
+        clue_vec: torch.Tensor,
+        n_times: int,
+        n_freqs: int,
+    ) -> torch.Tensor:
+        """将 [B, clue_dim] DOA 条件广播为 [B, target_dim, T, F]。"""
+        encoded = self.encoder(clue_vec)
+        return encoded[:, :, None, None].expand(-1, -1, n_times, n_freqs)
+
+
 class SoundCompassFusion(nn.Module):
-    """执行主特征、SPIN 和 DOA 子带融合。"""
+    """执行主特征、可选空间特征和 DOA 条件融合。"""
 
     def __init__(
         self,
@@ -324,28 +425,60 @@ class SoundCompassFusion(nn.Module):
         emb_dim: int = 64,
         sh_order: int = 5,
         n_bands: int = 31,
+        spatial_feature_mode: str = "spin",
+        use_band_split: bool = True,
     ):
+        """初始化空间特征、方向编码及融合投影。"""
         super().__init__()
+        if spatial_feature_mode not in {"spin", "ipd", "none"}:
+            raise ValueError(
+                "spatial_feature_mode 必须为 'spin'、'ipd' 或 'none'"
+            )
+        if not isinstance(use_band_split, bool):
+            raise TypeError("use_band_split 必须是 bool")
         self.n_mics = n_mics
         self.emb_dim = emb_dim
-        self.spin = SPINFeature(n_mics)
+        self.spatial_feature_mode = spatial_feature_mode
+        self.use_band_split = use_band_split
+        self.spin = SPINFeature(n_mics) if spatial_feature_mode == "spin" else None
+        self.ipd = IPDFeature(n_mics) if spatial_feature_mode == "ipd" else None
         self.main_encoder = nn.Sequential(
             nn.Conv2d(2 * n_mics, emb_dim, kernel_size=(3, 3), padding=(1, 1)),
             nn.GroupNorm(1, emb_dim, eps=1.0e-5),
         )
-        bandsplits, freq_weights = _build_band_specs(
-            stft_length,
-            sample_rate,
-            n_bands,
-        )
-        self.band_split = BandSplitEnc(
-            bandsplits=bandsplits,
-            freq_weights=freq_weights,
-            feature_dim=(2 * n_mics) ** 2,
-            clue_dim=2 * (sh_order + 1) ** 2,
-            emb_dim=emb_dim,
-            target_dim=emb_dim,
-        )
+        self.spatial_feature_channels = {
+            "spin": (2 * n_mics) ** 2,
+            "ipd": 2 * n_mics,
+            "none": 0,
+        }[spatial_feature_mode]
+        clue_dim = 2 * (sh_order + 1) ** 2
+        self.band_split = None
+        self.global_fusion = None
+        self.doa_only_fusion = None
+        if self.spatial_feature_channels > 0:
+            if use_band_split:
+                bandsplits, freq_weights = _build_band_specs(
+                    stft_length,
+                    sample_rate,
+                    n_bands,
+                )
+                self.band_split = BandSplitEnc(
+                    bandsplits=bandsplits,
+                    freq_weights=freq_weights,
+                    feature_dim=self.spatial_feature_channels,
+                    clue_dim=clue_dim,
+                    emb_dim=emb_dim,
+                    target_dim=emb_dim,
+                )
+            else:
+                self.global_fusion = GlobalSpatialDOAFusion(
+                    feature_dim=self.spatial_feature_channels,
+                    clue_dim=clue_dim,
+                    emb_dim=emb_dim,
+                    target_dim=emb_dim,
+                )
+        else:
+            self.doa_only_fusion = DOAOnlyFusion(clue_dim, emb_dim)
 
     def forward(
         self,
@@ -353,17 +486,31 @@ class SoundCompassFusion(nn.Module):
         doa_clue: torch.Tensor,
         return_intermediates: bool = False,
     ) -> torch.Tensor | dict[str, torch.Tensor]:
-        """完成 SPIN-DOA 融合，并与 SoundCompass 主特征逐点相乘。"""
+        """完成空间特征-DOA 融合，并与主特征逐点相乘。"""
         main_input = torch.cat((noisy_stft.real, noisy_stft.imag), dim=1)
         main_input = main_input.permute(0, 1, 3, 2).contiguous()
         main_feature = self.main_encoder(main_input)
-        spin_feature = self.spin(noisy_stft)
-        doa_feature = self.band_split(spin_feature, doa_clue)
+        if self.spin is not None:
+            spatial_feature = self.spin(noisy_stft)
+        elif self.ipd is not None:
+            spatial_feature = self.ipd(noisy_stft)
+        else:
+            spatial_feature = None
+        if spatial_feature is None:
+            doa_feature = self.doa_only_fusion(
+                doa_clue,
+                noisy_stft.shape[-1],
+                noisy_stft.shape[-2],
+            )
+        elif self.band_split is not None:
+            doa_feature = self.band_split(spatial_feature, doa_clue)
+        else:
+            doa_feature = self.global_fusion(spatial_feature, doa_clue)
         fused_feature = main_feature * doa_feature
         if return_intermediates:
             return {
                 "main_feature": main_feature,
-                "spin_feature": spin_feature,
+                "spatial_feature": spatial_feature,
                 "doa_fusion_feature": doa_feature,
                 "fused_feature": fused_feature,
             }
@@ -380,6 +527,7 @@ class FTJNF(nn.Module):
         n_lstm_hidden2: int = 128,
         dropout: float = 0.0,
     ):
+        """初始化频率与时间维度的 JNF 增强网络。"""
         super().__init__()
         self.input_dim = input_dim
         self.lstm1 = nn.LSTM(input_dim, n_lstm_hidden1, bidirectional=True)
@@ -415,13 +563,15 @@ class FTJNF(nn.Module):
         )
 
 
-class MoDiXNet(nn.Module):
-    """SoundCompass fusion frontend 与 FT-JNF 主干组成的增强模型。
+class SCFusionJNF(nn.Module):
+    """可切换空间特征与 BandSplit 消融的 SoundCompass-JNF 增强模型。
 
     参数:
         noisy_td: [B, n_channels, samples] 多通道时域输入。
         target_dirs: [B] 方位角，或 [B, 2] 的方位角/俯仰角，单位为度。
-        backbone_projection_dim: 主干输入投影维度；为 None 时直接使用融合特征。
+        spatial_feature_mode: 空间特征模式，可选 spin、ipd、none。
+        use_band_split: 是否启用 31 个重叠音乐子带结构。
+        fe_projection_dim: 主干输入投影维度；为 None 时直接使用融合特征。
     """
 
     def __init__(
@@ -436,22 +586,25 @@ class MoDiXNet(nn.Module):
         n_lstm_hidden1: int = 256,
         n_lstm_hidden2: int = 128,
         dropout: float = 0.0,
-        backbone_projection_dim: int | None = 128,
+        fe_projection_dim: int | None = 128,
+        spatial_feature_mode: str = "none",
+        use_band_split: bool = False,
     ):
+        """初始化空间特征、方向融合与 JNF 增强网络。"""
         super().__init__()
         if stft_length <= 0 or stft_shift <= 0:
             raise ValueError("STFT 参数必须为正数")
         if sample_rate <= 0 or n_channels <= 0 or emb_dim <= 0:
             raise ValueError("sample_rate、n_channels 和 emb_dim 必须为正数")
-        if backbone_projection_dim is not None:
+        if fe_projection_dim is not None:
             if (
-                not isinstance(backbone_projection_dim, int)
-                or isinstance(backbone_projection_dim, bool)
-                or backbone_projection_dim <= 0
+                not isinstance(fe_projection_dim, int)
+                or isinstance(fe_projection_dim, bool)
+                or fe_projection_dim <= 0
             ):
                 raise ValueError(
-                    "backbone_projection_dim 必须为正整数或 None，"
-                    f"当前为 {backbone_projection_dim}"
+                    "fe_projection_dim 必须为正整数或 None，"
+                    f"当前为 {fe_projection_dim}"
                 )
         if not 0.0 <= dropout <= 1.0:
             raise ValueError("dropout 必须位于 [0, 1]")
@@ -461,10 +614,12 @@ class MoDiXNet(nn.Module):
         self.sample_rate = sample_rate
         self.n_channels = n_channels
         self.emb_dim = emb_dim
-        self.backbone_projection_dim = backbone_projection_dim
-        self.backbone_input_dim = (
-            backbone_projection_dim
-            if backbone_projection_dim is not None
+        self.spatial_feature_mode = spatial_feature_mode
+        self.use_band_split = use_band_split
+        self.fe_projection_dim = fe_projection_dim
+        self.fe_input_dim = (
+            fe_projection_dim
+            if fe_projection_dim is not None
             else emb_dim
         )
         self.sh_order = sh_order
@@ -480,16 +635,18 @@ class MoDiXNet(nn.Module):
             emb_dim=emb_dim,
             sh_order=sh_order,
             n_bands=n_bands,
+            spatial_feature_mode=spatial_feature_mode,
+            use_band_split=use_band_split,
         )
-        self.backbone_input_projection = None
-        if backbone_projection_dim is not None:
-            self.backbone_input_projection = nn.Conv2d(
+        self.fe_input_projection = None
+        if fe_projection_dim is not None:
+            self.fe_input_projection = nn.Conv2d(
                 emb_dim,
-                backbone_projection_dim,
+                fe_projection_dim,
                 kernel_size=1,
             )
         self.ft_jnf = FTJNF(
-            input_dim=self.backbone_input_dim,
+            input_dim=self.fe_input_dim,
             n_lstm_hidden1=n_lstm_hidden1,
             n_lstm_hidden2=n_lstm_hidden2,
             dropout=dropout,
@@ -536,7 +693,7 @@ class MoDiXNet(nn.Module):
         noisy_td: torch.Tensor,
         target_dirs: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """执行 SPIN/DOA 融合、FT-JNF 掩码估计和 mic0 波形重建。"""
+        """执行空间特征/DOA 融合、FT-JNF 掩码估计和 mic0 波形重建。"""
         if target_dirs is None:
             raise ValueError("SC-Fusion-JNF 必须提供 target_dirs")
         original_length = noisy_td.shape[-1]
@@ -553,8 +710,8 @@ class MoDiXNet(nn.Module):
         )
         fused_t_f = self.fusion(noisy_stft, doa_clue)
         fused_f_t = fused_t_f.permute(0, 1, 3, 2).contiguous()
-        if self.backbone_input_projection is not None:
-            fused_f_t = self.backbone_input_projection(fused_f_t)
+        if self.fe_input_projection is not None:
+            fused_f_t = self.fe_input_projection(fused_f_t)
         compressed_mask = self.ft_jnf(fused_f_t)
         speech_mask = self._get_complex_masks_from_stacked(compressed_mask)
         estimated_stft = noisy_stft[:, 0] * speech_mask
@@ -562,12 +719,13 @@ class MoDiXNet(nn.Module):
 
 
 class SCFusionJNFComplexityProfiler:
-    """统一统计 SC-Fusion-JNF 的前端、SPIN 与 FT-JNF MACs。"""
+    """按 v1 风格统计可选前端、空间特征和 FT-JNF 的 MACs。"""
 
     class _BandSplitProfileWrapper(nn.Module):
         """将 BandSplitEnc 的双输入接口适配为 ptflops 单输入接口。"""
 
         def __init__(self, module: BandSplitEnc):
+            """初始化子带编码复杂度统计的模块包装。"""
             super().__init__()
             self.module = module
             clue_dim = module.clue_encoder[0].gamma[0].in_features
@@ -580,9 +738,27 @@ class SCFusionJNFComplexityProfiler:
                 self.condition.expand(spin_feature.shape[0], -1),
             )
 
-    def __init__(self, model: MoDiXNet, n_samples: int = 16000, batch_size: int = 1):
-        if not isinstance(model, MoDiXNet):
-            raise TypeError("model 必须是 MoDiXNet 实例")
+    class _GlobalFusionProfileWrapper(nn.Module):
+        """将无 BandSplit 的双输入融合器适配为单输入统计模块。"""
+
+        def __init__(self, module: GlobalSpatialDOAFusion):
+            """初始化全频带融合复杂度统计的模块包装。"""
+            super().__init__()
+            self.module = module
+            clue_dim = module.clue_encoder.gamma[0].in_features
+            self.register_buffer("condition", torch.zeros(1, clue_dim))
+
+        def forward(self, spatial_feature: torch.Tensor) -> torch.Tensor:
+            """使用固定零 DOA 条件统计整频率融合器。"""
+            return self.module(
+                spatial_feature,
+                self.condition.expand(spatial_feature.shape[0], -1),
+            )
+
+    def __init__(self, model: SCFusionJNF, n_samples: int = 16000, batch_size: int = 1):
+        """配置融合前端及 JNF 网络的复杂度统计。"""
+        if not isinstance(model, SCFusionJNF):
+            raise TypeError("model 必须是 SCFusionJNF 实例")
         if n_samples <= 0 or batch_size <= 0:
             raise ValueError("n_samples 和 batch_size 必须为正数")
         self.model = model
@@ -619,39 +795,72 @@ class SCFusionJNFComplexityProfiler:
             fusion.main_encoder,
             (2 * self.model.n_channels, self.n_times, self.n_freq),
         )
-        band_wrapper = self._BandSplitProfileWrapper(fusion.band_split)
-        band_macs, band_params = self._profile_module(
-            band_wrapper,
-            (fusion.spin.output_channels, self.n_times, self.n_freq),
-        )
-        spin_macs = (
-            self.batch_size
-            * self.n_times
-            * self.n_freq
-            * fusion.spin.output_channels
-        )
+        spin_macs = 0
+        ipd_macs = 0
+        if fusion.spatial_feature_mode == "spin":
+            spin_macs = (
+                self.batch_size
+                * self.n_times
+                * self.n_freq
+                * fusion.spatial_feature_channels
+            )
+        elif fusion.spatial_feature_mode == "ipd":
+            # 与 v1 的统计边界一致，IPD 的复数算术不折算为 MACs。
+            ipd_macs = 0
+
+        band_macs = 0
+        band_params = 0
+        global_macs = 0
+        global_params = 0
+        doa_only_macs = 0
+        doa_only_params = 0
+        if fusion.band_split is not None:
+            band_wrapper = self._BandSplitProfileWrapper(fusion.band_split)
+            band_macs, band_params = self._profile_module(
+                band_wrapper,
+                (fusion.spatial_feature_channels, self.n_times, self.n_freq),
+            )
+        elif fusion.global_fusion is not None:
+            global_wrapper = self._GlobalFusionProfileWrapper(fusion.global_fusion)
+            global_macs, global_params = self._profile_module(
+                global_wrapper,
+                (fusion.spatial_feature_channels, self.n_times, self.n_freq),
+            )
+        elif fusion.doa_only_fusion is not None:
+            clue_dim = fusion.doa_only_fusion.encoder[0].in_features
+            doa_only_macs, doa_only_params = self._profile_module(
+                fusion.doa_only_fusion.encoder,
+                (clue_dim,),
+            )
         main_fusion_macs = self.batch_size * self.n_times * self.n_freq * self.model.emb_dim
-        backbone_projection_macs = 0
-        backbone_projection_params = 0
-        if self.model.backbone_input_projection is not None:
-            projection = self.model.backbone_input_projection
-            backbone_projection_macs, backbone_projection_params = self._profile_module(
+        fe_projection_macs = 0
+        fe_projection_params = 0
+        if self.model.fe_input_projection is not None:
+            projection = self.model.fe_input_projection
+            fe_projection_macs, fe_projection_params = self._profile_module(
                 projection,
                 (projection.in_channels, self.n_freq, self.n_times),
             )
-        backbone_macs, backbone_params = self._profile_module(
+        fe_macs, fe_params = self._profile_module(
             self.model.ft_jnf,
-            (self.model.backbone_input_dim, self.n_freq, self.n_times),
+            (self.model.fe_input_dim, self.n_freq, self.n_times),
         )
+        spatial_fusion_macs = band_macs + global_macs + doa_only_macs
+        spatial_fusion_params = band_params + global_params + doa_only_params
         frontend_macs = (
             main_macs
             + spin_macs
-            + band_macs
+            + ipd_macs
+            + spatial_fusion_macs
             + main_fusion_macs
-            + backbone_projection_macs
+            + fe_projection_macs
         )
-        frontend_params = main_params + band_params + backbone_projection_params
-        total_params = frontend_params + backbone_params
+        frontend_params = (
+            main_params
+            + spatial_fusion_params
+            + fe_projection_params
+        )
+        total_params = frontend_params + fe_params
         unique_model_params = sum(
             parameter.numel()
             for parameter in self.model.parameters()
@@ -661,37 +870,51 @@ class SCFusionJNFComplexityProfiler:
             raise RuntimeError(
                 "分模块参数量之和与模型唯一可训练参数量不一致，请检查参数共享"
             )
-        total_macs = frontend_macs + backbone_macs
+        total_macs = frontend_macs + fe_macs
         frontend_macs_ratio = frontend_macs / total_macs if total_macs > 0 else 0.0
         frontend_params_ratio = frontend_params / total_params if total_params > 0 else 0.0
         return {
             "main_up_conv_macs": main_macs,
             "spin_outer_product_macs": spin_macs,
+            "ipd_macs": ipd_macs,
             "band_split_macs": band_macs,
+            "global_fusion_macs": global_macs,
+            "doa_only_macs": doa_only_macs,
+            "spatial_fusion_macs": spatial_fusion_macs,
             "main_fusion_macs": main_fusion_macs,
-            "backbone_projection_macs": backbone_projection_macs,
+            "fe_projection_macs": fe_projection_macs,
             "frontend_macs": frontend_macs,
-            "backbone_macs": backbone_macs,
+            "fe_macs": fe_macs,
             "total_macs": total_macs,
             "main_up_conv_params": main_params,
             "band_split_params": band_params,
-            "backbone_projection_params": backbone_projection_params,
+            "global_fusion_params": global_params,
+            "doa_only_params": doa_only_params,
+            "spatial_fusion_params": spatial_fusion_params,
+            "fe_projection_params": fe_projection_params,
             "frontend_params": frontend_params,
-            "backbone_params": backbone_params,
+            "fe_params": fe_params,
             "total_params": total_params,
             "main_up_conv_macs_ratio": main_macs / frontend_macs if frontend_macs > 0 else 0.0,
             "spin_outer_product_macs_ratio": spin_macs / frontend_macs if frontend_macs > 0 else 0.0,
+            "ipd_macs_ratio": ipd_macs / frontend_macs if frontend_macs > 0 else 0.0,
             "band_split_macs_ratio": band_macs / frontend_macs if frontend_macs > 0 else 0.0,
+            "global_fusion_macs_ratio": global_macs / frontend_macs if frontend_macs > 0 else 0.0,
+            "doa_only_macs_ratio": doa_only_macs / frontend_macs if frontend_macs > 0 else 0.0,
+            "spatial_fusion_macs_ratio": spatial_fusion_macs / frontend_macs if frontend_macs > 0 else 0.0,
             "main_fusion_macs_ratio": main_fusion_macs / frontend_macs if frontend_macs > 0 else 0.0,
-            "backbone_projection_macs_ratio": (
-                backbone_projection_macs / frontend_macs
+            "fe_projection_macs_ratio": (
+                fe_projection_macs / frontend_macs
                 if frontend_macs > 0
                 else 0.0
             ),
             "main_up_conv_params_ratio": main_params / frontend_params if frontend_params > 0 else 0.0,
             "band_split_params_ratio": band_params / frontend_params if frontend_params > 0 else 0.0,
-            "backbone_projection_params_ratio": (
-                backbone_projection_params / frontend_params
+            "global_fusion_params_ratio": global_params / frontend_params if frontend_params > 0 else 0.0,
+            "doa_only_params_ratio": doa_only_params / frontend_params if frontend_params > 0 else 0.0,
+            "spatial_fusion_params_ratio": spatial_fusion_params / frontend_params if frontend_params > 0 else 0.0,
+            "fe_projection_params_ratio": (
+                fe_projection_params / frontend_params
                 if frontend_params > 0
                 else 0.0
             ),
@@ -708,15 +931,30 @@ class SCFusionJNFComplexityProfiler:
             f"{stats['main_up_conv_macs'] / 1e9:.3f} GMACs "
             f"({stats['main_up_conv_macs_ratio'] * 100:.1f}%)"
         )
-        print(
-            "SPIN Outer Product:  "
-            f"{stats['spin_outer_product_macs'] / 1e9:.3f} GMACs "
-            f"({stats['spin_outer_product_macs_ratio'] * 100:.1f}%)"
-        )
+        if self.model.spatial_feature_mode == "spin":
+            print(
+                "SPIN Outer Product:  "
+                f"{stats['spin_outer_product_macs'] / 1e9:.3f} GMACs "
+                f"({stats['spin_outer_product_macs_ratio'] * 100:.1f}%)"
+            )
+        elif self.model.spatial_feature_mode == "ipd":
+            print("IPD Feature:         0.000 GMACs (v1 统计边界)")
+        else:
+            print("Spatial Feature:      0.000 GMACs (removed)")
         print(
             "BandSplit + DOA:    "
             f"{stats['band_split_macs'] / 1e9:.3f} GMACs "
             f"({stats['band_split_macs_ratio'] * 100:.1f}%)"
+        )
+        print(
+            "Global Fusion + DOA:"
+            f" {stats['global_fusion_macs'] / 1e9:.3f} GMACs "
+            f"({stats['global_fusion_macs_ratio'] * 100:.1f}%)"
+        )
+        print(
+            "DOA Only:            "
+            f"{stats['doa_only_macs'] / 1e9:.3f} GMACs "
+            f"({stats['doa_only_macs_ratio'] * 100:.1f}%)"
         )
         print(
             "Main Fusion:        "
@@ -724,9 +962,9 @@ class SCFusionJNFComplexityProfiler:
             f"({stats['main_fusion_macs_ratio'] * 100:.1f}%)"
         )
         print(
-            "Backbone Proj.:      "
-            f"{stats['backbone_projection_macs'] / 1e9:.3f} GMACs "
-            f"({stats['backbone_projection_macs_ratio'] * 100:.1f}%)"
+            "FE Input Proj.:      "
+            f"{stats['fe_projection_macs'] / 1e9:.3f} GMACs "
+            f"({stats['fe_projection_macs_ratio'] * 100:.1f}%)"
         )
         print(f"Frontend:            {stats['frontend_macs'] / 1e9:.3f} GMACs")
         print("===============================================================\n")
@@ -743,9 +981,19 @@ class SCFusionJNFComplexityProfiler:
             f"({stats['band_split_params_ratio'] * 100:.1f}%)"
         )
         print(
-            "Backbone Proj.:     "
-            f"{stats['backbone_projection_params'] / 1e6:.3f} M "
-            f"({stats['backbone_projection_params_ratio'] * 100:.1f}%)"
+            "Global Fusion + DOA:"
+            f" {stats['global_fusion_params'] / 1e6:.3f} M "
+            f"({stats['global_fusion_params_ratio'] * 100:.1f}%)"
+        )
+        print(
+            "DOA Only:            "
+            f"{stats['doa_only_params'] / 1e6:.3f} M "
+            f"({stats['doa_only_params_ratio'] * 100:.1f}%)"
+        )
+        print(
+            "FE Input Proj.:     "
+            f"{stats['fe_projection_params'] / 1e6:.3f} M "
+            f"({stats['fe_projection_params_ratio'] * 100:.1f}%)"
         )
         print(f"Frontend:            {stats['frontend_params'] / 1e6:.3f} M")
         print("===============================================================\n")
@@ -756,14 +1004,14 @@ class SCFusionJNFComplexityProfiler:
             f"{stats['frontend_macs'] / 1e9:.3f} GMACs "
             f"({stats['frontend_macs_ratio'] * 100:.1f}%)"
         )
-        print(f"Backbone MACs:      {stats['backbone_macs'] / 1e9:.3f} GMACs")
+        print(f"FE MACs:      {stats['fe_macs'] / 1e9:.3f} GMACs")
         print(f"Total MACs:         {stats['total_macs'] / 1e9:.3f} GMACs")
         print(
             "Frontend Params:    "
             f"{stats['frontend_params'] / 1e6:.3f} M "
             f"({stats['frontend_params_ratio'] * 100:.1f}%)"
         )
-        print(f"Backbone Params:    {stats['backbone_params'] / 1e6:.3f} M")
+        print(f"FE Params:    {stats['fe_params'] / 1e6:.3f} M")
         print(f"Total Params:       {stats['total_params'] / 1e6:.3f} M")
         print("===============================================================\n")
         return stats
@@ -772,7 +1020,7 @@ class SCFusionJNFComplexityProfiler:
 if __name__ == "__main__":
     # 直接使用模型与统一统计类的默认参数。
     torch.manual_seed(16)
-    model = MoDiXNet().cpu().eval()
+    model = SCFusionJNF().cpu().eval()
     try:
         SCFusionJNFComplexityProfiler(model).print_report()
     except Exception as error:
