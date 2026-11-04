@@ -4,19 +4,23 @@
 
 ## 运行与配置
 
-使用项目虚拟环境，或 Conda_AALab；依赖见 `requirements.txt`。配置中的默认数据路径沿用服务器目录，正式运行前修改所选数据预设的 `data_root`，并检查实验输出前缀。
+使用项目虚拟环境，或 Conda_AALab；依赖见 `requirements.txt`。配置中的默认数据路径沿用服务器目录，正式运行前修改对应 YAML 的 `data_root`，并检查实验输出前缀。
 
-| 入口 | 默认模型及用途 |
-|---|---|
-| `train_2D.py` | JNF_CORE，二维目标提取 |
-| `train_3D.py` | SpatialNet_CORE，三维目标提取 |
-| `train_doa_separation.py` | SpatialNet_CORE，按各参考方向逐路提取 |
-| `train_enhancement.py` | 待接入无 DOA 增强模型 |
-| `train_separation.py` | 待接入多路输出分离模型 |
+| 入口 | 默认模型及用途 | 完整配置 |
+|---|---|---|
+| `train_2D.py` | JNF_CORE，二维目标提取 | `configs/cfg_train_2D.yaml` |
+| `train_3D.py` | SpatialNet_CORE，三维目标提取 | `configs/cfg_train_3D.yaml` |
+| `train_doa_separation.py` | SpatialNet_CORE，按各参考方向逐路提取 | `configs/cfg_train_doa_separation.yaml` |
+| `train_enhancement.py` | 待接入无 DOA 增强模型 | `configs/cfg_train_enhancement.yaml` |
+| `train_separation.py` | 待接入多路输出分离模型 | `configs/cfg_train_separation.yaml` |
 
 在入口顶部的 `args["config_path"]` 选择实验 YAML，可直接用 VS Code 运行。增强和盲分离入口未绑定真实模型时提前报错。
 
-配置按 `includes` 顺序合并，再应用当前文件覆盖项：训练与运行默认值、所选损失、模型和数据预设、实验覆盖。YAML 顶层大类之间空一行。`exp_info` 支持多行自由描述，会保存到实际配置和启动日志，不影响目录命名。
+每次实验只读取一份完整 YAML，不使用 `includes`，也不合并其他默认配置。模型、数据、损失、训练及运行参数都在该文件中；`data_root` 等同文件变量仍可通过 `${data_root}` 引用。YAML 顶层大类之间空一行。`exp_info` 支持多行自由描述，会保存到实际配置和启动日志，不影响目录命名。
+
+源 YAML 无需填写 `network` 和 `task`。加载器根据入口实际导入的模型和绑定任务自动补齐，再展开 `${network}` 等引用，保存的完整 `config.yaml` 会保留这两项元数据。读取冻结配置时会校验它们与实际入口是否一致；未知参数或缺少必填字段均明确报错。
+
+入口的 `main()` 读取配置，再调用 `launch_training(run, config)`。`run()` 在 `training_process()` 上下文中显式创建数据、模型、损失和优化组件，再交给 `TrainingEngine` 执行公共循环。启动器负责单进程或多进程调度，上下文负责设备、随机种子与分布式进程组的初始化和释放。
 
 默认250轮，每轮无放回抽取10,000条，训练与验证均取4秒；验证固定起点。全局 batch 为8，每卡微批量为2，累积次数自动计算；不能整除进程数与微批量的乘积时报错。按源数分组产生的尾样本会计入丢弃数量。
 
@@ -45,7 +49,7 @@ Adam 默认峰值学习率为1e-3，最低1e-6，按实际更新总数预热10%�
 
 任务输出统一为 `[B,S,T]`；固定对应任务先逐源计算，再平均每条混合。盲分离按所选损失执行 PIT，指标复用该排列。支持单输入固定源数模型，也支持显式声明 `forward(noisy, source_count=S)` 的已知源数模型；不估计人数、不截断或补齐错误输出。
 
-增强、提取、逐 DOA 分离默认原 HybridLoss；盲分离默认标准负 SI-SDR。更换损失时修改入口的直接导入、所选参数预设及 `loss` 配置，避免把 HybridLoss 参数带入其他损失。标准 SI-SNR、SI-SDR、STFT、多分辨率 STFT 和 PIT 各自独立。
+增强、提取、逐 DOA 分离默认原 HybridLoss；盲分离默认标准负 SI-SDR。更换模型或损失时，修改入口中的对应导入，以及该实验单个 YAML 内的 `network_config` 或 `loss` 参数；不需要修改其他预设文件。避免把 HybridLoss 参数带入其他损失。标准 SI-SNR、SI-SDR、STFT、多分辨率 STFT 和 PIT 各自独立。
 
 验证按真实混合条数汇总 LOSS、PESQ、SI-SDR，另存监督源数和场景人数分组。SI-SDR 默认去均值。PESQ 参考资格只依赖参考；预测计算额外失败会阻止该轮进入 PESQ 榜，并保留失败原因。真实参考的全静音片段明确报错。
 
@@ -66,7 +70,7 @@ LOSS最低、PESQ最高、SI-SDR最高各保留前5，三个榜单共享最多15
 
 恢复时保留原配置和源码，按断点重建 CSV，并恢复各 rank 随机状态。源码校验不符会拒绝从当前版本续训；使用冻结组件及单独的续训配置调用启动器，保持原快照文件不变。同拓扑严格确定性可进行逐值恢复对照，更换拓扑不承诺逐位一致。
 
-冻结入口默认读取实验根目录的完整 `config.yaml`；配置不依赖原项目的分散预设。快照只保存实际模型及必要本地源码；记录源码校验值、依赖环境和索引校验值，不复制 CSV、音频或 Git 信息。脱离原项目运行仍需外部原数据可用。
+冻结入口默认读取实验根目录的完整 `config.yaml`，与普通入口一样只读取单个文件。快照只保存实际模型及必要本地源码；记录源码校验值、依赖环境和索引校验值，不复制 CSV、音频或 Git 信息。脱离原项目运行仍需外部原数据可用。
 
 权重读取使用 `utils.training.checkpoint_manager` 的 `resolve_checkpoint()` 按榜单与名次定位，再由 `load_model_weights()` 严格加载；轻量权重保留 `model` 字段。旧权重可用于初始化，旧断点缺失的历史状态无法补回。
 

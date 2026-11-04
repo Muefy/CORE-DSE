@@ -1,4 +1,4 @@
-"""执行共享训练与验证循环，维护全局统计、源码快照及完整 epoch 断点。"""
+"""接收训练入口组装的组件，执行公共循环、全局统计及完整 epoch 恢复。"""
 
 import contextlib
 import hashlib
@@ -6,21 +6,15 @@ import time
 from pathlib import Path
 
 import torch
-from torch.nn.parallel import DistributedDataParallel
-from torch.utils.data import DataLoader
-
-from utils.data.batch_adapter import collate_batch, to_device
-from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler
-from utils.metrics.speech_metrics import SpeechMetrics
-from utils.training.checkpoint_manager import CheckpointManager, load_model_weights
+from utils.data.batch_adapter import to_device
+from utils.training.checkpoint_manager import CheckpointManager
 from utils.training.distributed_training import (
     gather_objects, rank_zero_call, require_finite, synchronize_buffers,
 )
 from utils.training.experiment_snapshot import (
     create_experiment, freeze_experiment, record_resume, validate_resume_sources,
 )
-from utils.training.optimizer_scheduler import OptimizerScheduler, create_optimizer
-from utils.training.random_seed import capture_random_state, restore_random_state, seed_worker
+from utils.training.random_seed import capture_random_state, restore_random_state
 from utils.training.training_logger import TrainingLogger
 
 
@@ -42,42 +36,28 @@ def _qualified_mean(records, key):
 
 
 class TrainingEngine:
-    """将独立模型、数据、损失及任务组合为可恢复的训练流程。"""
+    """维护已组装训练组件的共享循环、实验记录与完整恢复状态。"""
 
-    def __init__(self, config, model_class, dataset_class, loss_class, task_class,
-                 entry_path, rank=0, world_size=1, device=torch.device("cpu")):
-        """构建独立随机数据流、优化器、任务适配及实验记录。"""
+    def __init__(self, config, task, wrapped_task, train_loader, valid_loader,
+                 optimizer, scheduler, metrics, entry_path, rank=0, world_size=1,
+                 device=torch.device("cpu")):
+        """接收入口创建的对象，校验关联后初始化实验记录与恢复状态。"""
         self.config, self.rank, self.world_size, self.device = config, rank, world_size, device
         self.trainer, self.runtime = config["trainer"], config["runtime"]
-        self.train_dataset = dataset_class(**config["train_dataset"])
-        self.valid_dataset = dataset_class(**config["validation_dataset"])
-        self.sampler = GlobalBatchSampler(
-            self.train_dataset, self.trainer["global_batch_size"], self.trainer["micro_batch_size"],
-            rank=rank, world_size=world_size, samples_per_epoch=self.trainer["samples_per_epoch"],
-            seed=self.runtime["seed"],
-        )
+        self.task, self.wrapped = task, wrapped_task
+        self.train_loader, self.valid_loader = train_loader, valid_loader
+        self.train_dataset, self.valid_dataset = train_loader.dataset, valid_loader.dataset
+        self.sampler = train_loader.batch_sampler
+        self.optimizer, self.scheduler, self.metrics = optimizer, scheduler, metrics
         self.accumulation = self.trainer["global_batch_size"] // (world_size * self.trainer["micro_batch_size"])
-        self.generators = [torch.Generator().manual_seed(self.runtime["seed"] + offset + rank)
-                           for offset in (10000, 20000)]
-        common = {"num_workers": self.runtime["num_workers"], "collate_fn": collate_batch,
-                  "worker_init_fn": seed_worker, "pin_memory": device.type == "cuda",
-                  "persistent_workers": False}
-        self.train_loader = DataLoader(self.train_dataset, batch_sampler=self.sampler,
-                                       generator=self.generators[0], **common)
-        self.valid_loader = DataLoader(self.valid_dataset,
-                                       batch_sampler=ValidationBatchSampler(self.valid_dataset, self.runtime["validation_batch_size"], rank, world_size),
-                                       generator=self.generators[1], **common)
-        model = model_class(**config["network_config"]).to(device)
-        if self.runtime["init_checkpoint"]:
-            model.load_state_dict(load_model_weights(self.runtime["init_checkpoint"]), strict=True)
-        self.task = task_class(model, loss_class(**config["loss"]).to(device)).to(device)
-        self.wrapped = DistributedDataParallel(
-            self.task, device_ids=[device.index] if device.type == "cuda" else None
-        ) if world_size > 1 else self.task
-        self.optimizer = create_optimizer(model.parameters(), config["optimizer"])
-        self.scheduler = OptimizerScheduler(self.optimizer, config["scheduler"],
-                                             self.trainer["epochs"] * self.sampler.updates_per_epoch)
-        self.metrics = SpeechMetrics(sample_rate=config["validation_dataset"].get("sample_rate", 16000))
+        self.generators = [train_loader.generator, valid_loader.generator]
+        if getattr(wrapped_task, "module", wrapped_task) is not task:
+            raise ValueError("DDP 包装与任务对象必须指向同一实例")
+        if self.accumulation < 1 or self.sampler.accumulation_steps != self.accumulation:
+            raise ValueError("训练采样器与配置的梯度累积次数不一致")
+        if any(generator is None for generator in self.generators):
+            raise ValueError("训练和验证 DataLoader 均须提供独立的 generator")
+        model_class, loss_class = type(task.model), type(task.loss_function)
         self.identity = {
             "schema": 1, "model": f"{model_class.__module__}.{model_class.__qualname__}",
             "network_config": config["network_config"], "task": config["task"],

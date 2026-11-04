@@ -1,16 +1,92 @@
-"""启动extraction_3d 训练入口，配置由顶部 args 字典指定。"""
+"""组装三维 DOA 目标提取的训练组件，读取单文件 YAML 并启动训练。"""
+
+import torch
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import DataLoader
 
 from models.SpatialNet_CORE import CORE as Model
 from utils.data.dataloader_extraction import ExtractionDataset as Dataset
 from utils.losses.loss_hybrid_legacy import HybridLoss as Loss
 from utils.tasks.task_extraction import ExtractionTask as Task
-from utils.training.training_config import configuration_path
-from utils.training.training_launcher import launch_training
+from utils.data.batch_adapter import collate_batch
+from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler
+from utils.metrics.speech_metrics import SpeechMetrics
+from utils.training.checkpoint_manager import load_model_weights
+from utils.training.optimizer_scheduler import OptimizerScheduler, create_optimizer
+from utils.training.random_seed import seed_worker
+from utils.training.training_config import configuration_path, load_training_config
+from utils.training.training_engine import TrainingEngine
+from utils.training.training_launcher import launch_training, training_process
 
 args = {
-    "config_path": configuration_path(__file__, "configs/experiments/cfg_train_3D.yaml"),  # 实验配置路径。
+    "config_path": configuration_path(__file__, "configs/cfg_train_3D.yaml"),  # 本次实验的完整配置路径。
 }
 
 
+def run(rank, config, world_size, port):
+    """在当前训练进程内组装数据、模型、优化器与引擎并执行训练。"""
+    with training_process(rank, config, world_size, port) as device:
+        runtime, trainer = config["runtime"], config["trainer"]
+
+        # 完整数据表由 Dataset 读取，按全局 batch 抽样和切分到各进程。
+        train_dataset = Dataset(**config["train_dataset"])
+        valid_dataset = Dataset(**config["validation_dataset"])
+        train_sampler = GlobalBatchSampler(
+            train_dataset, trainer["global_batch_size"], trainer["micro_batch_size"],
+            rank=rank, world_size=world_size,
+            samples_per_epoch=trainer["samples_per_epoch"], seed=runtime["seed"],
+        )
+        valid_sampler = ValidationBatchSampler(
+            valid_dataset, runtime["validation_batch_size"], rank, world_size,
+        )
+        train_generator = torch.Generator().manual_seed(runtime["seed"] + 10000 + rank)
+        valid_generator = torch.Generator().manual_seed(runtime["seed"] + 20000 + rank)
+        loader_options = {
+            "num_workers": runtime["num_workers"], "collate_fn": collate_batch,
+            "worker_init_fn": seed_worker, "pin_memory": device.type == "cuda",
+            "persistent_workers": False,
+        }
+        train_loader = DataLoader(
+            train_dataset, batch_sampler=train_sampler,
+            generator=train_generator, **loader_options,
+        )
+        valid_loader = DataLoader(
+            valid_dataset, batch_sampler=valid_sampler,
+            generator=valid_generator, **loader_options,
+        )
+
+        # 设备与随机流已初始化，模型和任务在本进程内创建。
+        model = Model(**config["network_config"]).to(device)
+        if runtime["init_checkpoint"]:
+            model.load_state_dict(load_model_weights(runtime["init_checkpoint"]), strict=True)
+        loss = Loss(**config["loss"]).to(device)
+        task = Task(model, loss).to(device)
+        wrapped_task = DistributedDataParallel(
+            task, device_ids=[device.index] if device.type == "cuda" else None,
+        ) if world_size > 1 else task
+        optimizer = create_optimizer(model.parameters(), config["optimizer"])
+        scheduler = OptimizerScheduler(
+            optimizer, config["scheduler"], trainer["epochs"] * train_sampler.updates_per_epoch,
+        )
+        metrics = SpeechMetrics(sample_rate=config["validation_dataset"]["sample_rate"])
+
+        # 引擎接收已组装的对象，统一执行循环、续训、保存及日志记录。
+        engine = TrainingEngine(
+            config, task=task, wrapped_task=wrapped_task,
+            train_loader=train_loader, valid_loader=valid_loader,
+            optimizer=optimizer, scheduler=scheduler, metrics=metrics,
+            entry_path=__file__, rank=rank, world_size=world_size, device=device,
+        )
+        engine.fit()
+
+
+def main():
+    """读取本次实验配置并启动单进程或分布式训练。"""
+    config = load_training_config(
+        args["config_path"], Model, Dataset, Loss, "extraction_3d",
+    )
+    launch_training(run, config)
+
+
 if __name__ == "__main__":
-    launch_training(args["config_path"], Model, Dataset, Loss, Task, __file__, "extraction_3d")
+    main()
