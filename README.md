@@ -1,6 +1,6 @@
 # CORE-DSE 训练框架
 
-原生 PyTorch 训练与验证框架。模型、Dataset、损失由入口直接导入，公共循环集中在 `utils/training/`。模型文件统一放在 `models/` 根目录；CE 为粗提取器，FE 为精细增强器。
+原生 PyTorch 训练、全长推理与评估框架。模型、Dataset、损失由训练入口直接导入，公共循环集中在 `utils/training/`。模型文件统一放在 `models/` 根目录；CE 为粗提取器，FE 为精细增强器。
 
 ## 模型命名
 
@@ -41,7 +41,7 @@
 
 Adam 默认峰值学习率为1e-3，最低1e-6，按实际更新总数预热10%后余弦衰减。支持 AdamW；Plateau 需显式选择 `scheduler.type: plateau`，可补充 `factor`、`patience` 等参数。
 
-`runtime` 统一配置设备、GPU编号、CPU进程数、worker、日志和恢复。`validation_batch_size` 已移到 `trainer`，与 `global_batch_size`、`micro_batch_size` 一起管理。仅暴露一个 `seed`，模型、抽样和裁剪使用固定规则管理的随机流。`tensorboard` 默认开启，`deterministic` 默认关闭；固定 seed 及断点中的 RNG 状态仍被保存。支持确定性算子的环境可以显式开启严格模式，本机 PyTorch 2.8 CUDA 的反射填充反向传播无确定性实现。默认模式不保证逐位复现。
+`runtime` 统一配置设备、GPU编号、CPU进程数、worker、日志和恢复。`validation_batch_size` 已移到 `trainer`，与 `global_batch_size`、`micro_batch_size` 一起管理。仅暴露一个 `seed`，模型、抽样和裁剪使用固定规则管理的随机流。`tensorboard` 和 `auto_evaluate` 默认开启，`deterministic` 默认关闭；固定 seed 及断点中的 RNG 状态仍被保存。支持确定性算子的环境可以显式开启严格模式，本机 PyTorch 2.8 CUDA 的反射填充反向传播无确定性实现。默认模式不保证逐位复现。
 
 ## 数据、任务与损失
 
@@ -70,12 +70,12 @@ Adam 默认峰值学习率为1e-3，最低1e-6，按实际更新总数预热10%�
 
 ## 检查点、续训与源码快照
 
-实验名沿用 `<trainer.exp_path>_YYYY-MM-DD-HHhMMmSSs`，同名目录拒绝覆盖。每个实验顶层只有：
+实验名沿用 `<trainer.exp_path>_YYYY-MM-DD-HHhMMmSSs`，同名目录拒绝覆盖。训练创建实验时包含以下四项，运行推理后再增加 `inference/`：
 
 ```text
 config.yaml
 checkpoints/    # model_epoch_XXX.tar、rankings.json、progress.tar
-codes/          # 本次入口、实际模型、必要utils、requirements、experiment_info.json
+codes/          # 训练及匹配推理入口、实际模型、必要源码、推理配置与实验信息
 logs/           # train.log、history.csv、可选tensorboard/
 ```
 
@@ -86,6 +86,8 @@ LOSS最低、PESQ最高、SI-SDR最高各保留前5，三个榜单共享最多15
 恢复时保留原配置和源码，按断点重建 CSV，并恢复各 rank 随机状态。源码校验不符会拒绝从当前版本续训；使用冻结组件及单独的续训配置调用启动器，保持原快照文件不变。同拓扑严格确定性可进行逐值恢复对照，更换拓扑不承诺逐位一致。
 
 冻结入口默认读取实验根目录的完整 `config.yaml`，与普通入口一样只读取单个文件。快照只保存实际模型及必要本地源码；记录源码校验值、依赖环境和索引校验值，不复制 CSV、音频或 Git 信息。脱离原项目运行仍需外部原数据可用。
+
+新实验另外冻结匹配任务的推理入口和 `codes/configs/cfg_infer.yaml`。实际模型导入由训练组件自动绑定；推理源码单独记录校验值，推理 YAML 可修改，不影响训练源码一致性检查。实验信息记录原项目和共享评估模型目录，DNSMOS、NISQA 权重不进入实验快照。历史实验不自动补装推理工具。
 
 权重读取使用 `utils.training.checkpoint_manager` 的 `resolve_checkpoint()` 按榜单与名次定位，再由 `load_model_weights()` 严格加载；轻量权重保留 `model` 字段。旧权重可用于初始化，旧断点缺失的历史状态无法补回。
 
@@ -102,6 +104,37 @@ LOSS最低、PESQ最高、SI-SDR最高各保留前5，三个榜单共享最多15
 调度状态、任务启动日志与临时实际配置放在 `state_dir`，默认 `../../EXP_Results/schedules/queue_training/`；实验目录本身仍只有配置、checkpoints、codes、logs四项。重启时跳过定义未变的完成项；同任务名的定义改变时拒绝复用状态。
 
 未完成任务有完整断点时，从原实验的 `config.yaml` 和冻结 `codes` 恢复，仅调整队列 GPU 映射与恢复路径；不把新默认值或字段位置套到旧实验。无完整断点时重新启动该任务。同一状态目录禁止多个调度器同时使用，仍存活的旧训练进程会阻止重复启动；主动中断会终止本队列的训练进程树并保留状态。
+
+## 推理与自动评估
+
+五个 `infer_*.py` 与对应 `train_*.py` 的任务一一对应，共用 `configs/cfg_infer.yaml`。在原项目入口运行时填写 `experiment_dir`，入口会启动该实验冻结的代码；直接运行实验 `codes` 中的推理入口时自动定位实验。模型构造参数取自训练完整配置，严格加载权重。增强与盲分离继续保留真实模型待接入提示。
+
+训练前填写推理 YAML 的 `datasets`，每个测试集指定唯一 `name`。旧目录数据填写 `noisy_dir`、可选 `clean_dir` 和 `csv_path`，支持明确的文件名后缀替换；`root` 可作相对目录基准，不根据训练数据根目录猜测测试位置。未填写的采样率、通道、参考通道和方向维度沿用训练配置。
+
+统一合成六列 CSV 可以仅填写 `csv_path`，`noisy_dir` 和 `clean_dir` 保持 null。读取 `sample_id`、`mixture_path`、`target_paths`、`source_doas_deg`、`num_speakers` 和 `target_index`：增强/提取选择指定目标，分离保留全部目标，二维任务只使用方位角。源路径相对 CSV 所在目录，参考与 DOA 顺序一致；不完整的新格式明确报错。合成和推理共用训练读取器的严格 JSON/角度解析规则。
+
+| 配置 | 用法 |
+|---|---|
+| `mode: infer_evaluate` | 默认：保存预测后评估 |
+| `mode: infer` | 仅保存预测，允许没有参考音频 |
+| `mode: evaluate` | `prediction_run` 指向已有 run，重新评估，不加载增强/分离模型权重 |
+| `checkpoint.metric/rank` | 默认 `loss/1`，可换为 `pesq` 或 `si_sdr` 榜及名次 |
+| `checkpoint.file` | 显式权重文件，优先于榜单 |
+| `resources.root` | 默认读取实验记录的原项目资源目录，搬迁后可显式覆盖 |
+
+每张 GPU 固定 batch size=1，按完整 mixture 分配，不补零拼 batch、不切段。`runtime.gpu_ids` 表示父进程可见设备中的编号，多卡每卡独立进程，无需训练 DDP。各进程结果按原顺序归并，样本不重复、不遗漏。GPU 型号和浮点后端变化可能产生数值差异，不保证 WAV 逐字节相同。
+
+预测保存为 PCM16 WAV，评估读取落盘后的波形。结果保存到实验根 `inference/<实际权重名>_YYYY-MM-DD-HHhMMmSSs/`；每个测试集有预测音频、预测清单及逐源指标 CSV，run 保存实际配置、日志和 CSV/TXT 汇总。同秒同名目录拒绝覆盖；重新评估建立新 run。
+
+`runtime.auto_evaluate: true` 默认在全部目标 epoch 完成、完整断点提交且训练进程退出后，独立启动冻结推理入口。自动模式沿用最终训练实际使用的 GPU 组，CPU 训练则继续用 CPU；手动运行可另选设备。队列依次执行“训练→评估→下一任务”。设为 `false` 可关闭自动阶段，推理工具仍会冻结。
+
+训练状态与评估状态分别记录。训练失败或取消不启动评估；评估失败保留训练成功及权重，队列确认子进程退出后继续。评估阶段取消后，恢复只重试未完成的评估，不重建训练模型、Dataset 或优化器；已成功评估跳过。仅恢复评估时原 GPU 不可用会明确失败，不静默换卡。测试路径和评估资源只在评估开始时预检，占位路径不会阻止训练。
+
+指标按信号重建、感知可懂度、完整多源分离和无参考质量分类，支持单项开关。默认计算适用的 SNR/SNRi、SI-SNR/SI-SNRi、SDR/SDRi、SI-SDR/SI-SDRi、PESQ、STOI、ESTOI、SIR/SAR、DNSMOS四项、NISQA五项和SRMR。SI-SNR与所选去均值SI-SDR定义等价，保留两组列便于对照。盲分离按 SI-SDR 匹配一次，其他指标复用；逐 DOA 固定配对。SIR/SAR仅适用于完整多源参考且源数大于1的分离数据，无参考时只计算无参考指标。
+
+指标逐源计算后平均到 mixture，再按 mixture 汇总，并报告源数分组。某源的某项失败时，该 mixture 不进入该项均值；其他指标继续，CSV保留失败原因及适用状态。输入损坏、缺少必要标注、资源缺失和结构错误终止该次评估。Libri/3D原指标定义保留，训练验证指标接口不变。本轮不包含识别评估或运行效率指标。
+
+共享评估权重位于 `utils/metrics/pretrained/`，来源、许可和SHA256见其中README。Git不包含权重；部署服务器时需复制该资源目录或显式配置共享位置。评估只读取本地文件，运行时不下载。依赖默认使用同时提供CPU provider的 `onnxruntime-gpu`；仅需CPU时可替换为同版本 `onnxruntime`，两者择一安装，`torchaudio`应与`torch`版本配套。
 
 ## 验证范围
 

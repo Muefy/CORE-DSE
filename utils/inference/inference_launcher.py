@@ -1,0 +1,269 @@
+"""从真实冻结入口启动独立推理进程，管理 GPU 可见性、状态回调和整个子进程树。"""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import psutil
+from omegaconf import OmegaConf
+
+from utils.inference.inference_config import absolute_path, read_inference_options, read_json, write_yaml
+
+
+def process_identity(process):
+    """同时记录 PID 与创建时间，防止误操作系统复用的 PID。"""
+    return {"pid": process.pid, "create_time": process.create_time()}
+
+
+def live_process(identity):
+    """只有身份和存活状态仍吻合时才返回原进程。"""
+    try:
+        process = psutil.Process(identity["pid"])
+        if abs(process.create_time() - identity["create_time"]) < 0.001 and process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
+            return process
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return None
+    return None
+
+
+def collect_processes(identity, known):
+    """持续记住本次启动的全部子孙身份，退出后仍能清理被托管的子进程。"""
+    process = live_process(identity)
+    if process is not None:
+        try:
+            children = process.children(recursive=True)
+        except psutil.NoSuchProcess:
+            children = []
+        for child in [process, *children]:
+            try:
+                details = process_identity(child)
+                known[(details["pid"], details["create_time"])] = details
+            except psutil.NoSuchProcess:
+                pass
+    return [item for item in known.values() if live_process(item) is not None]
+
+
+def terminate_processes(identities):
+    """终止本次确认身份的进程及其子孙，确认全部退出后才返回。"""
+    targets = {}
+    for identity in identities:
+        process = live_process(identity)
+        if process is None:
+            continue
+        try:
+            children = process.children(recursive=True)
+        except psutil.NoSuchProcess:
+            children = []
+        for child in [*children, process]:
+            try:
+                targets[(child.pid, child.create_time())] = child
+            except psutil.NoSuchProcess:
+                pass
+    for process in targets.values():
+        try:
+            process.terminate()
+        except psutil.NoSuchProcess:
+            pass
+    _, alive = psutil.wait_procs(list(targets.values()), timeout=3)
+    for process in alive:
+        try:
+            process.kill()
+        except psutil.NoSuchProcess:
+            pass
+    _, remaining = psutil.wait_procs(alive, timeout=3)
+    if remaining:
+        raise RuntimeError(f"推理子进程未能退出：{[item.pid for item in remaining]}")
+
+
+def map_device_tokens(gpu_ids, visible=None):
+    """将父进程可见编号转换为实际 CUDA 设备 token。"""
+    if not isinstance(gpu_ids, list) or any(type(item) is not int or item < 0 for item in gpu_ids) or len(set(gpu_ids)) != len(gpu_ids):
+        raise ValueError("gpu_ids 必须为不重复的非负整数列表")
+    if visible is None:
+        return [str(item) for item in gpu_ids]
+    tokens = [item.strip() for item in visible.split(",") if item.strip()]
+    if not tokens or "-1" in tokens or (gpu_ids and max(gpu_ids) >= len(tokens)):
+        raise ValueError(f"GPU 分配超出当前 CUDA_VISIBLE_DEVICES：{visible!r}")
+    result = [tokens[index] for index in gpu_ids]
+    if len(result) != len(set(result)):
+        raise ValueError("GPU 映射包含重复设备")
+    return result
+
+
+def _device_options(options, context):
+    """在任何 Torch 导入前确定子进程 mask，并保留真实设备来源元数据。"""
+    runtime = options["runtime"]
+    current = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if context is not None:
+        if not isinstance(context, dict) or context.get("device") not in {"cpu", "cuda"}:
+            raise ValueError("device_context 必须声明 cpu 或 cuda")
+        device = context["device"]
+        tokens = list(context.get("device_tokens", []))
+        if device == "cuda":
+            if not tokens or any(not isinstance(item, str) or not item or item == "-1" for item in tokens) or len(tokens) != len(set(tokens)):
+                raise ValueError("原训练 GPU token 缺失或不合法")
+            if current is not None:
+                visible = {item.strip() for item in current.split(",") if item.strip()}
+                if any(item not in visible for item in tokens):
+                    raise RuntimeError("原训练 GPU 已不在当前父进程可见设备内，禁止切换到其他 GPU")
+        else:
+            tokens = []
+        runtime["device"] = device
+    else:
+        device = str(runtime.get("device", "auto"))
+        ids = OmegaConf.to_container(runtime.get("gpu_ids", []), resolve=True) if OmegaConf.is_config(runtime.get("gpu_ids")) else list(runtime.get("gpu_ids", []))
+        tokens = [] if device == "cpu" or device == "auto" and current in {"", "-1"} else map_device_tokens(ids, current)
+    runtime["gpu_ids"] = list(range(len(tokens)))
+    return tokens, {"device": device, "device_tokens": tokens, "cuda_visible_devices": current,
+                    "inherited": context is not None, "training_context": context}
+
+
+def _frozen_entry(experiment):
+    """只定位已记录且校验通过的冻结推理代码，不扫描或猜测模型。"""
+    info = read_json(experiment / "codes" / "experiment_info.json")
+    inference = info.get("inference")
+    if not isinstance(inference, dict) or not inference.get("entry"):
+        raise ValueError("实验没有冻结推理入口；本入口仅适用于已保存推理工具的新实验")
+    codes = experiment / "codes"
+    for relative, checksum in inference.get("sources", {}).items():
+        path = (codes / relative).resolve()
+        if not path.is_relative_to(codes) or not path.is_file():
+            raise FileNotFoundError(f"冻结推理源码不存在或越界：{relative}")
+        # YAML 是用户可编辑的测试集配置，不参与源码完整性限制。
+        if path.suffix == ".py" and hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
+            raise ValueError(f"冻结推理源码 SHA256 不一致：{relative}")
+    entry = (codes / inference["entry"]).resolve()
+    if not entry.is_relative_to(codes) or not entry.is_file():
+        raise FileNotFoundError(f"冻结推理入口不存在或越界：{entry}")
+    return entry, inference
+
+
+def _monitor_process(process, identity, known, event_file, result, on_started, on_event):
+    """监控期间先结束进程再传播异常，避免 Windows 临时日志仍被子进程占用。"""
+    previous_event = None
+    try:
+        while True:
+            living = collect_processes(identity, known)
+            if on_started:
+                on_started({**identity, "processes": living})
+            if Path(event_file).is_file():
+                event = read_json(event_file)
+                if event != previous_event:
+                    result.update({key: event.get(key) for key in result if key in event})
+                    if on_event:
+                        on_event(event)
+                    else:
+                        print(f"inference status={event.get('status')} stage={event.get('stage', event.get('status'))} run_dir={event.get('run_dir')}", flush=True)
+                    previous_event = event
+            if process.poll() is not None:
+                return
+            time.sleep(0.1)
+    except BaseException:
+        collect_processes(identity, known)
+        terminate_processes(list(known.values()))
+        raise
+
+
+def _only_control_processes(identities):
+    """仅识别 multiprocessing 的标准资源跟踪或 forkserver 控制进程。"""
+    for identity in identities:
+        process = live_process(identity)
+        if process is None:
+            continue
+        command = " ".join(process.cmdline())
+        if not any(marker in command for marker in ("from multiprocessing.resource_tracker import main", "from multiprocessing.forkserver import main")):
+            return False
+    return bool(identities)
+
+
+def launch_frozen_inference(experiment_dir, config_path=None, overrides=None, replace_sections=None,
+                            on_started=None, on_event=None, device_context=None):
+    """独立执行冻结推理并返回状态；中断时清理整棵子进程树后重新抛出。"""
+    result = {"status": "failed", "run_dir": None, "error": None}
+    process, known, identity = None, {}, None
+    try:
+        experiment = Path(experiment_dir).expanduser().resolve()
+        entry, inference = _frozen_entry(experiment)
+        path = Path(config_path).expanduser().resolve() if config_path is not None else experiment / "codes" / inference["config"]
+        options = read_inference_options(path, overrides, replace_sections)
+        options["experiment_dir"] = str(experiment)
+        tokens, execution = _device_options(options, device_context)
+        with tempfile.TemporaryDirectory(prefix="core_dse_inference_") as temporary:
+            folder = Path(temporary)
+            effective = folder / "config.yaml"
+            write_yaml(effective, OmegaConf.to_container(options, resolve=False))
+            spec = {"experiment_dir": str(experiment), "config_path": str(effective),
+                    "event_file": str(folder / "event.json"), "result_file": str(folder / "result.json"),
+                    "execution_device": execution}
+            spec_path = folder / "job.json"
+            spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
+            environment = os.environ.copy()
+            environment.update(CUDA_VISIBLE_DEVICES=",".join(tokens), PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1",
+                               CORE_DSE_INFERENCE_JOB=str(spec_path))
+            for key in ("CORE_DSE_INFERENCE_PARTITION", "CORE_DSE_INFERENCE_EVENT_FILE"):
+                environment.pop(key, None)
+            log_path = folder / "launch.log"
+            with log_path.open("w", encoding="utf-8") as log:
+                process = subprocess.Popen([sys.executable, "-B", str(entry)], cwd=entry.parent,
+                                           env=environment, stdout=log, stderr=subprocess.STDOUT, close_fds=True)
+                identity = process_identity(psutil.Process(process.pid))
+                _monitor_process(process, identity, known, spec["event_file"], result, on_started, on_event)
+            living = collect_processes(identity, known)
+            if living:
+                controllers = _only_control_processes(living)
+                terminate_processes(living)
+                if not controllers:
+                    raise RuntimeError("冻结推理入口结束时仍残留子进程，已清理")
+            if Path(spec["result_file"]).is_file():
+                result = read_json(spec["result_file"])
+            else:
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+                raise RuntimeError(f"冻结入口退出码={process.returncode}，没有完整运行结果：\n{tail}")
+            if process.returncode != 0 and result.get("status") == "completed":
+                raise RuntimeError(f"冻结入口异常退出，退出码={process.returncode}")
+    except KeyboardInterrupt:
+        if identity is not None:
+            collect_processes(identity, known)
+        terminate_processes(list(known.values()))
+        result.update(status="cancelled", error="用户中断推理")
+        if on_event:
+            on_event(result)
+        raise
+    except Exception as error:
+        if identity is not None:
+            collect_processes(identity, known)
+        terminate_processes(list(known.values()))
+        result.update(status="failed", error=f"{type(error).__name__}: {error}")
+    if on_event:
+        on_event(result)
+    return result
+
+
+def inference_entry_main(entry_path, model_class, expected_task, config_path, overrides=None, replace_sections=None):
+    """项目入口只负责定位实验；冻结入口直接执行对应的推理或评估引擎。"""
+    entry = Path(entry_path).resolve()
+    frozen = entry.parent.name == "codes" and (entry.parent / "experiment_info.json").is_file()
+    if frozen:
+        from utils.inference.inference_engine import execute_frozen_inference
+
+        job_file = os.environ.get("CORE_DSE_INFERENCE_JOB")
+        job = read_json(job_file) if job_file else {}
+        return execute_frozen_inference(entry, model_class, expected_task, job.get("config_path", config_path),
+                                        overrides=overrides, replace_sections=replace_sections, job=job)
+    try:
+        options = read_inference_options(config_path, overrides, replace_sections)
+        experiment = OmegaConf.select(options, "experiment_dir")
+        if not experiment:
+            raise ValueError("项目推理入口必须在 cfg_infer.yaml 中填写 experiment_dir")
+        experiment = absolute_path(experiment, entry.parent)
+        saved_task = OmegaConf.load(experiment / "config.yaml").get("task")
+        if saved_task != expected_task:
+            raise ValueError(f"项目推理入口任务 {expected_task} 与目标实验 {saved_task} 不一致")
+        return launch_frozen_inference(experiment, config_path, overrides, replace_sections)
+    except Exception as error:
+        return {"status": "failed", "run_dir": None, "error": f"{type(error).__name__}: {error}"}

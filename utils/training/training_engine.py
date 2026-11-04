@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 from utils.data.batch_adapter import to_device
 from utils.training.checkpoint_manager import CheckpointManager
+from utils.training.automatic_evaluation import capture_execution_device
 from utils.training.distributed_training import (
     gather_objects, rank_zero_call, require_finite, synchronize_buffers,
 )
@@ -237,7 +238,10 @@ class TrainingEngine:
                 rank_states = gather_objects(self._rank_state())
                 state = {"optimizer": self.optimizer.state_dict(), "scheduler": self.scheduler.state_dict(),
                          "history": self.history, "identity": self.identity, "world_size": self.world_size,
-                         "rank_states": rank_states, "updates": self.scheduler.completed_updates}
+                         "rank_states": rank_states, "updates": self.scheduler.completed_updates,
+                         "execution_device": capture_execution_device(
+                             self.config, self.device.type == "cuda"
+                         )}
                 rankings = rank_zero_call(lambda: self.checkpoints.save_epoch(
                     epoch, self.task.model.state_dict(), state, scores,
                     metadata={"network": self.config["network"], "network_config": self.config["network_config"],

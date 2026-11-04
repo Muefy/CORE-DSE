@@ -5,3 +5,6 @@ __pycache__/
 .venv/
 /experiments/
 *.tmp
+# 评估模型共享资源留在原项目，不进入 Git 或实验快照。
+/utils/metrics/pretrained/**/*.onnx
+/utils/metrics/pretrained/**/*.tar

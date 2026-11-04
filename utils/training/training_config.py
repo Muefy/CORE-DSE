@@ -146,7 +146,7 @@ def load_training_config(
         raise ValueError("network 必须是非空名称字符串，可与模型模块名不同")
     schemas = {
         "trainer": {"epochs", "exp_path", "global_batch_size", "micro_batch_size", "validation_batch_size", "samples_per_epoch", "clip_grad_norm", "keep_top_k"},
-        "runtime": {"device", "gpu_ids", "cpu_processes", "num_workers", "seed", "deterministic", "resume_path", "init_checkpoint", "log_interval", "tensorboard", "cpu_threads"},
+        "runtime": {"device", "gpu_ids", "cpu_processes", "num_workers", "seed", "deterministic", "resume_path", "init_checkpoint", "log_interval", "tensorboard", "cpu_threads", "auto_evaluate"},
         "scheduler": {"type", "warmup_ratio", "min_lr", "factor", "patience", "threshold", "threshold_mode", "cooldown", "eps"},
     }
     for section, keys in schemas.items():
@@ -184,7 +184,7 @@ def load_training_config(
         raise ValueError("runtime.num_workers 必须为非负整数")
     if not isinstance(runtime["seed"], int):
         raise ValueError("runtime.seed 必须为整数")
-    for field in ("deterministic", "tensorboard"):
+    for field in ("deterministic", "tensorboard", "auto_evaluate"):
         if not isinstance(runtime[field], bool):
             raise ValueError(f"runtime.{field} 必须为布尔值")
     if config["trainer"]["clip_grad_norm"] <= 0:

@@ -1,4 +1,4 @@
-"""创建实验目录并冻结实际入口、模型及必要源码，记录环境与索引校验信息。"""
+"""冻结训练与匹配任务的推理工具，分开记录源码校验和原项目共享资源位置。"""
 
 import ast
 import csv
@@ -202,8 +202,56 @@ def _data_index_info(config):
     return indices
 
 
+def _inference_only_source(path, source_root):
+    """识别仅用于推理评估的模块，避免其变化影响训练源码身份。"""
+    relative = Path(path).relative_to(source_root)
+    parts = relative.parts
+    return parts[:2] == ("utils", "inference") or (
+        parts[:2] == ("utils", "metrics") and relative.name != "speech_metrics.py"
+    )
+
+
+def _prepare_inference_snapshot(config, source_root, model_class):
+    """选择匹配任务的推理模板并将 Model 占位绑定为实际训练类。"""
+    entries = {
+        "extraction_2d": "infer_2D.py", "extraction_3d": "infer_3D.py",
+        "doa_separation": "infer_doa_separation.py", "enhancement": "infer_enhancement.py",
+        "separation": "infer_separation.py",
+    }
+    if config["task"] not in entries:
+        raise ValueError(f"没有匹配任务的推理入口：{config['task']}")
+    entry = source_root / entries[config["task"]]
+    inference_config = source_root / "configs" / "cfg_infer.yaml"
+    if not entry.is_file() or not inference_config.is_file():
+        raise FileNotFoundError(f"项目缺少推理入口或完整推理配置：{entry}，{inference_config}")
+    if not model_class.__name__.isidentifier() or model_class.__module__ == "__main__":
+        raise ValueError("冻结推理需要从可导入的本地模型模块直接导入模型主类")
+    lines = entry.read_text(encoding="utf-8-sig").splitlines()
+    markers = [index for index, line in enumerate(lines) if "# FROZEN_MODEL_IMPORT" in line]
+    if len(markers) != 1:
+        raise ValueError(f"推理入口必须包含唯一的模型绑定标记：{entry}")
+    lines[markers[0]] = (
+        f"from {model_class.__module__} import {model_class.__name__} as Model  # FROZEN_MODEL_IMPORT"
+    )
+    generated = "\n".join(lines) + "\n"
+    ast.parse(generated, filename=str(entry))
+    return entry, inference_config, generated
+
+
+def _origin_resource_location(source_root):
+    """原项目运行时记录来源，从冻结源码另建实验时继承最初资源目录。"""
+    information_path = source_root / "experiment_info.json"
+    if source_root.name == "codes" and information_path.is_file():
+        previous = json.loads(information_path.read_text(encoding="utf-8"))
+        origin = previous.get("origin_project_root")
+        resources = previous.get("inference", {}).get("resource_root")
+        if origin and resources:
+            return str(origin), str(resources)
+    return str(source_root), str(source_root / "utils" / "metrics" / "pretrained")
+
+
 def freeze_experiment(experiment_dir, config, entry_path, model_class, source_root):
-    """冻结完整配置及实际源码，只保留使用中的模型和真实本地依赖。"""
+    """分别冻结训练与推理源码，保留可编辑推理配置但不复制外部评估权重。"""
     directory = Path(experiment_dir).resolve()
     source_root = Path(source_root).resolve()
     entry_path = Path(entry_path).resolve()
@@ -215,26 +263,56 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, source_ro
     utility_root = source_root / "utils"
     if (utility_root / "__init__.py").is_file():
         initial_paths.append(utility_root / "__init__.py")
-    for component in ("training", "data", "tasks", "losses", "metrics"):
+    for component in ("training", "data", "tasks", "losses"):
         initial_paths.extend((utility_root / component).rglob("*.py"))
-    sources, packages = _source_dependencies(initial_paths, source_root)
-    manifest = {}
+    initial_paths.append(utility_root / "metrics" / "speech_metrics.py")
+    training_sources, training_packages = _source_dependencies(initial_paths, source_root)
+    training_sources = {
+        source for source in training_sources if not _inference_only_source(source, source_root)
+    }
+    inference_entry, inference_config, generated_entry = _prepare_inference_snapshot(
+        config, source_root, model_class
+    )
+    inference_initial = [inference_entry, Path(inspect.getfile(model_class)).resolve()]
+    for component in ("inference", "metrics"):
+        inference_initial.extend((utility_root / component).rglob("*.py"))
+    inference_sources, inference_packages = _source_dependencies(inference_initial, source_root)
+    sources = training_sources | inference_sources
+    manifest, inference_manifest = {}, {}
     for source in sorted(sources):
         relative = source.relative_to(source_root)
         target = codes / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-        manifest[relative.as_posix()] = _sha256(target)
+        if source == inference_entry:
+            target.write_text(generated_entry, encoding="utf-8", newline="\n")
+        else:
+            shutil.copy2(source, target)
+        checksum = _sha256(target)
+        if source in training_sources:
+            manifest[relative.as_posix()] = checksum
+        if source in inference_sources:
+            inference_manifest[relative.as_posix()] = checksum
     requirements = source_root / "requirements.txt"
     if requirements.is_file():
         shutil.copy2(requirements, codes / "requirements.txt")
         manifest["requirements.txt"] = _sha256(codes / "requirements.txt")
+        inference_manifest["requirements.txt"] = manifest["requirements.txt"]
+    inference_target = codes / "configs" / "cfg_infer.yaml"
+    inference_target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(inference_config, inference_target)
+    origin_root, resource_root = _origin_resource_location(source_root)
     info = {
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "entry": entry_path.relative_to(source_root).as_posix(),
         "model_class": f"{model_class.__module__}.{model_class.__qualname__}",
         "sources": manifest,
-        "environment": _environment_info(packages),
+        "origin_project_root": origin_root,
+        "inference": {
+            "entry": inference_entry.relative_to(source_root).as_posix(),
+            "config": "configs/cfg_infer.yaml", "sources": inference_manifest,
+            "resource_root": resource_root,
+        },
+        "environment": _environment_info(training_packages | inference_packages),
         "data_indices": _data_index_info(config),
         "resumes": [],
     }

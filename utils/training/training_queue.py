@@ -1,4 +1,4 @@
-"""在固定 GPU 组内串行运行独立训练任务，保存调度状态并恢复未完成实验。"""
+"""在固定 GPU 组内依次训练和自动评估，分别恢复训练进度与后处理状态。"""
 
 import copy
 import hashlib
@@ -19,6 +19,9 @@ import yaml
 from omegaconf import OmegaConf
 
 from utils.training.training_config import apply_config_overrides, format_yaml_sections
+from utils.training.automatic_evaluation import (
+    MANAGED_ENV, load_completed_training, run_automatic_evaluation, validate_completed_resume,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -304,14 +307,61 @@ def _attempt_configuration(job, record, gpu_count):
 
 
 def _check_previous_processes(state):
-    """拒绝接管仍在运行的旧训练，避免同一任务被重复启动。"""
+    """拒绝接管仍在运行的旧训练或评估，避免同一任务被重复启动。"""
     for name, record in state.get("jobs", {}).items():
         identities = list(record.get("processes", []))
         if record.get("pid") is not None:
             identities.append({"pid": record["pid"], "create_time": record.get("create_time")})
+        evaluation = record.get("automatic_evaluation", {})
+        identities.extend(evaluation.get("processes", []))
+        if evaluation.get("pid") is not None:
+            identities.append({"pid": evaluation["pid"], "create_time": evaluation.get("create_time")})
         living = [identity["pid"] for identity in identities if _same_process(identity) is not None]
         if living:
-            raise RuntimeError(f"任务 {name} 的旧训练进程仍存活，拒绝重复启动：{sorted(set(living))}")
+            raise RuntimeError(f"任务 {name} 的旧训练或评估进程仍存活，拒绝重复启动：{sorted(set(living))}")
+
+
+def _recover_completed_job(job, record):
+    """终轮已提交但状态未发布时直接确认完成，不再初始化训练组件。"""
+    experiment = _recover_event(record)
+    if experiment is None:
+        explicit = OmegaConf.select(OmegaConf.create(job["configuration"]), "runtime.resume_path", default=None)
+        experiment = str(_absolute(explicit)) if explicit else None
+    if experiment is None:
+        return False
+    completed = load_completed_training(experiment, job["target_epochs"])
+    if completed is None:
+        return False
+    validate_completed_resume(completed, completed["config"], Path(experiment) / "codes")
+    record.update(status="completed", phase="completed", experiment_dir=str(Path(experiment).resolve()),
+                  execution_device=completed["execution_device"], recovered_completed_epoch=completed["epoch"],
+                  pid=None, create_time=None, processes=[], last_error=None)
+    return True
+
+
+def _run_job_evaluation(job, record, state, state_path):
+    """训练成功后独立评估；失败留在后处理状态，不改变训练成功或阻止后续任务。"""
+    def changed(evaluation):
+        """同步实验元信息中的自动评估状态到调度状态。"""
+        record["automatic_evaluation"] = evaluation
+        record["phase"] = "evaluation" if evaluation.get("status") == "running" else "completed"
+        state["updated_at"] = _timestamp()
+        _atomic_json(state_path, state)
+
+    try:
+        enabled = OmegaConf.select(OmegaConf.create(job["configuration"]), "runtime.auto_evaluate", default=False)
+        result = run_automatic_evaluation(record["experiment_dir"], on_state=changed, enabled=enabled)
+        if result.get("status") == "eval_failed":
+            print(f"训练已完成，自动推理评估失败，继续队列：{job['name']}；{result.get('error')}")
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as error:
+        evaluation = record.setdefault("automatic_evaluation", {})
+        evaluation.update(status="eval_failed", error=f"{type(error).__name__}: {error}")
+        changed(evaluation)
+        print(f"训练已完成，自动推理评估失败：{job['name']}；{error}")
+    # 仅资源或指标失败可以继续；仍存活的进程必须阻止下一项占用同一 GPU 组。
+    _check_previous_processes({"jobs": {job["name"]: record}})
 
 
 def _initialize_state(path, jobs, gpu_ids):
@@ -369,6 +419,7 @@ def _run_attempt(job, state, state_path, state_dir, devices, poll_interval):
     environment = os.environ.copy()
     environment["CUDA_VISIBLE_DEVICES"] = ",".join(devices)
     environment["CORE_DSE_QUEUE_EVENT_FILE"] = str(event_path)
+    environment[MANAGED_ENV] = "1"
     environment["PYTHONIOENCODING"] = "utf-8"
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     process, known = None, {}
@@ -407,6 +458,9 @@ def _run_attempt(job, state, state_path, state_dir, devices, poll_interval):
             raise RuntimeError(result.get("error") or f"训练进程退出码={return_code}，请查看 {attempt_dir / 'worker.log'}")
         record["experiment_dir"] = result["experiment_dir"]
         record["status"] = attempt["status"] = "completed"
+        record["phase"] = "completed"
+        if result.get("execution_device") is not None:
+            record["execution_device"] = result["execution_device"]
         attempt.update(epoch=result["epoch"], target_epochs=result["target_epochs"])
     except BaseException as error:
         identities = list(known.values())
@@ -471,19 +525,34 @@ def run_training_queue(args):
             signal.signal(signal.SIGTERM, interrupted)
         try:
             for job in prepared:
-                if state["jobs"][job["name"]]["status"] == "completed":
-                    print(f"跳过已完成任务：{job['name']}")
-                    continue
-                print(f"启动任务：{job['name']}，GPU组={args['gpu_ids']}")
-                try:
-                    succeeded = _run_attempt(job, state, state_path, state_dir, devices, interval)
-                except Exception as error:
-                    record = state["jobs"][job["name"]]
-                    record.update(status="failed", last_error=f"{type(error).__name__}: {error}")
-                    succeeded = False
+                record = state["jobs"][job["name"]]
+                if record["status"] != "completed":
+                    try:
+                        _recover_completed_job(job, record)
+                    except Exception as error:
+                        record.update(status="failed", last_error=f"{type(error).__name__}: {error}")
+                        state["status"] = "failed"
+                        break
+                if record["status"] == "completed":
+                    print(f"跳过已完成训练：{job['name']}")
+                    succeeded = True
+                else:
+                    print(f"启动任务：{job['name']}，GPU组={args['gpu_ids']}")
+                    record["phase"] = "training"
+                    try:
+                        succeeded = _run_attempt(job, state, state_path, state_dir, devices, interval)
+                    except Exception as error:
+                        record.update(status="failed", last_error=f"{type(error).__name__}: {error}")
+                        succeeded = False
                 if not succeeded:
                     state["status"] = "failed"
                     print(f"任务失败，停止本队列：{job['name']}；{state['jobs'][job['name']]['last_error']}")
+                    break
+                _atomic_json(state_path, state)
+                try:
+                    _run_job_evaluation(job, record, state, state_path)
+                except Exception as error:
+                    state.update(status="failed", last_error=f"后处理进程未结束，队列停止：{error}")
                     break
             else:
                 state["status"] = "completed"

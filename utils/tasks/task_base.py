@@ -1,4 +1,6 @@
-"""定义统一任务接口，并按有效长度计算固定对应的逐mixture损失。"""
+"""统一有参考训练与无参考推理前向，并按有效长度计算逐 mixture 损失。"""
+
+from numbers import Integral
 
 import torch
 from torch import nn
@@ -30,13 +32,24 @@ class TaskBase(nn.Module):
 
     @staticmethod
     def _directions(batch):
-        """校验方向与监督源数量，将单方位角方向降为模型支持的维度。"""
+        """按 mixture 与声明源数校验方向，有参考时再交叉检查配对关系。"""
         directions = batch.get("doa")
-        expected = batch["references"].shape[:2]
+        noisy, source_count = batch.get("noisy"), batch.get("source_count")
+        if not isinstance(noisy, torch.Tensor) or noisy.ndim != 3:
+            raise ValueError("定向任务需要 noisy[B,C,T] 波形")
+        if isinstance(source_count, bool) or not isinstance(source_count, Integral) or source_count < 1:
+            raise ValueError("定向任务需要明确的正整数 source_count")
+        expected = (noisy.shape[0], int(source_count))
+        references = batch.get("references")
+        if references is not None and (
+            not isinstance(references, torch.Tensor) or references.ndim != 3
+            or tuple(references.shape[:2]) != expected
+        ):
+            raise ValueError("参考源与 mixture 或声明的 source_count 不对应")
         if not isinstance(directions, torch.Tensor) or directions.ndim != 3:
             raise ValueError(f"定向任务需要 doa[B,S,D]，样本：{batch.get('uid')}")
         if directions.shape[:2] != expected or directions.shape[-1] not in {1, 2}:
-            raise ValueError(f"DOA 形状与参考源不对应：{tuple(directions.shape)}，参考 {tuple(expected)}")
+            raise ValueError(f"DOA 形状与声明源数不对应：{tuple(directions.shape)}，期望 {expected}")
         if not torch.isfinite(directions).all():
             raise ValueError(f"DOA 含 NaN 或 Inf，样本：{batch.get('uid')}")
         if directions.shape[-1] == 2 and torch.any(directions[..., 1].abs() > 90):
@@ -46,7 +59,9 @@ class TaskBase(nn.Module):
     @staticmethod
     def _check_prediction(prediction, batch):
         """校验波形形状、数值、源数和有效长度并返回参考与长度列表。"""
-        reference = batch["references"]
+        reference = batch.get("references")
+        if not isinstance(reference, torch.Tensor):
+            raise ValueError("损失计算需要真实的 references[B,S,T]，不能使用无参考推理数据")
         if prediction.ndim != 3 or prediction.shape != reference.shape:
             raise ValueError(
                 f"预测与参考必须均为相同的 [B,S,T]，预测 {tuple(prediction.shape)}，"

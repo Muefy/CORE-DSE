@@ -68,3 +68,4 @@ runtime:
   init_checkpoint: null  # 新实验初始化权重，与 resume_path 互斥
   log_interval: 20  # 进度显示的 micro-batch step 间隔
   tensorboard: true  # 是否保存 TensorBoard 曲线
+  auto_evaluate: true  # 完成训练后自动运行冻结的推理评估入口

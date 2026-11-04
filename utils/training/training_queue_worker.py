@@ -1,4 +1,4 @@
-"""在 GPU 环境已隔离的独立进程中调用训练入口，并核验完整训练完成。"""
+"""在独立进程中只执行训练并核验终轮断点，自动评估由退出后的队列父进程管理。"""
 
 import importlib
 import inspect
@@ -77,6 +77,7 @@ def run_worker(spec_path):
                 del sys.modules[name]
         # 此处之前只加载标准库；CUDA_VISIBLE_DEVICES 已由父调度进程设置。
         os.environ["CORE_DSE_QUEUE_EVENT_FILE"] = spec["event_file"]
+        os.environ["CORE_DSE_AUTO_EVALUATION_MANAGED"] = "1"
         module = importlib.import_module(entry.stem)
         if Path(module.__file__).resolve() != entry:
             raise RuntimeError(f"训练入口导入位置不符：{module.__file__}，预期 {entry}")
@@ -115,7 +116,8 @@ def run_worker(spec_path):
             raise ValueError("训练进程没有保存完整 epoch 断点")
         if int(progress["epoch"]) < target_epochs:
             raise ValueError(f"训练尚未完成：epoch={progress['epoch']}，目标={target_epochs}")
-        result.update(ok=True, experiment_dir=str(directory), epoch=int(progress["epoch"]), target_epochs=target_epochs)
+        result.update(ok=True, experiment_dir=str(directory), epoch=int(progress["epoch"]), target_epochs=target_epochs,
+                      execution_device=progress.get("execution_device"))
     except BaseException as error:
         result["error"] = f"{type(error).__name__}: {error}"
         traceback.print_exc()

@@ -1,0 +1,71 @@
+# 全长推理与独立评估：每个 GPU 一个进程，每卡固定 batch=1。
+# project 入口需填写 experiment_dir；实验 codes 内运行时自动定位当前实验。
+
+exp_info: |  # 本次推理或评估的自由说明
+  全长离线推理与客观指标评估。
+
+experiment_dir: null  # 目标训练实验目录；冻结入口可保持 null
+
+mode: infer_evaluate  # infer、evaluate 或 infer_evaluate
+
+prediction_run: null  # evaluate 时填写已有推理 run，其他模式保持 null
+
+checkpoint:
+  metric: loss  # 默认按 LOSS 榜选择权重，可选 loss、pesq、si_sdr
+  rank: 1  # 榜单名次，从 1 开始
+  file: null  # 显式权重文件；相对路径以实验 checkpoints 为基准，优先于榜单
+
+datasets:
+  - name: test  # 当前 run 中唯一的测试集名称
+    root: null  # 测试集根目录，可填写服务器路径
+    noisy_dir: null  # 旧格式 mixture 目录；统一六列 CSV 可保持 null
+    clean_dir: null  # 单路同名参考目录，无参考时为 null
+    csv_path: null  # 统一六列 CSV 可独立定位全部音频；也支持旧 filename/DOA 格式
+    dimension: null  # 2 或 3；null 沿用训练验证集的方向维度
+    sample_rate: null  # null 沿用训练采样率，不隐式重采样
+    num_channels: null  # null 沿用模型输入通道数
+    reference_channel: null  # null 沿用训练参考通道
+    filename_column: filename  # CSV 中与 mixture 相对路径精确对应的字段
+    doa_column: null  # 单目标 DOA 字段；null 按 dimension 选择训练格式
+    references_column: references  # 多参考路径列表，相对 CSV 所在目录
+    doas_column: doas  # 与各参考同序的方向列表
+    source_count_column: source_count  # 无参考时声明实际输出源数的字段
+    source_count: null  # 无参考时也可显式固定源数，单路任务自动为 1
+    noisy_suffix: ""  # 旧命名可填写 _noisy.wav；空字符串表示同名配对
+    clean_suffix: ""  # 与 noisy_suffix 配套，如 _clean.wav
+
+runtime:
+  device: auto  # auto、cpu 或 cuda；显式 cuda 不会回退到 CPU
+  gpu_ids: [0]  # 当前父进程可见 GPU 中的编号，每卡独立处理不同 mixture
+  cpu_threads: 4  # 每个推理 worker 的 CPU 线程数
+  metric_device: cpu  # 公共评估主进程使用 cpu 或可见第0张卡的 cuda
+  seed: 10  # 全部随机流的根种子
+  deterministic: false  # 是否强制确定性算子
+
+metrics:
+  signal:
+    snr: true  # SNR
+    snri: true  # 相对 mixture 参考通道的 SNR 改善量
+    si_snr: true  # SI-SNR
+    si_snri: true  # SI-SNR 改善量
+    sdr: true  # SDR
+    sdri: true  # SDR 改善量
+    si_sdr: true  # SI-SDR
+    si_sdri: true  # SI-SDR 改善量
+
+  perceptual:
+    pesq: true  # PESQ
+    stoi: true  # STOI
+    estoi: true  # ESTOI
+
+  separation:
+    sir: true  # SIR，仅真实多源分离参考适用
+    sar: true  # SAR，仅真实多源分离参考适用
+
+  non_intrusive:
+    dnsmos: true  # DNSMOS 的 OVRL、SIG、BAK、P808 四项
+    nisqa: true  # NISQA
+    srmr: true  # SRMR
+
+resources:
+  root: null  # null 读取原项目 utils/metrics/pretrained；仅资源模型从该目录读取

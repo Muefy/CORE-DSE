@@ -1,4 +1,4 @@
-"""共享 CORE 参数，按各参考源对应的 DOA 逐路查询全部说话人。"""
+"""共享 CORE 参数，按方向清单逐路查询，支持参考缺省的离线推理。"""
 
 from .task_base import TaskBase
 
@@ -10,7 +10,7 @@ class DOASeparationTask(TaskBase):
         """合并mixture和源两个维度执行查询，随后恢复 [B,S,T]。"""
         directions = self._directions(batch)
         noisy = batch["noisy"]
-        batch_size, source_count = batch["references"].shape[:2]
+        batch_size, source_count = noisy.shape[0], int(batch["source_count"])
         queries = noisy.repeat_interleave(source_count, dim=0)
         directions = directions.reshape(batch_size * source_count, *directions.shape[2:])
         output = self._as_waveforms(self.model(queries, directions))
