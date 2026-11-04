@@ -1,8 +1,9 @@
-"""读取二维或三维离线目标提取数据，并对mixture与参考执行同步裁剪。"""
+"""读取统一合成元数据或旧版提取 CSV，校验配对关系并执行同步裁剪。"""
 
 import ast
 import csv
 import hashlib
+import json
 import math
 from pathlib import Path
 
@@ -10,6 +11,55 @@ import numpy as np
 import soundfile as sf
 import torch
 from torch.utils.data import Dataset
+
+
+SYNTHESIS_COLUMNS = (
+    "sample_id", "mixture_path", "target_paths", "source_doas_deg", "num_speakers", "target_index"
+)
+
+
+def parse_json_list(value, field):
+    """严格读取新格式中的 JSON 列表，避免混用旧版元组语法。"""
+    try:
+        result = json.loads(value)
+    except (TypeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{field} 必须是有效的 JSON 列表") from error
+    if not isinstance(result, list):
+        raise ValueError(f"{field} 必须是 JSON 列表")
+    return result
+
+
+def parse_integer(value, field, minimum=0):
+    """读取具有明确下界的整数，拒绝布尔值和小数文本。"""
+    if isinstance(value, bool):
+        raise ValueError(f"{field} 必须是整数")
+    try:
+        result = int(str(value).strip())
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{field} 必须是整数，当前为 {value!r}") from error
+    if result < minimum:
+        raise ValueError(f"{field} 必须不小于 {minimum}，当前为 {value!r}")
+    return result
+
+
+def parse_source_directions(value, source_count):
+    """检查新格式每个参考的方位角和仰角，并保留其原始顺序。"""
+    directions = parse_json_list(value, "source_doas_deg")
+    if len(directions) != source_count:
+        raise ValueError("source_doas_deg 的方向数必须与 num_speakers、target_paths 一致")
+    parsed = []
+    for direction in directions:
+        if not isinstance(direction, list) or len(direction) != 2:
+            raise ValueError("source_doas_deg 中每个方向必须为 [方位角,仰角]")
+        if any(isinstance(angle, bool) or not isinstance(angle, (int, float)) for angle in direction):
+            raise ValueError("source_doas_deg 中的角度必须是 JSON 数值")
+        azimuth, elevation = map(float, direction)
+        if not math.isfinite(azimuth) or not 0 <= azimuth < 360:
+            raise ValueError("source_doas_deg 的方位角必须处于 [0,360)")
+        if not math.isfinite(elevation) or not -90 <= elevation <= 90:
+            raise ValueError("source_doas_deg 的仰角必须处于 [-90,90]")
+        parsed.append([azimuth, elevation])
+    return parsed
 
 
 def parse_sequence(value, field):
@@ -46,8 +96,8 @@ class OfflineWaveDataset(Dataset):
 
     def __init__(
         self,
-        data_path,
-        csv_path,
+        data_path=None,
+        csv_path=None,
         length_in_seconds=4,
         sample_rate=16000,
         random_start_point=False,
@@ -61,7 +111,9 @@ class OfflineWaveDataset(Dataset):
         reference_channel=0,
     ):
         """校验公共配置并加载稳定的完整样本表，抽样由外部采样器负责。"""
-        self.data_path = Path(data_path).expanduser().resolve()
+        self.data_path = Path(data_path).expanduser().resolve() if data_path is not None else None
+        if csv_path is None:
+            raise ValueError("必须配置 csv_path；新格式可以省略 data_path")
         self.csv_path = Path(csv_path).expanduser().resolve()
         self.clean_path = Path(clean_path).expanduser().resolve() if clean_path else None
         self.sample_rate = int(sample_rate)
@@ -80,14 +132,25 @@ class OfflineWaveDataset(Dataset):
             raise ValueError("reference_channel 不能为负数")
         if self.random_start_point and not self.train:
             raise ValueError("验证必须固定使用前段音频，不能启用随机裁剪")
-        if not self.data_path.is_dir() or not self.csv_path.is_file():
-            raise FileNotFoundError(f"数据目录或 CSV 不存在：{self.data_path}，{self.csv_path}")
+        if not self.csv_path.is_file():
+            raise FileNotFoundError(f"CSV 不存在：{self.csv_path}")
         with self.csv_path.open("r", encoding="utf-8-sig", newline="") as stream:
             reader = csv.DictReader(stream)
-            if not reader.fieldnames or self.filename_column not in reader.fieldnames:
+            if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
+                raise ValueError(f"CSV 表头为空或包含重复列：{self.csv_path}")
+            columns = set(reader.fieldnames)
+            # num_speakers 也是旧版字段，不能单独用它判定新格式。
+            new_markers = set(SYNTHESIS_COLUMNS) - {"num_speakers"}
+            self.is_synthesis_format = bool(columns & new_markers)
+            if self.is_synthesis_format and not set(SYNTHESIS_COLUMNS) <= columns:
+                missing = sorted(set(SYNTHESIS_COLUMNS) - columns)
+                raise ValueError(f"新格式 CSV 缺少必需列 {missing}：{self.csv_path}")
+            if not self.is_synthesis_format and self.filename_column not in columns:
                 raise ValueError(f"CSV 缺少 {self.filename_column} 列：{self.csv_path}")
             self.csv_columns = tuple(reader.fieldnames)
             rows = list(reader)
+        if not self.is_synthesis_format and (self.data_path is None or not self.data_path.is_dir()):
+            raise FileNotFoundError(f"旧格式 CSV 必须配置存在的 data_path 目录：{self.data_path}")
         if num_data_tot is not None:
             limit = int(num_data_tot)
             if limit <= 0:
@@ -96,7 +159,8 @@ class OfflineWaveDataset(Dataset):
         self.samples = []
         known = set()
         for line, row in enumerate(rows, start=2):
-            uid = (row.get(self.filename_column) or "").strip()
+            uid_column = "sample_id" if self.is_synthesis_format else self.filename_column
+            uid = (row.get(uid_column) or "").strip()
             if not uid or uid in known:
                 raise ValueError(f"CSV 第 {line} 行文件名为空或重复：{uid!r}")
             known.add(uid)
@@ -116,6 +180,42 @@ class OfflineWaveDataset(Dataset):
         """将 CSV 中的相对音频路径解析为相对 CSV 所在目录的路径。"""
         path = Path(str(value)).expanduser()
         return path.resolve() if path.is_absolute() else (self.csv_path.parent / path).resolve()
+
+    def _synthesis_path(self, value, field):
+        """校验新格式的非空相对路径，并以 CSV 所在目录解析。"""
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{field} 必须包含非空路径字符串")
+        path = Path(value)
+        if path.is_absolute() or path.drive:
+            raise ValueError(f"{field} 必须使用相对 CSV 所在目录的路径：{value!r}")
+        return (self.csv_path.parent / path).resolve()
+
+    def _synthesis_row(self, row, uid):
+        """校验统一合成 CSV 的全源清单、方向、人数及目标索引。"""
+        count = parse_integer(row.get("num_speakers"), "num_speakers", minimum=1)
+        index = parse_integer(row.get("target_index"), "target_index")
+        if index >= count:
+            raise ValueError("target_index 必须小于 num_speakers")
+        values = parse_json_list(row.get("target_paths"), "target_paths")
+        if len(values) != count:
+            raise ValueError("target_paths 的参考数必须与 num_speakers 一致")
+        references = [self._synthesis_path(value, "target_paths") for value in values]
+        if len(set(references)) != count:
+            raise ValueError("target_paths 不能重复引用同一文件")
+        mixture_path = self._synthesis_path(row.get("mixture_path"), "mixture_path")
+        if mixture_path in references:
+            raise ValueError("mixture_path 不能同时作为 target_paths 中的参考")
+        for path in [mixture_path, *references]:
+            if not path.is_file():
+                raise FileNotFoundError(f"音频不存在：{path}")
+        return {
+            "uid": uid,
+            "noisy_path": mixture_path,
+            "reference_paths": references,
+            "scene_speaker_count": count,
+            "_target_index": index,
+            "_source_directions": parse_source_directions(row.get("source_doas_deg"), count),
+        }
 
     def _paired_reference(self, uid):
         """从显式 clean 目录或 noisy 的同级 clean 目录确定单路参考。"""
@@ -145,6 +245,12 @@ class OfflineWaveDataset(Dataset):
 
     def _parse_row(self, row, uid):
         """读取无方向的单路配对元数据，供增强任务及子类复用。"""
+        if self.is_synthesis_format:
+            sample = self._synthesis_row(row, uid)
+            index = sample.pop("_target_index")
+            sample["reference_paths"] = [sample["reference_paths"][index]]
+            sample["_target_direction"] = sample.pop("_source_directions")[index]
+            return sample
         return {
             "uid": uid,
             "noisy_path": self.data_path / uid,
@@ -227,7 +333,7 @@ class OfflineWaveDataset(Dataset):
 class ExtractionDataset(OfflineWaveDataset):
     """读取以二维方位角或三维球坐标为条件的单路目标提取样本。"""
 
-    def __init__(self, data_path, csv_path, dimension=2, doa_column=None, **kwargs):
+    def __init__(self, data_path=None, csv_path=None, dimension=2, doa_column=None, **kwargs):
         """配置方向维数及 CSV 列后加载配对数据。"""
         self.dimension = int(dimension)
         if self.dimension not in (2, 3):
@@ -237,6 +343,11 @@ class ExtractionDataset(OfflineWaveDataset):
 
     def _parse_row(self, row, uid):
         """在配对元数据中附加与唯一参考对应的方向。"""
+        if self.is_synthesis_format:
+            sample = super()._parse_row(row, uid)
+            direction = sample.pop("_target_direction")
+            sample["doa"] = [direction[:1] if self.dimension == 2 else direction]
+            return sample
         if self.doa_column not in row:
             raise ValueError(f"CSV 缺少 {self.doa_column} 列")
         sample = super()._parse_row(row, uid)

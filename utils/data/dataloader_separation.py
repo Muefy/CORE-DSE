@@ -1,4 +1,4 @@
-"""读取包含全部参考源及可选方向清单的离线分离 CSV，并保留逐源对应关系。"""
+"""读取统一全源合成 CSV 或旧版 references/doas，保持参考与方向固定配对。"""
 
 from utils.data.dataloader_extraction import OfflineWaveDataset, parse_direction, parse_sequence
 
@@ -8,8 +8,8 @@ class SeparationDataset(OfflineWaveDataset):
 
     def __init__(
         self,
-        data_path,
-        csv_path,
+        data_path=None,
+        csv_path=None,
         references_column="references",
         doas_column="doas",
         dimension=3,
@@ -27,6 +27,12 @@ class SeparationDataset(OfflineWaveDataset):
 
     def _parse_row(self, row, uid):
         """解析全部参考路径，必要时检查每个方向与参考数量一致。"""
+        if self.is_synthesis_format:
+            sample = self._synthesis_row(row, uid)
+            directions = sample.pop("_source_directions")
+            sample.pop("_target_index")
+            sample["doa"] = [direction[:1] if self.dimension == 2 else direction for direction in directions]
+            return sample
         if not row.get(self.references_column):
             raise ValueError(f"CSV 缺少有效的 {self.references_column} 参考清单")
         values = parse_sequence(row[self.references_column], self.references_column)

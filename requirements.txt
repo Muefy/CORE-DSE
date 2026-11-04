@@ -10,3 +10,8 @@ pesq>=0.0.4
 rich>=13
 tensorboard>=2.14
 psutil>=5.9
+
+# 离线数据合成；声学后端固定为本轮验收版本。
+pyroomacoustics==0.8.6
+tqdm>=4.66
+threadpoolctl>=3.1

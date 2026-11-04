@@ -45,11 +45,11 @@ Adam 默认峰值学习率为1e-3，最低1e-6，按实际更新总数预热10%�
 
 ## 数据、任务与损失
 
-目录职责为 `configs/`、`models/`、`utils/{training,data,tasks,losses,metrics}/`。文件名中的 dataloader、task、loss 分别表示数据读取、任务适配和损失。
+目录职责为 `configs/`、`models/`、`utils/{training,data,tasks,losses,metrics}/` 及独立的 `data_synthesis/`。文件名中的 dataloader、task、loss 分别表示数据读取、任务适配和损失。
 
-提取 CSV 沿用 `filename` 和 `target_doa_deg`（二维）或 `target_doa_sph_deg`（三维）。默认读取 noisy 同级 clean 的同名参考；可配置 `clean_path`，多通道参考默认取0号通道。mixture与全部参考必须采样率、时长匹配，共用裁剪起点；短音频补零，但损失与指标只使用有效长度。
+旧格式提取 CSV 沿用 `filename` 和 `target_doa_deg`（二维）或 `target_doa_sph_deg`（三维）。默认读取 noisy 同级 clean 的同名参考；可配置 `clean_path`，多通道参考默认取0号通道。mixture与全部参考必须采样率、时长匹配，共用裁剪起点；短音频补零，但损失与指标只使用有效长度。
 
-分离 CSV 使用以下列，列表可写成 JSON 或 Python 字面量；参考相对路径以 CSV 所在目录为基准：
+旧格式分离 CSV 使用以下列，列表可写成 JSON 或 Python 字面量；参考相对路径以 CSV 所在目录为基准：
 
 | 列 | 示例及含义 |
 |---|---|
@@ -58,7 +58,7 @@ Adam 默认峰值学习率为1e-3，最低1e-6，按实际更新总数预热10%�
 | `doas` | `[[20, 0], [120, 10]]`，与参考同顺序，单位为度 |
 | `num_speakers` | 可选；提供时必须与全部参考源数量一致 |
 
-逐 DOA 分离必须提供方向；首版不生成这些多参考源数据。增强 CSV 可使用同名 clean 配对，或通过 `reference_column` 指定参考路径列。
+逐 DOA 分离必须提供方向；多参考源数据可通过 `data_synthesis/` 生成，统一六列 CSV 见下文。增强 CSV 也可使用同名 clean 配对，或通过 `reference_column` 指定参考路径列。
 
 自定义 Dataset 提供 `source_counts`、`set_epoch()`、`state_dict()`、`load_state_dict()`。样本字典使用 `uid`、`noisy[C,T]`、`references[S,T]`、`length`、`sample_rate`、`source_count`，另可提供 `doa[S,D]` 和 `scene_speaker_count`。场景人数未知时保留空值，不能把单路监督当成单人场景。
 
@@ -108,3 +108,38 @@ LOSS最低、PESQ最高、SI-SDR最高各保留前5，三个榜单共享最多15
 已检查原 HybridLoss 数值与梯度、1～5源 PIT、同步裁剪、分组采样、检查点原子保存故障、日志恢复与源码快照。JNF二维和SpatialNet三维使用默认模型结构完成了2轮、1秒片段的 CUDA 短程验收，GPU验收显式关闭严格确定性；未启动正式长训练。
 
 带 Dropout 的 CPU 短程实验中，中断续训与不中断训练的模型、Adam和调度器逐值一致。本机 Windows/PyTorch 的 Gloo 设备初始化报 `unsupported gloo device`，因此双进程端到端训练和多卡 GPU 尚未实测；启动器已验证能终止失败后的其余子进程。
+
+## 离线数据合成
+
+`data_synthesis/` 按 `audio/`、`scene/`、`acoustics/`、`mixing/`、`runtime/`、`output/` 分工，三个入口均可直接在 VS Code 运行。所有参数在入口顶部 `args` 中设置，不读取 YAML；`main(run_args=None)` 也可接收完整或部分参数字典。
+
+| 入口 | 默认场景、阵列与人数 |
+|---|---|
+| `generate_normal.py` | 二维同高源、六麦圆阵、固定2人 |
+| `generate_hard.py` | 三维角度采样、六麦圆阵、1～4人均匀 |
+| `generate_harder.py` | 全球面及小中大房间、八麦矩形阵列、1～5人非均匀 |
+
+每个入口都支持 `array_type` 选择六麦、八麦或 `custom` 坐标，`speaker_count` 填固定整数或闭区间，`speaker_probabilities` 可指定区间概率，`target_type` 选择 `early` 或 `dry`。Harder改为六麦early、八麦early或八麦dry即可覆盖原v1及v2的场景/标签配置。默认16 kHz、10秒，原数据索引继续只读；输出 `save_root` 必须不存在。
+
+仅生成测试集时设置 `splits: ["test"]`，测试参数写入 `split_overrides["test"]`，测试条数在 `sample_counts["test"]` 修改。无需提供可用的训练、验证索引。三个入口以同一根seed、split和样本编号冻结原始语音与噪声；人数增加保留已有源，时长增加沿同一来源时间线延展，场景重试不重抽来源。原始片段记录内容SHA256；来源或规则改变时应重新核对记录。
+
+噪声按完整文件池固定划分为互斥的train/valid/test，默认80/10/10，与执行哪些split无关。短噪声从固定起点循环，不补长段零、不默认平滑接缝。语句不足时继续拼接同一说话人的确定语句序列。
+
+SIR按每个干扰人、SNR按外部噪声分别相对第0源完整混响Mic0设置。随后将mixture Mic0 RMS共同调整到期望电平：训练在−35～−15 dBFS连续均匀随机，验证/测试默认−25 dBFS；最后对全部混合通道及全部targets共同限制峰值0.9。保护触发时实测RMS允许低于期望。旧随机峰值和`distance_aware`分支已移除。默认PCM_16，另支持PCM_24、PCM_32、FLOAT、DOUBLE，并回读检查静音及量化误差。
+
+各split包含 `mixture/`、`targets/speaker_00/` 等目录及 `train.csv`、`valid.csv` 或 `test.csv`。speaker编号只表示本条混合中的源顺序，第0源是默认提取目标。统一CSV只有以下六列：
+
+| 字段 | 含义 |
+|---|---|
+| `sample_id` | split内唯一编号，固定六位 |
+| `mixture_path` | 相对CSV目录的混合路径 |
+| `target_paths` | 相对CSV目录的全源目标路径JSON列表 |
+| `source_doas_deg` | 同序 `[方位角,俯仰角]` JSON列表 |
+| `num_speakers` | 真实说话人数，不含噪声 |
+| `target_index` | 提取目标索引，默认0 |
+
+方位角为[0,360)，0°沿+Y、90°沿+X；俯仰角为[−90,90]，二维固定0。CSV角度固定三位小数，计算及详细元数据保留完整浮点精度。新CSV的路径全部显式给出，Dataset可省略 `data_path`；若旧配置仍传入noisy目录，也不会覆盖新格式的显式路径。提取/增强选 `target_index`，分离使用全部targets，二维读取方位角。旧CSV和noisy/clean配对继续兼容。使用八麦数据时同时配置Dataset的 `num_channels: 8` 和模型的 `n_channels: 8`。
+
+数据集根目录的 `generation_info.json` 保存最终args、索引身份、源码校验值、依赖/后端环境及状态；`synthesis_metadata.jsonl` 按split与sample_id记录片段来源、完整精度场景、请求RT60、各级增益、SIR/SNR及写入后电平。请求RT60不等于测量值。early保留各策略原窗口定义，dry保留相对到达时延和原幅度定义；切换监督类型可能通过共同峰值保护改变mixture整体幅度。
+
+`codes/` 冻结实际入口及可达本地模块，另保存携带最终args的 `reproduce.py` 和实际依赖版本。复现时将该脚本的 `save_root` 改为新目录，外部语料保持可用，即可脱离原项目运行；不复制原始音频或记录Git信息。源码、后端或输入变化时不承诺逐位相同。合成失败会记录状态并结束其他worker，未完整生成的split不会发布CSV，不提供覆盖或续生成。
