@@ -33,7 +33,7 @@ class STFTLoss(nn.Module):
         return spectrum.abs().clamp_min(self.eps)
 
     def forward(self, prediction, reference):
-        """返回逐条波形的谱损失或其批次归约结果。"""
+        """返回逐条波形的谱损失或其batch归约结果。"""
         if prediction.shape != reference.shape or prediction.ndim != 2:
             raise ValueError("STFTLoss 输入必须均为 [B,T]，且形状一致")
         predicted = self._magnitude(prediction)

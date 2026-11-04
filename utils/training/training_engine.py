@@ -12,7 +12,8 @@ from utils.training.distributed_training import (
     gather_objects, rank_zero_call, require_finite, synchronize_buffers,
 )
 from utils.training.experiment_snapshot import (
-    create_experiment, freeze_experiment, record_resume, validate_resume_sources,
+    create_experiment, freeze_experiment, record_resume, report_queue_experiment,
+    validate_resume_sources,
 )
 from utils.training.random_seed import capture_random_state, restore_random_state
 from utils.training.training_logger import TrainingLogger
@@ -74,6 +75,8 @@ class TrainingEngine:
         self.experiment_dir = Path(rank_zero_call(
             lambda: str(create_experiment(config, entry_path, model_class, resume=resume))
         ))
+        if not resume:
+            rank_zero_call(lambda: report_queue_experiment(self.experiment_dir))
         self.checkpoints = CheckpointManager(self.experiment_dir, keep_top_k=self.trainer["keep_top_k"])
         self.history, self.start_epoch = [], 1
         restored_state = None
@@ -97,6 +100,7 @@ class TrainingEngine:
                 for generator, saved in zip(self.generators, restored_state["loader_generators"]):
                     generator.set_state(saved)
             rank_zero_call(lambda: record_resume(self.experiment_dir, config))
+            rank_zero_call(lambda: report_queue_experiment(self.experiment_dir))
         else:
             rank_zero_call(lambda: freeze_experiment(
                 self.experiment_dir, config, entry_path, model_class, Path(entry_path).resolve().parent
@@ -106,18 +110,19 @@ class TrainingEngine:
                                      resume_epoch=self.start_epoch - 1 if resume else None)
         if resume:
             rank_zero_call(lambda: self.logger.restore_history(self.history))
-        self.logger.log(f"模型={config['network']} 任务={config['task']} 设备={device} 进程={world_size} "
-                        f"全局batch={self.trainer['global_batch_size']} 累积={self.accumulation}")
+        self.logger.log(f"network={config['network']} model={model_class.__module__}.{model_class.__qualname__} "
+                        f"task={config['task']} device={device} world_size={world_size} "
+                        f"global batch size={self.trainer['global_batch_size']} 累积={self.accumulation}")
         self.logger.log(f"实验说明：\n{config['exp_info']}")
         if resume:
             self.logger.log(f"从完整epoch={self.start_epoch - 1}恢复，源码及原始配置保持冻结")
             if progress["world_size"] != world_size:
-                self.logger.log("GPU/进程拓扑已改变，保持全局batch与调度进度，重新建立各rank随机流")
+                self.logger.log("GPU/进程拓扑已改变，保持global batch size与调度进度，重新建立各rank随机流")
         if restored_state is not None:
             restore_random_state(restored_state["rng"])
 
     def _train_epoch(self, epoch):
-        """按固定全局批次累积梯度并按实际混合条数统计损失。"""
+        """按固定global batch累积梯度并按实际mixture 数统计损失。"""
         self.train_dataset.set_epoch(epoch)
         self.sampler.set_epoch(epoch)
         self.wrapped.train()
@@ -236,6 +241,7 @@ class TrainingEngine:
                 rankings = rank_zero_call(lambda: self.checkpoints.save_epoch(
                     epoch, self.task.model.state_dict(), state, scores,
                     metadata={"network": self.config["network"], "network_config": self.config["network_config"],
+                              "model_class": f"{type(self.task.model).__module__}.{type(self.task.model).__qualname__}",
                               "task": self.config["task"]},
                 ))
                 self.logger.epoch(record, rankings=rankings)

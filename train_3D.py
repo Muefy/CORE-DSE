@@ -1,4 +1,4 @@
-"""组装三维 DOA 目标提取的训练组件，读取单文件 YAML 并启动训练。"""
+"""组装三维 DOA 目标提取的训练组件，支持配置覆盖的单文件 YAML 训练。"""
 
 import torch
 from torch.nn.parallel import DistributedDataParallel
@@ -28,7 +28,7 @@ def run(rank, config, world_size, port):
     with training_process(rank, config, world_size, port) as device:
         runtime, trainer = config["runtime"], config["trainer"]
 
-        # 完整数据表由 Dataset 读取，按全局 batch 抽样和切分到各进程。
+        # 完整数据表由 Dataset 读取，按 global batch 抽样并切分到各进程。
         train_dataset = Dataset(**config["train_dataset"])
         valid_dataset = Dataset(**config["validation_dataset"])
         train_sampler = GlobalBatchSampler(
@@ -37,7 +37,7 @@ def run(rank, config, world_size, port):
             samples_per_epoch=trainer["samples_per_epoch"], seed=runtime["seed"],
         )
         valid_sampler = ValidationBatchSampler(
-            valid_dataset, runtime["validation_batch_size"], rank, world_size,
+            valid_dataset, trainer["validation_batch_size"], rank, world_size,
         )
         train_generator = torch.Generator().manual_seed(runtime["seed"] + 10000 + rank)
         valid_generator = torch.Generator().manual_seed(runtime["seed"] + 20000 + rank)
@@ -80,12 +80,13 @@ def run(rank, config, world_size, port):
         engine.fit()
 
 
-def main():
-    """读取本次实验配置并启动单进程或分布式训练。"""
+def main(config_path=None, overrides=None, replace_sections=None):
+    """加载所选配置及外部覆盖，返回本次单进程或分布式启动结果。"""
     config = load_training_config(
-        args["config_path"], Model, Dataset, Loss, "extraction_3d",
+        args["config_path"] if config_path is None else config_path, Model, Dataset, Loss, "extraction_3d",
+        overrides=overrides, replace_sections=replace_sections,
     )
-    launch_training(run, config)
+    return launch_training(run, config)
 
 
 if __name__ == "__main__":

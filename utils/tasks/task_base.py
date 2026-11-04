@@ -1,4 +1,4 @@
-"""定义统一任务接口，并按有效长度计算固定对应的逐混合损失。"""
+"""定义统一任务接口，并按有效长度计算固定对应的逐mixture损失。"""
 
 import torch
 from torch import nn
@@ -53,7 +53,7 @@ class TaskBase(nn.Module):
                 f"参考 {tuple(reference.shape)}，样本：{batch.get('uid')}"
             )
         if prediction.shape[1] != int(batch["source_count"]):
-            raise ValueError("预测源数与批次声明的 source_count 不符")
+            raise ValueError("预测源数与batch声明的 source_count 不符")
         if not torch.isfinite(prediction).all() or not torch.isfinite(reference).all():
             raise ValueError(f"预测或参考含 NaN 或 Inf，样本：{batch.get('uid')}")
         lengths = batch["lengths"]

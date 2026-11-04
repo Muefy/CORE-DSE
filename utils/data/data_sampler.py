@@ -1,4 +1,4 @@
-"""按全局 batch 和监督源数规划无放回训练抽样，并提供无补齐验证切分。"""
+"""按global batch size 和监督源数规划无放回训练抽样，并提供无补齐验证切分。"""
 
 import hashlib
 import random
@@ -8,7 +8,7 @@ from torch.utils.data import Sampler
 
 
 class GlobalBatchSampler(Sampler):
-    """生成各 rank 的微批次，同一步的全局 batch 始终具有相同监督源数。"""
+    """生成各 rank 的micro-batch，同一步的global batch size 始终具有相同监督源数。"""
 
     def __init__(
         self,
@@ -47,7 +47,7 @@ class GlobalBatchSampler(Sampler):
             if int(count) != count or int(count) <= 0:
                 raise ValueError(f"第 {index} 条样本的监督源数不合法：{count}")
             self.groups[int(count)].append(index)
-        # 固定人数配额避免每轮随机分组的尾数改变优化更新总数。
+        # 固定人数配额避免每轮随机分组的尾数改变optimizer step总数。
         self.quotas = {
             count: self.selected_count * len(indices) // len(dataset)
             for count, indices in self.groups.items()
@@ -62,12 +62,12 @@ class GlobalBatchSampler(Sampler):
         self.updates_per_epoch = sum(quota // self.global_batch_size for quota in self.quotas.values())
         self.dropped_count = self.selected_count - self.updates_per_epoch * self.global_batch_size
         if self.updates_per_epoch == 0:
-            raise ValueError("按监督源数分组后没有完整全局 batch，请增加样本数或减小 batch")
+            raise ValueError("按监督源数分组后没有完整global batch size，请增加样本数或减小 batch")
         self._batches = []
         self.set_epoch(0)
 
     def set_epoch(self, epoch):
-        """使用独立随机流重建全局批次，再切分为各 rank 的累积微批次。"""
+        """使用独立随机流重建global batch，再切分为各 rank 的累积micro-batch。"""
         if int(epoch) < 0:
             raise ValueError("epoch 不能为负数")
         self.epoch = int(epoch)
@@ -102,11 +102,11 @@ class GlobalBatchSampler(Sampler):
         self.set_epoch(state["epoch"])
 
     def __iter__(self):
-        """逐个返回当前 rank 应读取的微批次索引。"""
+        """逐个返回当前 rank 应读取的micro-batch索引。"""
         return iter(self._batches)
 
     def __len__(self):
-        """返回微批次数，优化更新次数另由 updates_per_epoch 提供。"""
+        """返回micro-step 数，optimizer step 数另由 updates_per_epoch 提供。"""
         return len(self._batches)
 
 
@@ -131,10 +131,10 @@ class ValidationSampler(Sampler):
 
 
 class ValidationBatchSampler(Sampler):
-    """按监督源数形成验证微批次，各组分别切分 rank 且不补齐或丢弃。"""
+    """按监督源数形成validation batch，各组分别切分 rank 且不补齐或丢弃。"""
 
     def __init__(self, dataset, batch_size, rank=0, world_size=1):
-        """在每个人数组内无重复分配样本，允许某些 rank 没有任何批次。"""
+        """在每个人数组内无重复分配样本，允许某些 rank 没有任何batch。"""
         self.dataset = dataset
         self.batch_size = int(batch_size)
         self.rank = int(rank)
@@ -159,9 +159,9 @@ class ValidationBatchSampler(Sampler):
         self.sample_count = sum(len(batch) for batch in self._batches)
 
     def __iter__(self):
-        """逐批返回本 rank 的验证索引，保留每组的末尾不足批次。"""
+        """逐批返回本 rank 的验证索引，保留每组的末尾不足batch。"""
         return iter(self._batches)
 
     def __len__(self):
-        """返回验证微批次数，真实样本数由 sample_count 提供。"""
+        """返回验证micro-step 数，真实样本数由 sample_count 提供。"""
         return len(self._batches)

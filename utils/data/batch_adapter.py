@@ -1,13 +1,13 @@
-"""将独立 Dataset 的样本转换为统一波形批次，检查源数并保留有效长度。"""
+"""将独立 Dataset 的样本转换为统一波形batch，检查源数并保留有效长度。"""
 
 import torch
 from torch.nn.functional import pad
 
 
 def collate_batch(samples):
-    """校验配对波形及方向后补齐时间轴，返回统一的批次字典。"""
+    """校验配对波形及方向后补齐时间轴，返回统一的batch字典。"""
     if not samples:
-        raise ValueError("不能整理空批次")
+        raise ValueError("不能整理空batch")
     normalized = []
     for sample in samples:
         uid = str(sample.get("uid", "")).strip()
@@ -18,7 +18,7 @@ def collate_batch(samples):
         if noisy.ndim != 2 or references.ndim != 2:
             raise ValueError(f"样本 {uid} 必须使用 noisy[C,T] 和 references[S,T]")
         if noisy.shape[-1] != references.shape[-1]:
-            raise ValueError(f"样本 {uid} 的混合与参考长度不一致")
+            raise ValueError(f"样本 {uid} 的mixture与参考长度不一致")
         length = int(sample["length"])
         if length != sample["length"] or not 0 < length <= noisy.shape[-1]:
             raise ValueError(f"样本 {uid} 的有效长度不合法：{sample['length']}")
@@ -51,7 +51,7 @@ def collate_batch(samples):
     channel_counts = {sample["noisy"].shape[0] for sample in normalized}
     sample_rates = {sample["sample_rate"] for sample in normalized}
     if len(source_counts) != 1 or len(channel_counts) != 1 or len(sample_rates) != 1 or min(sample_rates) <= 0:
-        raise ValueError("同一批次的监督源数、通道数和采样率必须一致")
+        raise ValueError("同一batch的监督源数、通道数和采样率必须一致")
     max_length = max(sample["noisy"].shape[-1] for sample in normalized)
     batch = {
         "uid": [sample["uid"] for sample in normalized],
@@ -65,13 +65,13 @@ def collate_batch(samples):
     directions = ["doa" in sample for sample in normalized]
     if any(directions):
         if not all(directions) or len({sample["doa"].shape[-1] for sample in normalized}) != 1:
-            raise ValueError("同一批次必须具有相同的 DOA 存在性和方向维数")
+            raise ValueError("同一batch必须具有相同的 DOA 存在性和方向维数")
         batch["doa"] = torch.stack([sample["doa"] for sample in normalized])
     return batch
 
 
 def to_device(batch, device):
-    """递归迁移批次中的张量，保留样本 ID 与其他非张量元数据。"""
+    """递归迁移batch中的张量，保留样本 ID 与其他非张量元数据。"""
     if torch.is_tensor(batch):
         return batch.to(device, non_blocking=True)
     if isinstance(batch, dict):

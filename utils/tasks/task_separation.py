@@ -28,13 +28,13 @@ class SeparationTask(TaskBase):
         self.accepts_source_count = parameter is not None
 
     def forward(self, batch):
-        """必要时传入当前批次的已知源数，保留实际输出供严格校验。"""
+        """必要时传入当前batch的已知源数，保留实际输出供严格校验。"""
         if self.accepts_source_count:
             return self._as_waveforms(self.model(batch["noisy"], source_count=int(batch["source_count"])))
         return self._as_waveforms(self.model(batch["noisy"]))
 
     def objective(self, prediction, batch):
-        """按有效片段匹配各源，返回逐混合损失及同一排列的完整预测。"""
+        """按有效片段匹配各源，返回逐mixture损失及同一排列的完整预测。"""
         reference, lengths = self._check_prediction(prediction, batch)
         losses, aligned = [], []
         for index, length in enumerate(lengths):

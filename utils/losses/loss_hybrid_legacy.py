@@ -15,7 +15,7 @@ class HybridLoss(nn.Module):
             eps=1e-12,               # 防止除零的极小值
             lamda_ri=30,             # 实部和虚部损失的权重
             lamda_mag=70):           # 幅度损失的权重
-        """配置原版混合损失的频谱参数和权重，保持原计算定义。"""
+        """配置原版mixture损失的频谱参数和权重，保持原计算定义。"""
         super().__init__()
         self.n_fft = n_fft
         self.hop_len = hop_len
@@ -27,7 +27,7 @@ class HybridLoss(nn.Module):
         self.lamda_mag = lamda_mag
 
     def forward(self, y_pred, y_true):
-        """计算形状均为 [B, L] 的预测波形与参考波形之间的混合损失。"""
+        """计算形状均为 [B, L] 的预测波形与参考波形之间的mixture损失。"""
         assert y_pred.shape == y_true.shape
 
         device = y_true.device

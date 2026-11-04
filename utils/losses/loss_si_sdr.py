@@ -25,7 +25,7 @@ def si_sdr_score(prediction, reference, eps=1e-8, zero_mean=True):
 
 
 class SISDRLoss(nn.Module):
-    """用标准负 SI-SDR 作为逐条损失或批次均值。"""
+    """用标准负 SI-SDR 作为逐条损失或batch均值。"""
 
     def __init__(self, eps=1e-8, zero_mean=True, reduction="mean"):
         """配置数值稳定项、去均值方式及输出归约方式。"""

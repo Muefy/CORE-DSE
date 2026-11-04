@@ -33,21 +33,21 @@
 
 每次实验只读取一份完整 YAML，不使用 `includes`，也不合并其他默认配置。模型、数据、损失、训练及运行参数都在该文件中；`data_root` 等同文件变量仍可通过 `${data_root}` 引用。YAML 顶层大类之间空一行。`exp_info` 支持多行自由描述，会保存到实际配置和启动日志，不影响目录命名。
 
-源 YAML 无需填写 `network` 和 `task`。加载器根据入口实际导入的模型和绑定任务自动补齐，再展开 `${network}` 等引用，保存的完整 `config.yaml` 会保留这两项元数据。读取冻结配置时会校验它们与实际入口是否一致；未知参数或缺少必填字段均明确报错。
+`network` 紧随 `exp_info`，由用户手填非空名称，允许不同于模型模块名；`trainer.exp_path` 使用 `${network}` 命名实验。它只是名称标签，模型仍由入口直接导入，实际 module/class、源码和 SHA256 单独记录。`task` 仍由入口补齐并校验，`exp_info` 不自动改写。未知参数或缺少必填字段均明确报错。
 
 入口的 `main()` 读取配置，再调用 `launch_training(run, config)`。`run()` 在 `training_process()` 上下文中显式创建数据、模型、损失和优化组件，再交给 `TrainingEngine` 执行公共循环。启动器负责单进程或多进程调度，上下文负责设备、随机种子与分布式进程组的初始化和释放。
 
-默认250轮，每轮无放回抽取10,000条，训练与验证均取4秒；验证固定起点。全局 batch 为8，每卡微批量为2，累积次数自动计算；不能整除进程数与微批量的乘积时报错。按源数分组产生的尾样本会计入丢弃数量。
+默认250个 epoch，每个 epoch 无放回抽取10,000个 mixture，训练与验证均取4秒；验证固定起点。global batch size 为8，per-rank micro-batch size 为2，累积次数自动计算；不能整除进程数与 micro-batch size 的乘积时报错。按源数分组产生的尾样本会计入丢弃数量。训练阶段进度按 micro-batch step 计数，验证进度按 validation batch 计数；`updates` 记录 optimizer step 数，`throughput` 的单位为 mixture/s。
 
 Adam 默认峰值学习率为1e-3，最低1e-6，按实际更新总数预热10%后余弦衰减。支持 AdamW；Plateau 需显式选择 `scheduler.type: plateau`，可补充 `factor`、`patience` 等参数。
 
-`runtime` 统一配置设备、GPU编号、CPU进程数、worker、日志和恢复。仅暴露一个 `seed`，模型、抽样和裁剪使用固定规则管理的随机流。严格确定性默认开启；本机 PyTorch 2.8 CUDA 的反射填充反向传播无确定性实现，实际报错为 `reflection_pad1d_backward_out_cuda`。使用该环境训练时可显式设置 `runtime.deterministic: false`，此时不保证逐位复现。
+`runtime` 统一配置设备、GPU编号、CPU进程数、worker、日志和恢复。`validation_batch_size` 已移到 `trainer`，与 `global_batch_size`、`micro_batch_size` 一起管理。仅暴露一个 `seed`，模型、抽样和裁剪使用固定规则管理的随机流。`tensorboard` 默认开启，`deterministic` 默认关闭；固定 seed 及断点中的 RNG 状态仍被保存。支持确定性算子的环境可以显式开启严格模式，本机 PyTorch 2.8 CUDA 的反射填充反向传播无确定性实现。默认模式不保证逐位复现。
 
 ## 数据、任务与损失
 
 目录职责为 `configs/`、`models/`、`utils/{training,data,tasks,losses,metrics}/`。文件名中的 dataloader、task、loss 分别表示数据读取、任务适配和损失。
 
-提取 CSV 沿用 `filename` 和 `target_doa_deg`（二维）或 `target_doa_sph_deg`（三维）。默认读取 noisy 同级 clean 的同名参考；可配置 `clean_path`，多通道参考默认取0号通道。混合与全部参考必须采样率、时长匹配，共用裁剪起点；短音频补零，但损失与指标只使用有效长度。
+提取 CSV 沿用 `filename` 和 `target_doa_deg`（二维）或 `target_doa_sph_deg`（三维）。默认读取 noisy 同级 clean 的同名参考；可配置 `clean_path`，多通道参考默认取0号通道。mixture与全部参考必须采样率、时长匹配，共用裁剪起点；短音频补零，但损失与指标只使用有效长度。
 
 分离 CSV 使用以下列，列表可写成 JSON 或 Python 字面量；参考相对路径以 CSV 所在目录为基准：
 
@@ -62,15 +62,15 @@ Adam 默认峰值学习率为1e-3，最低1e-6，按实际更新总数预热10%�
 
 自定义 Dataset 提供 `source_counts`、`set_epoch()`、`state_dict()`、`load_state_dict()`。样本字典使用 `uid`、`noisy[C,T]`、`references[S,T]`、`length`、`sample_rate`、`source_count`，另可提供 `doa[S,D]` 和 `scene_speaker_count`。场景人数未知时保留空值，不能把单路监督当成单人场景。
 
-任务输出统一为 `[B,S,T]`；固定对应任务先逐源计算，再平均每条混合。盲分离按所选损失执行 PIT，指标复用该排列。支持单输入固定源数模型，也支持显式声明 `forward(noisy, source_count=S)` 的已知源数模型；不估计人数、不截断或补齐错误输出。
+任务输出统一为 `[B,S,T]`；固定对应任务先逐源计算，再平均每条mixture。盲分离按所选损失执行 PIT，指标复用该排列。支持单输入固定源数模型，也支持显式声明 `forward(noisy, source_count=S)` 的已知源数模型；不估计人数、不截断或补齐错误输出。
 
 增强、提取、逐 DOA 分离默认原 HybridLoss；盲分离默认标准负 SI-SDR。更换模型或损失时，修改入口中的对应导入，以及该实验单个 YAML 内的 `network_config` 或 `loss` 参数；不需要修改其他预设文件。避免把 HybridLoss 参数带入其他损失。标准 SI-SNR、SI-SDR、STFT、多分辨率 STFT 和 PIT 各自独立。
 
-验证按真实混合条数汇总 LOSS、PESQ、SI-SDR，另存监督源数和场景人数分组。SI-SDR 默认去均值。PESQ 参考资格只依赖参考；预测计算额外失败会阻止该轮进入 PESQ 榜，并保留失败原因。真实参考的全静音片段明确报错。
+验证按真实mixture 数汇总 LOSS、PESQ、SI-SDR，另存监督源数和场景人数分组。SI-SDR 默认去均值。PESQ 参考资格只依赖参考；预测计算额外失败会阻止该轮进入 PESQ 榜，并保留失败原因。真实参考的全静音片段明确报错。
 
 ## 检查点、续训与源码快照
 
-实验名沿用 `<trainer.exp_path>_YYYY-MM-DD-HHhMMm`，同名目录拒绝覆盖。每个实验顶层只有：
+实验名沿用 `<trainer.exp_path>_YYYY-MM-DD-HHhMMmSSs`，同名目录拒绝覆盖。每个实验顶层只有：
 
 ```text
 config.yaml
@@ -81,13 +81,27 @@ logs/           # train.log、history.csv、可选tensorboard/
 
 LOSS最低、PESQ最高、SI-SDR最高各保留前5，三个榜单共享最多15份轻量权重，同分保留较早 epoch；最终 best 指向 LOSS 第一名。完整恢复状态集中在 `progress.tar`，只提交完整 epoch；保存失败后的恢复以该进度内的排名为准。
 
-完整续训设置 `runtime.resume_path` 为原实验目录；新实验权重初始化使用 `runtime.init_checkpoint`，二者互斥。模型、损失、数据内容、全局 batch、总轮数或调度改变时新建实验；更换设备、worker或迁移数据根目录允许经过校验后继续。
+完整续训设置 `runtime.resume_path` 为原实验目录；新实验权重初始化使用 `runtime.init_checkpoint`，二者互斥。模型、损失、数据内容、global batch size、总轮数或调度改变时新建实验；更换设备、worker或迁移数据根目录允许经过校验后继续。
 
 恢复时保留原配置和源码，按断点重建 CSV，并恢复各 rank 随机状态。源码校验不符会拒绝从当前版本续训；使用冻结组件及单独的续训配置调用启动器，保持原快照文件不变。同拓扑严格确定性可进行逐值恢复对照，更换拓扑不承诺逐位一致。
 
 冻结入口默认读取实验根目录的完整 `config.yaml`，与普通入口一样只读取单个文件。快照只保存实际模型及必要本地源码；记录源码校验值、依赖环境和索引校验值，不复制 CSV、音频或 Git 信息。脱离原项目运行仍需外部原数据可用。
 
 权重读取使用 `utils.training.checkpoint_manager` 的 `resolve_checkpoint()` 按榜单与名次定位，再由 `load_model_weights()` 严格加载；轻量权重保留 `model` 字段。旧权重可用于初始化，旧断点缺失的历史状态无法补回。
+
+## 队列训练
+
+`schedule_training_queue.py` 的顶部 `args` 定义固定 GPU 组、`state_dir` 和 `jobs`。每个任务填写稳定且唯一的 `name`、`entry`、`config_path`，可用 `overrides` 只修改差异，用 `replace_sections` 整体替换参数段。两项均为字典。配置会依次完成整节替换、字段递归覆盖和同文件引用展开，最后统一校验。原始 YAML 保持不变。
+
+同类任务可以共享完整配置，不同任务可以调用不同入口。入口 `main()` 支持可选的配置路径和两类覆盖参数，不传参时仍读取顶部 `args`。例如，对 `network`、`data_root` 和 `optimizer.lr` 的覆盖会反映在本任务最终保存的完整配置中。
+
+示例默认 `dry_run: true`，只预览任务，不启动训练；确认好任务与路径后设为 `false` 才会运行队列。GPU 分配以队列的 `gpu_ids` 为准，表示当前调度进程可见的 GPU 编号；子进程映射为自己的逻辑编号，并重新校验 global batch size 与 gradient accumulation。
+
+队列逐个启动独立进程，前一个任务及其子进程退出后才启动下一个；某任务失败则停止后续任务。实验名称只使用 `exp_path` 和秒级时间戳，不追加任务名；同一秒同前缀目录存在时明确报错。
+
+调度状态、任务启动日志与临时实际配置放在 `state_dir`，默认 `../../EXP_Results/schedules/queue_training/`；实验目录本身仍只有配置、checkpoints、codes、logs四项。重启时跳过定义未变的完成项；同任务名的定义改变时拒绝复用状态。
+
+未完成任务有完整断点时，从原实验的 `config.yaml` 和冻结 `codes` 恢复，仅调整队列 GPU 映射与恢复路径；不把新默认值或字段位置套到旧实验。无完整断点时重新启动该任务。同一状态目录禁止多个调度器同时使用，仍存活的旧训练进程会阻止重复启动；主动中断会终止本队列的训练进程树并保留状态。
 
 ## 验证范围
 

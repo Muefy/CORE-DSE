@@ -1,5 +1,6 @@
-"""读取单个完整 YAML，补齐入口元数据并校验同文件引用、组件参数与训练约束。"""
+"""读取完整 YAML，先应用配置节替换和字段覆盖，再展开引用并校验任务与训练参数。"""
 
+import copy
 import inspect
 from pathlib import Path
 
@@ -14,6 +15,17 @@ def configuration_path(entry_path, default_path):
     return str(frozen if folder.name == "codes" and frozen.is_file() else folder / default_path)
 
 
+def format_yaml_sections(text):
+    """在 YAML 顶层配置大类之间保留一个空行。"""
+    lines = []
+    for line in text.splitlines():
+        if line and not line[0].isspace() and not line.startswith(("#", "---")) and ":" in line:
+            if lines and lines[-1].strip():
+                lines.append("")
+        lines.append(line)
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def _read_config(path):
     """只读取指定 YAML 文件，拒绝任何外部配置合并。"""
     path = Path(path).expanduser().resolve()
@@ -25,6 +37,31 @@ def _read_config(path):
     if "includes" in loaded:
         raise ValueError("不再支持 includes，请将本次实验的完整参数写入同一个 YAML")
     return loaded
+
+
+def _copy_mapping(value, label):
+    """复制普通字典或 OmegaConf 映射，并保留尚未展开的变量引用。"""
+    if OmegaConf.is_dict(value):
+        return OmegaConf.to_container(value, resolve=False)
+    if isinstance(value, dict):
+        return copy.deepcopy(value)
+    raise ValueError(f"{label} 必须是字典或 OmegaConf 映射")
+
+
+def apply_config_overrides(loaded, overrides=None, replace_sections=None):
+    """不修改输入，先整体替换指定顶层配置节，再递归合并字段覆盖。"""
+    config = OmegaConf.create(_copy_mapping(loaded, "训练配置"))
+    if replace_sections is not None:
+        replacements = _copy_mapping(replace_sections, "replace_sections")
+        for section, value in replacements.items():
+            if not isinstance(section, str) or not section or "." in section:
+                raise ValueError("replace_sections 的键必须是顶层配置节名称")
+            config[section] = value
+    if overrides is not None:
+        config = OmegaConf.merge(config, _copy_mapping(overrides, "overrides"))
+    if "includes" in config:
+        raise ValueError("不再支持 includes，请将本次实验的完整参数写入同一个 YAML")
+    return config
 
 
 def validate_constructor(component, options, label):
@@ -75,18 +112,21 @@ def _resolve_path(value, project_root, label):
     return str((path if path.is_absolute() else project_root / path).resolve())
 
 
-def load_training_config(path, model_class, dataset_class, loss_class, expected_task):
-    """注入入口的模型与任务信息，再展开单文件变量并校验实际训练参数。"""
+def load_training_config(
+    path, model_class, dataset_class, loss_class, expected_task,
+    overrides=None, replace_sections=None,
+):
+    """先替换配置节和覆盖字段，再注入任务、展开变量并校验实际训练参数。"""
     if model_class is None:
         raise ValueError("此入口尚未绑定实际模型，请先直接导入 Model 并填写 network_config")
     if not isinstance(expected_task, str) or not expected_task:
         raise ValueError("训练入口必须提供非空 expected_task")
-    loaded = _read_config(path)
-    actual_name = model_class.__module__.split(".")[-1]
-    for key, actual in (("network", actual_name), ("task", expected_task)):
-        if key in loaded and loaded[key] != actual:
-            raise ValueError(f"配置元数据 {key}={loaded[key]} 与入口绑定 {actual} 不符")
-        loaded[key] = actual
+    loaded = apply_config_overrides(_read_config(path), overrides, replace_sections)
+    if "network" not in loaded:
+        raise ValueError("训练配置必须显式填写非空 network 名称")
+    if "task" in loaded and loaded["task"] != expected_task:
+        raise ValueError(f"配置元数据 task={loaded['task']} 与入口绑定 {expected_task} 不符")
+    loaded["task"] = expected_task
     try:
         config = OmegaConf.to_container(loaded, resolve=True, throw_on_missing=True)
     except OmegaConfBaseException as error:
@@ -102,9 +142,11 @@ def load_training_config(path, model_class, dataset_class, loss_class, expected_
         raise ValueError(f"训练配置缺少必填大类：{sorted(missing)}")
     if not isinstance(config["exp_info"], str):
         raise ValueError("exp_info 必须为字符串，可使用 YAML 多行字符串")
+    if not isinstance(config["network"], str) or not config["network"].strip():
+        raise ValueError("network 必须是非空名称字符串，可与模型模块名不同")
     schemas = {
-        "trainer": {"epochs", "exp_path", "global_batch_size", "micro_batch_size", "samples_per_epoch", "clip_grad_norm", "keep_top_k"},
-        "runtime": {"device", "gpu_ids", "cpu_processes", "num_workers", "seed", "deterministic", "resume_path", "init_checkpoint", "log_interval", "tensorboard", "validation_batch_size", "cpu_threads"},
+        "trainer": {"epochs", "exp_path", "global_batch_size", "micro_batch_size", "validation_batch_size", "samples_per_epoch", "clip_grad_norm", "keep_top_k"},
+        "runtime": {"device", "gpu_ids", "cpu_processes", "num_workers", "seed", "deterministic", "resume_path", "init_checkpoint", "log_interval", "tensorboard", "cpu_threads"},
         "scheduler": {"type", "warmup_ratio", "min_lr", "factor", "patience", "threshold", "threshold_mode", "cooldown", "eps"},
     }
     for section, keys in schemas.items():
@@ -119,7 +161,7 @@ def load_training_config(path, model_class, dataset_class, loss_class, expected_
             raise ValueError(f"{section} 必须是映射")
     if not {"type", "lr"} <= set(config["optimizer"]):
         raise ValueError("optimizer 必须显式配置 type 和 lr")
-    for key in ("epochs", "global_batch_size", "micro_batch_size", "samples_per_epoch", "keep_top_k"):
+    for key in ("epochs", "global_batch_size", "micro_batch_size", "validation_batch_size", "samples_per_epoch", "keep_top_k"):
         if not isinstance(config["trainer"][key], int) or config["trainer"][key] < 1:
             raise ValueError(f"trainer.{key} 必须为正整数")
     if config["trainer"]["keep_top_k"] != 5:
@@ -135,7 +177,7 @@ def load_training_config(path, model_class, dataset_class, loss_class, expected_
         raise ValueError("完整续训与权重初始化不能同时配置")
     if runtime["device"] not in {"auto", "cpu", "cuda"}:
         raise ValueError("runtime.device 必须是 auto、cpu 或 cuda")
-    for key in ("cpu_processes", "validation_batch_size", "log_interval", "cpu_threads"):
+    for key in ("cpu_processes", "log_interval", "cpu_threads"):
         if not isinstance(runtime[key], int) or runtime[key] < 1:
             raise ValueError(f"runtime.{key} 必须为正整数")
     if not isinstance(runtime["num_workers"], int) or runtime["num_workers"] < 0:

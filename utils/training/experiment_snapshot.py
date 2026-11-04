@@ -17,6 +17,8 @@ from pathlib import Path
 import torch
 import yaml
 
+from utils.training.training_config import format_yaml_sections
+
 
 def _sha256(path):
     """按块计算文件 SHA256，避免一次读入大型索引或源码。"""
@@ -58,13 +60,26 @@ def create_experiment(config, entry_path=None, model_class=None, resume=False):
     base = Path(config["trainer"]["exp_path"]).expanduser()
     if not base.is_absolute() and entry_path is not None:
         base = Path(entry_path).resolve().parent / base
-    directory = Path(f"{base}_{datetime.now():%Y-%m-%d-%Hh%Mm}").resolve()
+    directory = Path(f"{base}_{datetime.now():%Y-%m-%d-%Hh%Mm%Ss}").resolve()
     directory.parent.mkdir(parents=True, exist_ok=True)
-    # exist_ok=False 保证同一分钟的重复启动不能覆盖已有实验。
+    # exist_ok=False 保证同一秒的重复启动不能覆盖已有实验。
     directory.mkdir(exist_ok=False)
     for name in ("checkpoints", "codes", "logs"):
         (directory / name).mkdir()
     return directory
+
+
+def report_queue_experiment(experiment_dir):
+    """向队列指定的外部事件文件报告实际实验目录，不增加实验内文件。"""
+    event_file = os.environ.get("CORE_DSE_QUEUE_EVENT_FILE")
+    if not event_file:
+        return
+    directory = Path(experiment_dir).resolve()
+    destination = Path(event_file).expanduser().resolve()
+    if destination.is_relative_to(directory):
+        raise ValueError("队列事件文件必须保存在实验目录外")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(destination, {"experiment_dir": str(directory)})
 
 
 def _local_module_file(module_name, source_root):
@@ -185,17 +200,6 @@ def _data_index_info(config):
             count = sum(1 for row in reader if row)
         indices[split] = {"path": str(path), "sha256": _sha256(path), "rows": count}
     return indices
-
-
-def format_yaml_sections(text):
-    """在 YAML 顶层配置大类之间保留一个空行。"""
-    lines = []
-    for line in text.splitlines():
-        if line and not line[0].isspace() and not line.startswith(("#", "---")) and ":" in line:
-            if lines and lines[-1].strip():
-                lines.append("")
-        lines.append(line)
-    return "\n".join(lines).rstrip() + "\n"
 
 
 def freeze_experiment(experiment_dir, config, entry_path, model_class, source_root):

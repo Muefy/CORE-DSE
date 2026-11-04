@@ -1,8 +1,10 @@
 # 按全部参考方向逐路提取：本文件包含该实验的完整参数。
-# 模型与任务名称由训练入口自动记录，不需要手动维护。
+# network 为自定义名称，task 由训练入口自动记录。
 
 exp_info: |  # 可自由填写的多行实验描述
   模型：SpatialNet_CORE；任务：doa_separation。
+
+network: SpatialNet_CORE  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
   stft_length: 512  # STFT 窗长及 FFT 点数
@@ -20,7 +22,7 @@ network_config:
 data_root: /path/to/offline_separation  # 数据集根目录，训练与验证路径在下方引用
 
 train_dataset:
-  data_path: ${data_root}/train/noisy  # 混合音频目录
+  data_path: ${data_root}/train/noisy  # mixture 音频目录
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
   sample_rate: 16000  # 音频采样率，单位 Hz
   length_in_seconds: 4  # 截取片段长度，单位秒
@@ -28,7 +30,7 @@ train_dataset:
   require_doa: true  # 逐 DOA 分离必须提供每个参考源的方向
 
 validation_dataset:
-  data_path: ${data_root}/valid/noisy  # 混合音频目录
+  data_path: ${data_root}/valid/noisy  # mixture 音频目录
   csv_path: ${data_root}/valid/valid.csv  # 对应索引 CSV 路径
   sample_rate: 16000  # 音频采样率，单位 Hz
   length_in_seconds: 4  # 截取片段长度，单位秒
@@ -45,11 +47,12 @@ loss:
   lamda_mag: 70  # 幅度谱损失权重
 
 trainer:
-  epochs: 250  # 完整训练轮数
-  exp_path: ../../EXP_Results/LibriSpeech/${network}  # 实验目录前缀，network 由入口实际模型自动填写
-  global_batch_size: 8  # 每次优化更新使用的混合条数
-  micro_batch_size: 2  # 每个进程一次前向使用的混合条数
-  samples_per_epoch: 10000  # 每轮无放回抽样条数
+  epochs: 250  # 完整训练 epoch 数
+  exp_path: ../../EXP_Results/LibriSpeech/${network}  # 实验目录前缀，引用上方自定义 network 名称
+  global_batch_size: 8  # global batch size，按每次更新使用的 mixture 数计
+  micro_batch_size: 2  # 每个进程每次前向的 micro-batch size
+  validation_batch_size: 4  # 每个进程的 validation batch size
+  samples_per_epoch: 10000  # 每个 epoch 无放回抽取的 mixture 数
   clip_grad_norm: 3.0  # 梯度范数裁剪上限
   keep_top_k: 5  # 各验证榜单保留数量，固定为 5
 
@@ -63,7 +66,7 @@ optimizer:
 
 scheduler:
   type: warmup_cosine  # 学习率调度：warmup_cosine 或 plateau
-  warmup_ratio: 0.1  # 预热占总优化更新步数的比例
+  warmup_ratio: 0.1  # warmup 占总 optimizer step 数的比例
   min_lr: 1.0e-06  # 最低学习率
 
 runtime:
@@ -73,9 +76,8 @@ runtime:
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 4  # 每个进程的数据读取 worker 数
   seed: 10  # 唯一根随机种子
-  deterministic: true  # 是否严格使用确定性算子
+  deterministic: false  # 是否严格使用确定性算子
   resume_path: null  # 完整续训实验目录；不续训时为 null
   init_checkpoint: null  # 新实验初始化权重，与 resume_path 互斥
-  log_interval: 20  # 进度显示的微批次间隔
-  tensorboard: false  # 是否保存 TensorBoard 曲线
-  validation_batch_size: 4  # 每个进程的验证微批量
+  log_interval: 20  # 进度显示的 micro-batch step 间隔
+  tensorboard: true  # 是否保存 TensorBoard 曲线

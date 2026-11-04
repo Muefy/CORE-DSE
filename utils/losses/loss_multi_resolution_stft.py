@@ -25,7 +25,7 @@ class MultiResolutionSTFTLoss(nn.Module):
         ])
 
     def forward(self, prediction, reference):
-        """对各分辨率逐条损失取平均后执行批次归约。"""
+        """对各分辨率逐条损失取平均后执行batch归约。"""
         values = torch.stack([loss(prediction, reference) for loss in self.stft_losses]).mean(0)
         if self.reduction == "none":
             return values

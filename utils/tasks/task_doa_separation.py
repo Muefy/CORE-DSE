@@ -4,10 +4,10 @@ from .task_base import TaskBase
 
 
 class DOASeparationTask(TaskBase):
-    """将每条混合的多次方向查询组合为固定配对的分离输出。"""
+    """将每条mixture的多次方向查询组合为固定配对的分离输出。"""
 
     def forward(self, batch):
-        """合并混合和源两个维度执行查询，随后恢复 [B,S,T]。"""
+        """合并mixture和源两个维度执行查询，随后恢复 [B,S,T]。"""
         directions = self._directions(batch)
         noisy = batch["noisy"]
         batch_size, source_count = batch["references"].shape[:2]

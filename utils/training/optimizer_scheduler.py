@@ -1,4 +1,4 @@
-"""根据真实优化更新次数配置优化器、预热余弦及 Plateau 调度。"""
+"""根据真实optimizer step 数配置优化器、预热余弦及 Plateau 调度。"""
 
 import math
 
@@ -18,7 +18,7 @@ class OptimizerScheduler:
     """按真实更新数管理学习率，并保存可恢复的调度定义与进度。"""
 
     def __init__(self, optimizer, settings, total_updates):
-        """根据总优化更新数初始化调度及首个更新的学习率。"""
+        """根据总optimizer step数初始化调度及首个更新的学习率。"""
         self.optimizer = optimizer
         self.settings = dict(settings)
         self.total_updates = int(total_updates)
@@ -47,7 +47,7 @@ class OptimizerScheduler:
             raise ValueError(f"不支持的学习率调度：{self.name}")
 
     def _apply_next_lr(self):
-        """设置下一次优化更新所用学习率，末次更新到达最低值。"""
+        """设置下一次optimizer step所用学习率，末次更新到达最低值。"""
         update = min(self.completed_updates + 1, self.total_updates)
         for group, peak in zip(self.optimizer.param_groups, self.base_lrs):
             if self.warmup_updates and update <= self.warmup_updates:

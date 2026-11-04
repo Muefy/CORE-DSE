@@ -1,0 +1,498 @@
+"""在固定 GPU 组内串行运行独立训练任务，保存调度状态并恢复未完成实验。"""
+
+import copy
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+import psutil
+import yaml
+from omegaconf import OmegaConf
+
+from utils.training.training_config import apply_config_overrides, format_yaml_sections
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_STATE_DIR = "../../EXP_Results/schedules/queue_training"
+
+
+def _timestamp():
+    """返回带本地时区的调度事件时间。"""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _absolute(path):
+    """相对项目根目录解析显式文件或输出目录。"""
+    path = Path(path).expanduser()
+    return (path if path.is_absolute() else PROJECT_ROOT / path).resolve()
+
+
+def _atomic_json(path, payload):
+    """在同目录原子保存调度状态，避免中断留下半份 JSON。"""
+    path = Path(path)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def _read_json(path):
+    """读取已完整发布的 JSON 文件。"""
+    with Path(path).open(encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+@contextmanager
+def _state_lock(state_dir):
+    """持有跨平台非阻塞文件锁，防止同一调度目录同时被使用。"""
+    path = Path(state_dir) / ".queue.lock"
+    with path.open("a+b") as stream:
+        stream.seek(0, os.SEEK_END)
+        if stream.tell() == 0:
+            stream.write(b"0")
+            stream.flush()
+        stream.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise RuntimeError(f"该调度目录已被其他进程锁定：{state_dir}") from error
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def _map_gpu_ids(gpu_ids):
+    """将父进程可见 GPU 的索引映射为子进程 CUDA_VISIBLE_DEVICES。"""
+    if not isinstance(gpu_ids, list) or not gpu_ids:
+        raise ValueError("gpu_ids 必须是非空 GPU 编号列表")
+    if any(type(index) is not int or index < 0 for index in gpu_ids):
+        raise ValueError("gpu_ids 只允许非负整数")
+    if len(set(gpu_ids)) != len(gpu_ids):
+        raise ValueError("同一 GPU 组不能重复指定设备")
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        return [str(index) for index in gpu_ids]
+    parent_devices = [item.strip() for item in visible.split(",") if item.strip()]
+    if not parent_devices or "-1" in parent_devices:
+        raise ValueError("父进程没有可见 CUDA 设备，无法运行 GPU 队列")
+    if max(gpu_ids) >= len(parent_devices):
+        raise ValueError(f"gpu_ids 超出父进程可见设备范围：{parent_devices}")
+    result = [parent_devices[index] for index in gpu_ids]
+    if len(set(result)) != len(result):
+        raise ValueError("父进程的可见设备映射导致 GPU 组重复")
+    return result
+
+
+def _gpu_configuration(configuration, count, resume_path=None):
+    """以调度 GPU 组覆盖运行设备，并保持其他配置原样。"""
+    result = copy.deepcopy(configuration)
+    runtime = result.setdefault("runtime", {})
+    if not isinstance(runtime, dict):
+        raise ValueError("runtime 必须是映射")
+    runtime["device"] = "cuda"
+    runtime["gpu_ids"] = list(range(count))
+    if resume_path is not None:
+        runtime["resume_path"] = str(resume_path)
+        runtime["init_checkpoint"] = None
+    return result
+
+
+def _prepare_jobs(options, gpu_count):
+    """独立合并每项任务的原始 YAML，保留引用并计算稳定定义校验值。"""
+    jobs = options.get("jobs")
+    if not isinstance(jobs, list) or not jobs:
+        raise ValueError("jobs 必须是非空任务列表")
+    prepared, names = [], set()
+    for job in jobs:
+        if not isinstance(job, dict) or set(job) - {"name", "entry", "config_path", "overrides", "replace_sections"}:
+            raise ValueError("任务只允许 name、entry、config_path、overrides 和 replace_sections")
+        if not {"name", "entry", "config_path"} <= set(job):
+            raise ValueError("每项任务必须提供 name、entry 和 config_path")
+        name = job["name"]
+        if not isinstance(name, str) or not name.strip() or name in names:
+            raise ValueError(f"任务 name 不能为空或重复：{name!r}")
+        names.add(name)
+        entry, config_path = _absolute(job["entry"]), _absolute(job["config_path"])
+        if not entry.is_file() or entry.suffix != ".py" or not entry.stem.isidentifier():
+            raise ValueError(f"entry 必须是可导入的 Python 入口文件：{entry}")
+        if not config_path.is_file():
+            raise FileNotFoundError(f"任务配置不存在：{config_path}")
+        raw = OmegaConf.load(config_path)
+        if not OmegaConf.is_dict(raw):
+            raise ValueError(f"配置必须是映射：{config_path}")
+        if "includes" in raw:
+            raise ValueError("调度只接受单文件完整 YAML，不支持 includes")
+        overrides, replacements = job.get("overrides", {}), job.get("replace_sections", {})
+        merged = apply_config_overrides(raw, overrides=overrides, replace_sections=replacements)
+        definition = OmegaConf.to_container(merged, resolve=False)
+        if not isinstance(definition, dict):
+            raise ValueError("覆盖后的任务配置必须是映射")
+        effective = OmegaConf.create(_gpu_configuration(definition, gpu_count))
+        # 只展开资源预检使用的节点，task 等入口元数据稍后由实际入口注入。
+        epochs = OmegaConf.select(effective, "trainer.epochs", default=None)
+        batch = OmegaConf.select(effective, "trainer.global_batch_size", default=None)
+        micro = OmegaConf.select(effective, "trainer.micro_batch_size", default=None)
+        if type(epochs) is not int or epochs < 1:
+            raise ValueError(f"任务 {name} 的 trainer.epochs 必须为正整数")
+        if type(batch) is not int or type(micro) is not int or min(batch, micro) < 1 or batch % (gpu_count * micro):
+            raise ValueError(f"任务 {name} 的 global_batch_size 必须能被 GPU 数 × micro_batch_size 整除")
+        fingerprint = {
+            "entry": str(entry), "entry_sha256": hashlib.sha256(entry.read_bytes()).hexdigest(),
+            "configuration": definition, "overrides": overrides, "replace_sections": replacements,
+        }
+        digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        prepared.append({
+            "name": name, "entry": str(entry), "config_path": str(config_path),
+            "definition_hash": digest, "configuration": _gpu_configuration(definition, gpu_count),
+            "target_epochs": epochs,
+        })
+    return prepared
+
+
+def _process_identity(process):
+    """记录 PID 与创建时间，避免把复用 PID 当作原训练进程。"""
+    return {"pid": process.pid, "create_time": process.create_time()}
+
+
+def _same_process(identity):
+    """仅在 PID、创建时间及存活状态均吻合时返回进程对象。"""
+    try:
+        process = psutil.Process(int(identity["pid"]))
+        if abs(process.create_time() - float(identity["create_time"])) > 0.001:
+            return None
+        if not process.is_running() or process.status() == psutil.STATUS_ZOMBIE:
+            return None
+        return process
+    except psutil.AccessDenied as error:
+        raise RuntimeError(f"无法核验训练进程身份，拒绝将其视为已退出：{identity}") from error
+    except (KeyError, TypeError, ValueError, psutil.NoSuchProcess, psutil.ZombieProcess):
+        return None
+
+
+def _collect_processes(identity, known):
+    """持续记录当前训练根进程及其子孙进程的精确身份。"""
+    root = _same_process(identity)
+    if root is not None:
+        try:
+            descendants = root.children(recursive=True)
+        except psutil.Error:
+            descendants = []
+        for process in [root, *descendants]:
+            try:
+                details = _process_identity(process)
+                known[(details["pid"], details["create_time"])] = details
+            except psutil.Error:
+                continue
+    return [details for details in known.values() if _same_process(details) is not None]
+
+
+def _control_processes_only(identities):
+    """识别仅剩的 multiprocessing 控制进程，避免父任务结束后继续占用队列。"""
+    for identity in identities:
+        process = _same_process(identity)
+        if process is None:
+            continue
+        try:
+            command = " ".join(process.cmdline())
+        except psutil.Error:
+            return False
+        if not any(marker in command for marker in (
+            "from multiprocessing.resource_tracker import main",
+            "from multiprocessing.forkserver import main",
+        )):
+            return False
+    return bool(identities)
+
+
+def _terminate_processes(identities):
+    """只终止本次尝试已确认身份的训练进程树，不触及其他进程。"""
+    targets = {}
+    for identity in identities:
+        process = _same_process(identity)
+        if process is not None:
+            targets[(process.pid, process.create_time())] = process
+            try:
+                for child in process.children(recursive=True):
+                    targets[(child.pid, child.create_time())] = child
+            except psutil.Error:
+                continue
+    for process in targets.values():
+        try:
+            process.terminate()
+        except psutil.Error:
+            continue
+    _, alive = psutil.wait_procs(list(targets.values()), timeout=3)
+    for process in alive:
+        try:
+            if _same_process(_process_identity(process)) is not None:
+                process.kill()
+        except psutil.Error:
+            continue
+    _, remaining = psutil.wait_procs(alive, timeout=3)
+    if remaining:
+        raise RuntimeError(f"本次训练进程树尚未退出：{[process.pid for process in remaining]}")
+
+
+def _event_directory(path):
+    """读取训练进程报告的实验目录，忽略尚未完整发布的事件。"""
+    try:
+        event = _read_json(path)
+        location = event.get("experiment_dir")
+        return str(Path(location).expanduser().resolve()) if location else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _recover_event(record):
+    """从最后一次尝试的外部事件补回尚未来得及写入状态的实验路径。"""
+    for attempt in reversed(record.get("attempts", [])):
+        directory = _event_directory(attempt["event_file"])
+        if directory:
+            record["experiment_dir"] = directory
+            return directory
+    return record.get("experiment_dir")
+
+
+def _attempt_configuration(job, record, gpu_count):
+    """有完整断点时使用原配置和冻结入口，否则重新运行原任务定义。"""
+    experiment = _recover_event(record)
+    explicit_resume = OmegaConf.select(
+        OmegaConf.create(job["configuration"]), "runtime.resume_path", default=None
+    )
+    if experiment is None and explicit_resume:
+        experiment = str(_absolute(explicit_resume))
+    if experiment and (Path(experiment) / "checkpoints" / "progress.tar").is_file():
+        directory = Path(experiment).resolve()
+        info = _read_json(directory / "codes" / "experiment_info.json")
+        entry = (directory / "codes" / info["entry"]).resolve()
+        if not entry.is_relative_to(directory / "codes") or not entry.is_file():
+            raise ValueError(f"冻结入口不存在或越界：{entry}")
+        configuration = yaml.safe_load((directory / "config.yaml").read_text(encoding="utf-8"))
+        configuration = _gpu_configuration(configuration, gpu_count, directory)
+        return str(entry), configuration, int(configuration["trainer"]["epochs"]), "resume", str(directory)
+    if explicit_resume:
+        raise FileNotFoundError(f"显式续训实验没有完整断点：{explicit_resume}")
+    return job["entry"], copy.deepcopy(job["configuration"]), job["target_epochs"], "new", None
+
+
+def _check_previous_processes(state):
+    """拒绝接管仍在运行的旧训练，避免同一任务被重复启动。"""
+    for name, record in state.get("jobs", {}).items():
+        identities = list(record.get("processes", []))
+        if record.get("pid") is not None:
+            identities.append({"pid": record["pid"], "create_time": record.get("create_time")})
+        living = [identity["pid"] for identity in identities if _same_process(identity) is not None]
+        if living:
+            raise RuntimeError(f"任务 {name} 的旧训练进程仍存活，拒绝重复启动：{sorted(set(living))}")
+
+
+def _initialize_state(path, jobs, gpu_ids):
+    """校验已有任务定义并为新任务建立可恢复状态。"""
+    state = _read_json(path) if path.is_file() else {"version": 1, "jobs": {}, "created_at": _timestamp()}
+    if state.get("version") != 1 or not isinstance(state.get("jobs"), dict):
+        raise ValueError(f"无法识别队列状态格式：{path}")
+    _check_previous_processes(state)
+    for job in jobs:
+        old = state["jobs"].get(job["name"])
+        if old is not None and old.get("definition_hash") != job["definition_hash"]:
+            raise ValueError(f"任务 {job['name']} 的定义已改变，请使用新的 name 或 state_dir")
+        if old is None:
+            state["jobs"][job["name"]] = {
+                "definition_hash": job["definition_hash"], "entry": job["entry"],
+                "config_path": job["config_path"], "status": "pending", "pid": None,
+                "create_time": None, "processes": [], "experiment_dir": None,
+                "attempts": [], "last_error": None,
+            }
+    state["gpu_ids"] = gpu_ids
+    state["updated_at"] = _timestamp()
+    return state
+
+
+def _run_attempt(job, state, state_path, state_dir, devices, poll_interval):
+    """运行一个隔离尝试，确认进程树结束和完整训练完成后再返回。"""
+    record = state["jobs"][job["name"]]
+    entry, configuration, target_epochs, mode, previous_experiment = _attempt_configuration(job, record, len(devices))
+    job_folder = hashlib.sha256(job["name"].encode("utf-8")).hexdigest()[:16]
+    attempt_number = len(record["attempts"]) + 1
+    attempt_dir = state_dir / "attempts" / job_folder / f"{attempt_number:03d}"
+    while attempt_dir.exists():
+        attempt_number += 1
+        attempt_dir = state_dir / "attempts" / job_folder / f"{attempt_number:03d}"
+    attempt_dir.mkdir(parents=True, exist_ok=False)
+    config_path, event_path = attempt_dir / "config.yaml", attempt_dir / "event.json"
+    result_path, spec_path = attempt_dir / "result.json", attempt_dir / "spec.json"
+    config_path.write_text(
+        format_yaml_sections(yaml.safe_dump(configuration, allow_unicode=True, sort_keys=False)),
+        encoding="utf-8",
+    )
+    spec = {
+        "entry": entry, "config_path": str(config_path), "event_file": str(event_path),
+        "result_file": str(result_path), "target_epochs": target_epochs,
+        "experiment_dir": previous_experiment,
+    }
+    _atomic_json(spec_path, spec)
+    attempt = {
+        "number": attempt_number, "mode": mode, "started_at": _timestamp(),
+        "event_file": str(event_path), "directory": str(attempt_dir), "status": "running",
+    }
+    record["attempts"].append(attempt)
+    record.update(status="running", last_error=None, pid=None, create_time=None, processes=[])
+    _atomic_json(state_path, state)
+    environment = os.environ.copy()
+    environment["CUDA_VISIBLE_DEVICES"] = ",".join(devices)
+    environment["CORE_DSE_QUEUE_EVENT_FILE"] = str(event_path)
+    environment["PYTHONIOENCODING"] = "utf-8"
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    process, known = None, {}
+    try:
+        with (attempt_dir / "worker.log").open("w", encoding="utf-8", newline="\n") as log:
+            process = subprocess.Popen(
+                [sys.executable, str(Path(__file__).with_name("training_queue_worker.py")), str(spec_path)],
+                cwd=Path(entry).parent, env=environment, stdout=log, stderr=subprocess.STDOUT,
+                close_fds=True, start_new_session=os.name != "nt",
+            )
+            try:
+                identity = _process_identity(psutil.Process(process.pid))
+                record.update(identity)
+                known[(identity["pid"], identity["create_time"])] = identity
+            except psutil.NoSuchProcess:
+                identity = {"pid": process.pid, "create_time": None}
+            while True:
+                record["processes"] = _collect_processes(identity, known)
+                reported = _event_directory(event_path)
+                if reported:
+                    record["experiment_dir"] = reported
+                state["updated_at"] = _timestamp()
+                _atomic_json(state_path, state)
+                return_code = process.poll()
+                if return_code is not None and return_code != 0 and record["processes"]:
+                    _terminate_processes(record["processes"])
+                    record["processes"] = []
+                if return_code is not None and _control_processes_only(record["processes"]):
+                    _terminate_processes(record["processes"])
+                    record["processes"] = []
+                if return_code is not None and not record["processes"]:
+                    break
+                time.sleep(poll_interval)
+        result = _read_json(result_path) if result_path.is_file() else {}
+        if return_code != 0 or not result.get("ok"):
+            raise RuntimeError(result.get("error") or f"训练进程退出码={return_code}，请查看 {attempt_dir / 'worker.log'}")
+        record["experiment_dir"] = result["experiment_dir"]
+        record["status"] = attempt["status"] = "completed"
+        attempt.update(epoch=result["epoch"], target_epochs=result["target_epochs"])
+    except BaseException as error:
+        identities = list(known.values())
+        if process is not None and process.poll() is None and not identities:
+            try:
+                identities.append(_process_identity(psutil.Process(process.pid)))
+            except psutil.Error:
+                pass
+        _terminate_processes(identities)
+        record["experiment_dir"] = _event_directory(event_path) or record.get("experiment_dir")
+        record["status"] = attempt["status"] = "cancelled" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "failed"
+        record["last_error"] = f"{type(error).__name__}: {error}"
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            raise
+    finally:
+        attempt["finished_at"] = _timestamp()
+        remaining = [details for details in known.values() if _same_process(details) is not None]
+        record["processes"] = remaining
+        if not remaining:
+            record.update(pid=None, create_time=None)
+        state["updated_at"] = _timestamp()
+        _atomic_json(state_path, state)
+    return record["status"] == "completed"
+
+
+def run_training_queue(args):
+    """校验固定 GPU 组后串行调度任务，完成项跳过，失败或中断停止队列。"""
+    if not isinstance(args, dict):
+        raise TypeError("调度输入必须是 args 字典")
+    unknown = set(args) - {"gpu_ids", "state_dir", "jobs", "dry_run", "poll_interval"}
+    if unknown:
+        raise ValueError(f"未知调度参数：{sorted(unknown)}")
+    devices = _map_gpu_ids(args.get("gpu_ids"))
+    prepared = _prepare_jobs(args, len(devices))
+    state_dir = _absolute(args.get("state_dir", DEFAULT_STATE_DIR))
+    dry_run = args.get("dry_run", True)
+    if not isinstance(dry_run, bool):
+        raise ValueError("dry_run 必须是布尔值")
+    interval = float(args.get("poll_interval", 0.5))
+    if not 0 < interval <= 60:
+        raise ValueError("poll_interval 必须位于 (0,60]")
+    state_path = state_dir / "state.json"
+    if dry_run:
+        state = _initialize_state(state_path, prepared, args["gpu_ids"])
+        state["dry_run"] = True
+        state["visible_devices"] = devices
+        print(f"dry_run：GPU组={args['gpu_ids']}，子进程可见设备={devices}，任务数={len(prepared)}")
+        for job in prepared:
+            print(f"  {job['name']}: {job['entry']} | {job['config_path']}")
+        return state
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with _state_lock(state_dir):
+        state = _initialize_state(state_path, prepared, args["gpu_ids"])
+        state["status"] = "running"
+        _atomic_json(state_path, state)
+        old_term = None
+        if threading.current_thread() is threading.main_thread():
+            old_term = signal.getsignal(signal.SIGTERM)
+            def interrupted(signum, frame):
+                """将终止信号转换为可清理本次进程树的中断。"""
+                raise KeyboardInterrupt("队列收到终止信号")
+            signal.signal(signal.SIGTERM, interrupted)
+        try:
+            for job in prepared:
+                if state["jobs"][job["name"]]["status"] == "completed":
+                    print(f"跳过已完成任务：{job['name']}")
+                    continue
+                print(f"启动任务：{job['name']}，GPU组={args['gpu_ids']}")
+                try:
+                    succeeded = _run_attempt(job, state, state_path, state_dir, devices, interval)
+                except Exception as error:
+                    record = state["jobs"][job["name"]]
+                    record.update(status="failed", last_error=f"{type(error).__name__}: {error}")
+                    succeeded = False
+                if not succeeded:
+                    state["status"] = "failed"
+                    print(f"任务失败，停止本队列：{job['name']}；{state['jobs'][job['name']]['last_error']}")
+                    break
+            else:
+                state["status"] = "completed"
+        except (KeyboardInterrupt, SystemExit):
+            state["status"] = "cancelled"
+            raise
+        finally:
+            if old_term is not None:
+                signal.signal(signal.SIGTERM, old_term)
+            state["updated_at"] = _timestamp()
+            _atomic_json(state_path, state)
+        return state

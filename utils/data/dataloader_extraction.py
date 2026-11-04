@@ -1,4 +1,4 @@
-"""读取二维或三维离线目标提取数据，并对混合与参考执行同步裁剪。"""
+"""读取二维或三维离线目标提取数据，并对mixture与参考执行同步裁剪。"""
 
 import ast
 import csv
@@ -169,14 +169,14 @@ class OfflineWaveDataset(Dataset):
         self.set_epoch(state["epoch"])
 
     def _read_aligned(self, sample):
-        """检查采样率及长度后，对混合与全部参考使用相同起点读取。"""
+        """检查采样率及长度后，对mixture与全部参考使用相同起点读取。"""
         paths = [sample["noisy_path"], *sample["reference_paths"]]
         infos = [sf.info(str(path)) for path in paths]
         if any(info.samplerate != self.sample_rate for info in infos):
             raise ValueError(f"样本 {sample['uid']} 采样率不等于 {self.sample_rate}")
         if infos[0].channels != self.num_channels:
             raise ValueError(
-                f"样本 {sample['uid']} 混合通道数为 {infos[0].channels}，预期 {self.num_channels}"
+                f"样本 {sample['uid']} mixture通道数为 {infos[0].channels}，预期 {self.num_channels}"
             )
         if infos[0].frames <= 0 or any(info.frames != infos[0].frames for info in infos):
             raise ValueError(f"样本 {sample['uid']} 的配对波形为空或长度不一致")
@@ -203,7 +203,7 @@ class OfflineWaveDataset(Dataset):
         return noisy, torch.from_numpy(np.ascontiguousarray(references)), length
 
     def __getitem__(self, index):
-        """返回标准化的混合、参考、有效长度和可选目标方向。"""
+        """返回标准化的mixture、参考、有效长度和可选目标方向。"""
         sample = self.samples[index]
         noisy, references, length = self._read_aligned(sample)
         result = {

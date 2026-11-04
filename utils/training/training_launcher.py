@@ -48,7 +48,7 @@ def training_process(rank, config, world_size, port):
 
 
 def launch_training(worker, config):
-    """校验设备与全局 batch 后，启动入口中显式定义的训练组装流程。"""
+    """校验设备与global batch size 后，启动入口中显式定义的训练组装流程。"""
     if not callable(worker):
         raise TypeError("worker 必须是模块顶层定义的可调用训练函数")
     runtime = config["runtime"]
@@ -60,7 +60,7 @@ def launch_training(worker, config):
     world_size = len(gpu_ids) if use_cuda else runtime["cpu_processes"]
     trainer = config["trainer"]
     if trainer["global_batch_size"] % (world_size * trainer["micro_batch_size"]):
-        raise ValueError("全局 batch 必须能被进程数与每卡微批量的乘积整除")
+        raise ValueError("global batch size 必须能被进程数与per-rank micro-batch size的乘积整除")
     os.environ["PYTHONHASHSEED"] = str(runtime["seed"])
     if world_size > 1:
         return mp.spawn(worker, args=(config, world_size, _free_port()), nprocs=world_size, join=True)

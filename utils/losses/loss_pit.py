@@ -7,12 +7,12 @@ from torch import nn
 
 
 def match_sources(prediction, reference, loss_function):
-    """为单条混合的 [S,T] 波形寻找平均损失最小的源排列。"""
+    """为单条mixture的 [S,T] 波形寻找平均损失最小的源排列。"""
     if prediction.shape != reference.shape or prediction.ndim != 2:
         raise ValueError("PIT 的单条预测和参考必须均为 [S,T] 且形状一致")
     source_count = reference.shape[0]
     if not 1 <= source_count <= 5:
-        raise ValueError("首版 PIT 支持每条混合 1～5 个已知监督源")
+        raise ValueError("首版 PIT 支持每条mixture 1～5 个已知监督源")
     costs = torch.stack([
         torch.stack([
             loss_function(prediction[p:p + 1], reference[r:r + 1]).mean()
@@ -32,10 +32,10 @@ def match_sources(prediction, reference, loss_function):
 
 
 class PITLoss(nn.Module):
-    """将标量单路损失包装为批次级排列不变分离损失。"""
+    """将标量单路损失包装为batch级排列不变分离损失。"""
 
     def __init__(self, loss_function, reduction="mean"):
-        """指定参与排列匹配的损失及批次归约方式。"""
+        """指定参与排列匹配的损失及batch归约方式。"""
         super().__init__()
         if reduction not in {"none", "mean", "sum"}:
             raise ValueError("reduction 必须为 none、mean 或 sum")

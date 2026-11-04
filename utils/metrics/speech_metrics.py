@@ -1,4 +1,4 @@
-"""逐混合计算 PESQ 与 SI-SDR，固定参考资格并记录指标失败上下文。"""
+"""逐mixture计算 PESQ 与 SI-SDR，固定参考资格并记录指标失败上下文。"""
 
 import hashlib
 
@@ -9,7 +9,7 @@ from utils.losses.loss_si_sdr import si_sdr_score
 
 
 class SpeechMetrics:
-    """在同一预测与参考配对上计算指标，并按源平均为混合级记录。"""
+    """在同一预测与参考配对上计算指标，并按源平均为mixture级记录。"""
 
     def __init__(self, sample_rate=16000, zero_mean=True):
         """配置采样率与 SI-SDR 去均值选项，并初始化参考资格缓存。"""
@@ -48,7 +48,7 @@ class SpeechMetrics:
         return self._reference_cache[key]
 
     def reference_eligible(self, references, length):
-        """返回单条混合的全部有效参考能否参与 PESQ 榜单。"""
+        """返回单条mixture的全部有效参考能否参与 PESQ 榜单。"""
         if isinstance(references, torch.Tensor):
             references = references.detach().cpu().numpy()
         references = np.asarray(references)
@@ -57,18 +57,18 @@ class SpeechMetrics:
         return all(self._reference_status(waveform[:int(length)])[0] for waveform in references)
 
     def evaluate(self, prediction, batch):
-        """按有效长度逐源计算指标，返回不会混用有效分母的混合级记录。"""
+        """按有效长度逐源计算指标，返回不会混用有效分母的mixture级记录。"""
         reference = batch["references"]
         if prediction.shape != reference.shape or prediction.ndim != 3:
             raise ValueError("指标输入必须为已对齐、形状一致的 [B,S,T] 波形")
         if int(batch["sample_rate"]) != self.sample_rate:
-            raise ValueError("指标配置采样率与当前批次不一致")
+            raise ValueError("指标配置采样率与当前batch不一致")
         prediction = prediction.detach().cpu()
         reference = reference.detach().cpu()
         lengths = batch["lengths"]
         lengths = lengths.detach().cpu().tolist() if isinstance(lengths, torch.Tensor) else list(lengths)
         if len(lengths) != prediction.shape[0]:
-            raise ValueError("指标有效长度数量与批次大小不符")
+            raise ValueError("指标有效长度数量与batch大小不符")
         results = []
         for index, length in enumerate(lengths):
             if int(length) != length or not 0 < int(length) <= prediction.shape[-1]:
