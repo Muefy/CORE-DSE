@@ -11,6 +11,7 @@ def _segment(record, start, frames):
         "path": str(record["path"]), "relative_path": str(record["relative_path"]),
         "start": int(start), "frames": int(frames), "file_frames": int(record["frames"]),
         "sample_rate": int(record["sample_rate"]), "channels": int(record["channels"]),
+        "size_bytes": int(record["size_bytes"]), "mtime_ns": int(record["mtime_ns"]),
     }
 
 

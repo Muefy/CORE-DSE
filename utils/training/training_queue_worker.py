@@ -18,14 +18,23 @@ def _publish_result(path, result):
         json.dump(result, stream, ensure_ascii=False, indent=2)
         stream.flush()
         os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            os.replace(temporary, path)
+            break
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
 
 
-def _wait_for_children():
+def _wait_for_children(timeout_seconds=60):
     """训练入口返回后等待它创建的所有子进程退出，才允许下个任务启动。"""
     import psutil
 
     process = psutil.Process()
+    deadline = time.monotonic() + timeout_seconds
     while True:
         children = []
         for child in process.children(recursive=True):
@@ -43,6 +52,8 @@ def _wait_for_children():
                 continue
         if not children:
             return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("训练入口返回后子进程未在60秒内退出")
         time.sleep(0.1)
 
 
@@ -66,7 +77,7 @@ def _terminate_children():
 
 
 def run_worker(spec_path):
-    """读取内部协议并调用新入口或兼容旧冻结入口，完成后核对断点。"""
+    """读取内部协议并调用明确的训练入口，完成后核对完整断点。"""
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     result = {"ok": False, "experiment_dir": spec.get("experiment_dir"), "error": None}
     try:
@@ -84,14 +95,8 @@ def run_worker(spec_path):
         main = getattr(module, "main", None)
         if not callable(main):
             raise ValueError(f"训练入口没有可调用 main：{entry}")
-        signature = inspect.signature(main)
-        if "config_path" in signature.parameters:
-            main(config_path=spec["config_path"], overrides=None, replace_sections=None)
-        elif not signature.parameters and isinstance(getattr(module, "args", None), dict):
-            module.args["config_path"] = spec["config_path"]
-            main()
-        else:
-            raise ValueError("入口 main 需支持 config_path/overrides/replace_sections，或旧版无参 main 与 args")
+        inspect.signature(main).bind(config_path=spec["config_path"], overrides=None, replace_sections=None)
+        main(config_path=spec["config_path"], overrides=None, replace_sections=None)
         _wait_for_children()
         event_path = Path(spec["event_file"])
         if event_path.is_file():
@@ -99,11 +104,8 @@ def run_worker(spec_path):
             directory = Path(event["experiment_dir"]).resolve()
             if spec.get("experiment_dir") and directory != Path(spec["experiment_dir"]).resolve():
                 raise ValueError("续训入口报告的实验目录与已保存目录不一致")
-        elif spec.get("experiment_dir"):
-            # 旧冻结入口尚无事件协议，只能复用调度器已明确定位的原实验。
-            directory = Path(spec["experiment_dir"]).resolve()
         else:
-            raise ValueError("新训练入口没有报告实验目录，不能确认任务完成")
+            raise ValueError("训练入口没有报告实验目录，不能确认任务完成")
         import torch
         import yaml
 

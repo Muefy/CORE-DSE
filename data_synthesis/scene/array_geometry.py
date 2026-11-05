@@ -75,6 +75,63 @@ def validate_scene_inputs(config, speaker_count, array_positions):
         raise ValueError("俯仰角范围必须处于[-90,90]")
 
 
+def validate_scene_feasibility(config, speaker_count, array_positions):
+    """前置拒绝角距、阵列、墙距、高度及距离范围明显无解的配置。"""
+    validate_scene_inputs(config, speaker_count, array_positions)
+    angle = float(config["min_speaker_angle_deg"])
+    scenario = config["scenario"]
+    if speaker_count > 1:
+        if scenario in ("normal", "hard") and speaker_count * angle >= 360:
+            raise ValueError("说话人数与最小方位角间隔不相容")
+        if scenario == "hard" and (speaker_count - 1) * angle >= np.ptp(config["elevation_deg"]):
+            raise ValueError("Hard说话人数与独立俯仰角间隔不相容")
+        if scenario == "harder" and 1 + (speaker_count - 1) * math.cos(math.radians(angle)) < -1e-10:
+            raise ValueError("说话人数与球面最小角距不相容")
+    offsets = np.asarray(array_positions, dtype=np.float64)
+    wall = float(config["min_wall_distance"])
+    profiles = ([(name, value) for name, value in config["room_profiles"].items()
+                 if value["probability"] > 0] if scenario == "harder" else [("rectangular", config)])
+    for name, profile in profiles:
+        dimensions = np.asarray(profile["dimensions" if scenario == "harder" else "room_dimensions"])
+        smallest, largest = dimensions[:, 0], dimensions[:, 1]
+        surface = 2 * (smallest[0] * smallest[1] + smallest[0] * smallest[2] + smallest[1] * smallest[2])
+        minimum_rt60 = 0.163 * 343.0 / config["sound_speed"] * np.prod(smallest) / surface
+        if minimum_rt60 > profile["rt60"][1]:
+            raise ValueError(f"房型{name}的全部尺寸均不能满足RT60上界")
+        candidates = [largest]
+        if scenario == "harder":
+            candidates.append(largest[[1, 0, 2]])
+        possible = False
+        for room in candidates:
+            lower = wall - offsets.min(axis=0)
+            upper = room - wall - offsets.max(axis=0)
+            lower[2] = max(lower[2], config["array_height"][0])
+            upper[2] = min(upper[2], config["array_height"][1])
+            if scenario == "normal":
+                lower[2] = max(lower[2], wall)
+                upper[2] = min(upper[2], room[2] - wall)
+            if np.any(upper < lower):
+                continue
+            fixed = upper == lower
+            if np.any(fixed & ((lower + offsets.min(axis=0) <= 0)
+                               | (upper + offsets.max(axis=0) >= room))):
+                continue
+            farthest = np.maximum(np.abs(wall - upper), np.abs(room - wall - lower))
+            nearest = np.maximum.reduce([wall - upper, lower - (room - wall), np.zeros(3)])
+            if scenario == "normal":
+                farthest, nearest = farthest[:2], nearest[:2]
+            ranges = [config["speaker_distance"]]
+            if config["diffuse_probability"] < 1:
+                ranges.append(config["noise_distance"])
+            if any(bounds[0] > np.linalg.norm(farthest) or bounds[1] < np.linalg.norm(nearest)
+                   for bounds in ranges):
+                continue
+            possible = True
+            break
+        if not possible:
+            raise ValueError(f"房型{name}的阵列、墙距、高度或声源距离范围明显无解")
+
+
 def sample_room_parameters(config, rng, profile=None):
     """采样房间尺寸和可实现的请求RT60，保留默认的旧Sabine下界。"""
     settings = config if profile is None else profile

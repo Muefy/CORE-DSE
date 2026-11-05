@@ -8,6 +8,8 @@ import re
 import uuid
 from pathlib import Path
 
+from utils.training.atomic_io import replace_file, read_json
+
 import torch
 
 
@@ -27,7 +29,7 @@ def _atomic_torch_save(payload, destination):
             torch.save(payload, stream)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, destination)
+        replace_file(temporary, destination)
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -43,7 +45,7 @@ def _atomic_json_save(payload, destination):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, destination)
+        replace_file(temporary, destination)
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -212,8 +214,7 @@ def resolve_checkpoint(experiment_dir, metric="loss", rank=1):
     if progress_path.is_file():
         rankings = torch.load(progress_path, map_location="cpu", weights_only=False)["rankings"]
     else:
-        with (directory / "rankings.json").open(encoding="utf-8") as stream:
-            rankings = json.load(stream)
+        rankings = read_json(directory / "rankings.json")
     entries = rankings[metric]
     if len(entries) < rank:
         raise ValueError(f"{metric} 榜只有 {len(entries)} 项，无法读取第 {rank} 名")
@@ -224,14 +225,12 @@ def resolve_checkpoint(experiment_dir, metric="loss", rank=1):
 
 
 def load_model_weights(path, map_location="cpu"):
-    """从新旧 model 载荷或原始 state_dict 中读取模型参数。"""
+    """从 model 载荷或原始参数字典读取权重，不翻译历史字段和参数键。"""
     checkpoint = torch.load(Path(path), map_location=map_location, weights_only=False)
     if not isinstance(checkpoint, dict):
         raise ValueError(f"权重文件必须包含字典：{path}")
     if "model" in checkpoint:
         return checkpoint["model"]
-    if "state_dict" in checkpoint:
-        return checkpoint["state_dict"]
     if checkpoint and all(isinstance(value, torch.Tensor) for value in checkpoint.values()):
         return checkpoint
     raise ValueError(f"无法识别模型权重字段：{path}")

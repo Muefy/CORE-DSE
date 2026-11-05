@@ -1,9 +1,11 @@
-"""冻结实际合成入口和本地依赖，记录最终参数、源码校验值与软件环境。"""
+"""冻结合成代码与实际参数，校验完整快照后提供独立复现入口。"""
 
 import ast
 import hashlib
 import importlib.metadata
 import io
+import inspect
+import json
 import platform
 import pprint
 import shutil
@@ -24,6 +26,53 @@ def file_sha256(path):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def verify_snapshot(code_root, expected_entry=None):
+    """校验快照入口、完整代码清单、路径范围及每个文件的SHA256。"""
+    code_root = Path(code_root).resolve()
+    info_path = code_root.parent / "generation_info.json"
+    with info_path.open("r", encoding="utf-8") as stream:
+        information = json.load(stream)
+    hashes, entry = information.get("code_sha256"), information.get("entry")
+    if not isinstance(hashes, dict) or not hashes or not isinstance(entry, str):
+        raise ValueError("快照缺少非空完整code_sha256或有效入口")
+    entry_path = Path(entry)
+    if (entry_path.is_absolute() or ".." in entry_path.parts
+            or len(entry_path.parts) != 2 or entry_path.parts[0] != "data_synthesis"
+            or entry_path.name not in ("generate_normal.py", "generate_hard.py", "generate_harder.py")):
+        raise ValueError("快照入口路径不在允许的合成入口范围")
+    if expected_entry is not None and entry != str(expected_entry).replace("\\", "/"):
+        raise ValueError("实际复现入口与快照记录不一致")
+    actual = {path.relative_to(code_root).as_posix() for path in code_root.rglob("*.py")}
+    required = actual | {"requirements.txt"}
+    if set(hashes) != required or entry not in hashes or "reproduce.py" not in hashes:
+        raise ValueError("快照代码清单不完整或含未登记的Python代码")
+    for relative, expected in hashes.items():
+        path = Path(relative)
+        if path.is_absolute() or ".." in path.parts or path.as_posix() != relative:
+            raise ValueError(f"快照校验路径不规范：{relative}")
+        resolved = (code_root / path).resolve()
+        if not resolved.is_relative_to(code_root) or not resolved.is_file():
+            raise ValueError(f"快照文件缺失或超出代码目录：{relative}")
+        if (not isinstance(expected, str) or len(expected) != 64
+                or any(char not in "0123456789abcdef" for char in expected)):
+            raise ValueError(f"快照校验值无效：{relative}")
+        if file_sha256(resolved) != expected:
+            raise ValueError(f"快照源码校验失败：{relative}")
+    return information
+
+
+def verify_entry_snapshot(entry_path):
+    """从冻结入口直接调用main时，在准备音频之前复核其所属快照。"""
+    entry_path = Path(entry_path).resolve()
+    code_root = entry_path.parents[1]
+    if code_root.name == "codes":
+        verify_snapshot(code_root, entry_path.relative_to(code_root).as_posix())
+        for name, module in list(sys.modules.items()):
+            if name.startswith("data_synthesis.") and getattr(module, "__file__", None):
+                if not Path(module.__file__).resolve().is_relative_to(code_root):
+                    raise RuntimeError("冻结入口所在进程混入其他合成代码，请使用独立进程")
 
 
 def environment_information():
@@ -107,28 +156,44 @@ def create_snapshot(root, entry_path, run_args):
     """复制精确源码并生成携带实际 args 的复现入口，保持原入口内容不变。"""
     root, entry_path = Path(root), Path(entry_path).resolve()
     project_root = entry_path.parents[1]
-    codes = root / "codes"
-    codes.mkdir()
+    code_root = root / "codes"
+    code_root.mkdir()
     hashes = {}
     for code_file in _local_code_files(entry_path, project_root):
         relative = code_file.relative_to(project_root)
-        target = codes / relative
+        target = code_root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(code_file, target)
         hashes[relative.as_posix()] = file_sha256(target)
     module = ".".join(entry_path.relative_to(project_root).with_suffix("").parts)
     # 完整参数留在 Python args 中，复现无需额外配置文件。
     rendered = _render_args(json_value(run_args), _parameter_comments(entry_path))
+    # 校验器只依赖标准库，在导入任何冻结模块前执行；驱动自身也纳入清单。
     driver = (
-        '"""使用冻结源码和本次实际参数复现合成，运行前将 save_root 改为新目录。"""\n\n'
-        f"from {module} import main\n\n"
-        f"args = {rendered}  # 本次实际参数；外部数据保持可用，save_root 必须指定新目录。\n\n"
-        'if __name__ == "__main__":\n    main(run_args=args)\n'
+        '"""校验冻结代码并复现合成；直接运行输出到原数据集同级的_reproduced新目录。"""\n\n'
+        'import copy\nimport hashlib\nimport json\nimport os\nimport sys\nfrom pathlib import Path\n\n\n'
+        + inspect.getsource(file_sha256) + '\n\n' + inspect.getsource(verify_snapshot)
+        + f"\n\nargs = {rendered}  # 原始完整参数；冻结源码不可编辑，另设输出可在外部脚本传run_args。\n\n\n"
+        + 'def main(run_args=None):\n'
+        + '    """先检查完整快照，再使用owned上下文或新目录启动实际合成。"""\n'
+        + '    code_root = Path(__file__).resolve().parent\n'
+        + f'    verify_snapshot(code_root, {entry_path.relative_to(project_root).as_posix()!r})\n'
+        + '    for name, module in list(sys.modules.items()):\n'
+        + '        if name.startswith("data_synthesis.") and getattr(module, "__file__", None):\n'
+        + '            if not Path(module.__file__).resolve().is_relative_to(code_root):\n'
+        + '                raise RuntimeError("当前进程已导入其他合成代码，请在独立进程运行冻结入口")\n'
+        + '    sys.path.insert(0, str(code_root))\n'
+        + f'    from {module} import main as generate\n'
+        + '    effective = copy.deepcopy(args if run_args is None else run_args)\n'
+        + '    if run_args is None and not os.environ.get("CORE_DSE_PREPARED_ROOT"):\n'
+        + '        effective["save_root"] = str(code_root.parent) + "_reproduced"\n'
+        + '    return generate(run_args=effective)\n\n\n'
+        + 'if __name__ == "__main__":\n    main()\n'
     )
-    (codes / "reproduce.py").write_text(driver, encoding="utf-8")
+    (code_root / "reproduce.py").write_text(driver, encoding="utf-8")
     environment = environment_information()
     requirements = [f"{name}=={version}" for name, version in environment["packages"].items() if version]
-    (codes / "requirements.txt").write_text("\n".join(requirements) + "\n", encoding="utf-8")
-    hashes["reproduce.py"] = file_sha256(codes / "reproduce.py")
-    hashes["requirements.txt"] = file_sha256(codes / "requirements.txt")
+    (code_root / "requirements.txt").write_text("\n".join(requirements) + "\n", encoding="utf-8")
+    hashes["reproduce.py"] = file_sha256(code_root / "reproduce.py")
+    hashes["requirements.txt"] = file_sha256(code_root / "requirements.txt")
     return {"entry": entry_path.relative_to(project_root).as_posix(), "code_sha256": hashes, "environment": environment}

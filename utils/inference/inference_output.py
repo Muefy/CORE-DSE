@@ -1,75 +1,119 @@
-"""保存规范的逐目标预测索引，并校验目标数量、排列和音频声明。"""
+"""原子发布不可重排的原始预测清单，严格校验输出槽位及实际 PCM16 音频。"""
 
 import csv
 import json
+import os
+import time
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
+import soundfile as sf
 
-PREDICTION_FIELDS = ("uid", "target_index", "prediction_target_index", "target_count", "mixture_path", "reference_path", "prediction_path", "sample_rate", "num_samples", "doa", "permutation", "matching")
+from utils.inference.inference_data import waveform_sha256
+
+
+PREDICTION_FIELDS = ("sample_id", "prediction_index", "prediction_count", "mixture_path",
+                     "prediction_path", "sample_rate", "num_samples", "waveform_sha256",
+                     "output_peak", "clipped_samples")
+
+
+def _replace(temporary, path):
+    """在 Windows 读者短暂持锁时重试原子替换，仍不暴露部分文件。"""
+    for attempt in range(51):
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError:
+            if attempt == 50:
+                raise
+            time.sleep(0.02)
 
 
 def write_json(path, payload):
-    """原子发布运行或进程记录，避免读取到半份 JSON。"""
+    """完成同目录写入和同步后原子发布严格 JSON。"""
     path = Path(path)
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    temporary.replace(path)
+    with temporary.open("w", encoding="utf-8", newline="\n") as stream:
+        json.dump(payload, stream, ensure_ascii=False, indent=2, allow_nan=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _replace(temporary, path)
 
 
 def write_csv(path, rows, fields):
-    """使用明确列序写入 UTF-8 CSV，保留逐源错误诊断。"""
-    with Path(path).open("w", encoding="utf-8-sig", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+    """使用固定列序原子发布 CSV，不暴露半份清单。"""
+    path = Path(path)
+    temporary = path.with_name(path.name + ".tmp")
+    with temporary.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="raise")
         writer.writeheader()
         writer.writerows(rows)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _replace(temporary, path)
 
 
-def read_predictions(path):
-    """读取逐目标预测索引，拒绝重复目标、不完整排列及互相矛盾的声明。"""
+def validate_predictions(rows, samples=None, base=None):
+    """验证槽位完整性、声明一致性和每个落盘波形的内容身份。"""
+    if not rows:
+        raise ValueError("原始预测清单不能为空")
+    grouped = defaultdict(list)
+    for raw in rows:
+        if set(raw) != set(PREDICTION_FIELDS):
+            raise ValueError("原始预测清单字段不符合规范")
+        row = dict(raw)
+        if not isinstance(row["sample_id"], str) or not row["sample_id"].strip():
+            raise ValueError("预测 sample_id 必须非空")
+        for field in ("prediction_index", "prediction_count", "sample_rate", "num_samples", "clipped_samples"):
+            try:
+                value = int(str(row[field]))
+            except (ValueError, TypeError) as error:
+                raise ValueError(f"预测字段 {field} 必须为整数") from error
+            if value < (0 if field in {"prediction_index", "clipped_samples"} else 1):
+                raise ValueError(f"预测字段 {field} 超出范围")
+            row[field] = value
+        row["output_peak"] = float(row["output_peak"])
+        if not np.isfinite(row["output_peak"]) or row["output_peak"] < 0 or row["clipped_samples"] > row["num_samples"]:
+            raise ValueError("预测峰值或削波计数不合法")
+        audio_path = Path(row["prediction_path"])
+        audio_path = (audio_path if audio_path.is_absolute() else Path(base or ".") / audio_path).resolve()
+        if not audio_path.is_file():
+            raise FileNotFoundError(f"原始预测不存在：{audio_path}")
+        info = sf.info(audio_path)
+        audio, rate = sf.read(audio_path, dtype="float32", always_2d=True)
+        if (info.format != "WAV" or info.channels != 1 or info.subtype != "PCM_16" or rate != row["sample_rate"]
+                or audio.shape != (row["num_samples"], 1) or not np.isfinite(audio).all()
+                or waveform_sha256(audio[:, 0]) != row["waveform_sha256"]):
+            raise ValueError(f"原始预测的声明、格式或内容不一致：{audio_path}")
+        row["prediction_path"] = str(audio_path)
+        grouped[row["sample_id"]].append(row)
+    expected = None if samples is None else {sample["sample_id"]: sample for sample in samples}
+    if expected is not None and (len(expected) != len(samples) or set(expected) != set(grouped)):
+        raise ValueError("预测与测试样本清单不一致或样本编号重复")
+    for sample_id, entries in grouped.items():
+        entries.sort(key=lambda row: row["prediction_index"])
+        count = entries[0]["prediction_count"]
+        if [row["prediction_index"] for row in entries] != list(range(count)):
+            raise ValueError(f"预测槽位重复或不完整：{sample_id}")
+        for row in entries:
+            if any(row[field] != entries[0][field] for field in ("prediction_count", "mixture_path", "sample_rate", "num_samples")):
+                raise ValueError(f"同一样本的预测声明冲突：{sample_id}")
+        if expected is not None:
+            sample = expected[sample_id]
+            if (sample["sample_rate"] != entries[0]["sample_rate"] or sample["num_samples"] != entries[0]["num_samples"]
+                    or sample["target_count"] is not None and sample["target_count"] != count):
+                raise ValueError(f"原始输出数量或音频声明与当前数据不一致：{sample_id}")
+    return dict(grouped)
+
+
+def read_predictions(path, samples=None):
+    """读取规范原始清单，不接受评估排列或中间版本字段。"""
     path = Path(path)
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
         fields = reader.fieldnames or []
-        if len(set(fields)) != len(fields) or not set(PREDICTION_FIELDS) <= set(fields):
-            raise ValueError(f"预测索引缺少必需字段：{path}")
+        if len(fields) != len(set(fields)) or set(fields) != set(PREDICTION_FIELDS):
+            raise ValueError(f"原始预测表头不完整或包含重复字段：{path}")
         rows = list(reader)
-    if not rows:
-        raise ValueError(f"预测索引没有有效记录：{path}")
-    grouped = defaultdict(list)
-    known = set()
-    for row in rows:
-        if not row["uid"] or not row["prediction_path"]:
-            raise ValueError("预测索引的 uid 和 prediction_path 不能为空")
-        for field in ("target_index", "prediction_target_index", "target_count", "sample_rate", "num_samples"):
-            try:
-                value = int(row[field])
-            except (ValueError, TypeError) as error:
-                raise ValueError(f"预测索引的 {field} 必须为整数") from error
-            if value < (0 if field.endswith("index") else 1):
-                raise ValueError(f"预测索引的 {field} 超出有效范围")
-            row[field] = value
-        key = row["uid"], row["target_index"]
-        if key in known:
-            raise ValueError(f"预测索引包含重复目标：{key}")
-        known.add(key)
-        grouped[row["uid"]].append(row)
-    for uid, entries in grouped.items():
-        entries.sort(key=lambda item: int(item["target_index"]))
-        count = int(entries[0]["target_count"])
-        if [int(row["target_index"]) for row in entries] != list(range(count)) or any(int(row["target_count"]) != count for row in entries):
-            raise ValueError(f"预测索引的目标数或目标顺序不完整：{uid}")
-        order = [row["prediction_target_index"] for row in entries]
-        if sorted(order) != list(range(count)):
-            raise ValueError(f"预测索引的原始输出顺序不是完整排列：{uid}")
-        for row in entries:
-            if any(row[field] != entries[0][field] for field in ("sample_rate", "num_samples", "mixture_path", "matching")):
-                raise ValueError(f"同一混合的预测索引声明不一致：{uid}")
-            try:
-                permutation = json.loads(row["permutation"])
-            except (ValueError, TypeError) as error:
-                raise ValueError(f"预测索引的 permutation 不是有效 JSON：{uid}") from error
-            if (not isinstance(permutation, list) or any(type(index) is not int for index in permutation)
-                    or permutation != order):
-                raise ValueError(f"预测索引的 permutation 与目标顺序不一致：{uid}")
-    return dict(grouped)
+    return validate_predictions(rows, samples, path.parent)

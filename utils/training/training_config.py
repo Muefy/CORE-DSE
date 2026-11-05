@@ -2,6 +2,7 @@
 
 import copy
 import inspect
+import math
 from pathlib import Path
 
 from omegaconf import OmegaConf
@@ -112,6 +113,18 @@ def _resolve_path(value, project_root, label):
     return str((path if path.is_absolute() else project_root / path).resolve())
 
 
+def _validate_finite_values(value, location="config"):
+    """递归拒绝非有限数值，避免NaN绕过范围判断。"""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _validate_finite_values(item, f"{location}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _validate_finite_values(item, f"{location}[{index}]")
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{location} 必须为有限数值")
+
+
 def load_training_config(
     path, model_class, dataset_class, loss_class, expected_task,
     overrides=None, replace_sections=None,
@@ -131,6 +144,7 @@ def load_training_config(
         config = OmegaConf.to_container(loaded, resolve=True, throw_on_missing=True)
     except OmegaConfBaseException as error:
         raise ValueError(f"训练配置变量展开失败，请检查同文件字段引用：{error}") from error
+    _validate_finite_values(config)
     project_root = Path(__file__).resolve().parents[2]
     allowed = {"network", "network_config", "task", "exp_info", "data_root", "trainer",
                "runtime", "optimizer", "scheduler", "loss", "train_dataset", "validation_dataset"}
@@ -162,7 +176,7 @@ def load_training_config(
     if not {"type", "lr"} <= set(config["optimizer"]):
         raise ValueError("optimizer 必须显式配置 type 和 lr")
     for key in ("epochs", "global_batch_size", "micro_batch_size", "validation_batch_size", "samples_per_epoch", "keep_top_k"):
-        if not isinstance(config["trainer"][key], int) or config["trainer"][key] < 1:
+        if type(config["trainer"][key]) is not int or config["trainer"][key] < 1:
             raise ValueError(f"trainer.{key} 必须为正整数")
     if config["trainer"]["keep_top_k"] != 5:
         raise ValueError("首版检查点固定保留每榜前5")
@@ -178,23 +192,39 @@ def load_training_config(
     if runtime["device"] not in {"auto", "cpu", "cuda"}:
         raise ValueError("runtime.device 必须是 auto、cpu 或 cuda")
     for key in ("cpu_processes", "log_interval", "cpu_threads"):
-        if not isinstance(runtime[key], int) or runtime[key] < 1:
+        if type(runtime[key]) is not int or runtime[key] < 1:
             raise ValueError(f"runtime.{key} 必须为正整数")
-    if not isinstance(runtime["num_workers"], int) or runtime["num_workers"] < 0:
+    if type(runtime["num_workers"]) is not int or runtime["num_workers"] < 0:
         raise ValueError("runtime.num_workers 必须为非负整数")
-    if not isinstance(runtime["seed"], int):
-        raise ValueError("runtime.seed 必须为整数")
+    if type(runtime["seed"]) is not int or not 0 <= runtime["seed"] < 2**32:
+        raise ValueError("runtime.seed 必须为[0,2^32)整数")
     for field in ("deterministic", "tensorboard", "auto_evaluate"):
         if not isinstance(runtime[field], bool):
             raise ValueError(f"runtime.{field} 必须为布尔值")
-    if config["trainer"]["clip_grad_norm"] <= 0:
+    if type(config["trainer"]["clip_grad_norm"]) not in (int, float) or config["trainer"]["clip_grad_norm"] <= 0:
         raise ValueError("梯度裁剪阈值必须为正数")
+    schedule_type = config["scheduler"]["type"]
+    scheduler_allowed = {
+        "warmup_cosine": {"type", "warmup_ratio", "min_lr"},
+        "plateau": {"type", "min_lr", "factor", "patience", "threshold", "threshold_mode", "cooldown", "eps"},
+    }
+    if schedule_type not in scheduler_allowed or set(config["scheduler"]) - scheduler_allowed[schedule_type]:
+        raise ValueError("scheduler类型无效或包含其他调度类型的参数")
+    for name in ("patience", "cooldown"):
+        value = config["scheduler"].get(name, 0)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"scheduler.{name} 必须为非负整数")
+    if type(runtime["gpu_ids"]) is not list or any(type(item) is not int or item < 0 for item in runtime["gpu_ids"]):
+        raise ValueError("runtime.gpu_ids 必须是非负整数列表")
+    channels = config["network_config"].get("n_channels")
+    if type(channels) is not int or channels < 1:
+        raise ValueError("network_config.n_channels 必须显式为正整数")
     validate_constructor(model_class, config["network_config"], "模型")
     validate_constructor(loss_class, config["loss"], "损失")
     for section, train in (("train_dataset", True), ("validation_dataset", False)):
         options = config[section]
         options.setdefault("seed", runtime["seed"])
-        options.setdefault("num_channels", config["network_config"].get("n_channels", 6))
+        options.setdefault("num_channels", channels)
         options.setdefault("train", train)
         if options["seed"] != runtime["seed"] or options["train"] != train:
             raise ValueError(f"{section} 的 seed/train 必须与运行任务一致")
@@ -203,7 +233,7 @@ def load_training_config(
         for field in ("data_path", "csv_path", "clean_path"):
             if options.get(field):
                 options[field] = _resolve_path(options[field], project_root, f"{section}.{field}")
-        if options["num_channels"] != config["network_config"].get("n_channels", 6):
+        if options["num_channels"] != channels:
             raise ValueError(f"{section} 通道数与模型不符")
         validate_constructor(dataset_class, options, section)
     if config["train_dataset"].get("sample_rate", 16000) != config["validation_dataset"].get("sample_rate", 16000):

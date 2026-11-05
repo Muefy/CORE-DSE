@@ -6,7 +6,7 @@ from torch.utils.data import DataLoader
 
 from models.JNF_CORE import CORE as Model
 from utils.data.dataloader_extraction import ExtractionDataset as Dataset
-from utils.losses.loss_hybrid_legacy import HybridLoss as Loss
+from utils.losses.loss_hybrid import HybridLoss as Loss
 from utils.tasks.task_extraction import ExtractionTask as Task
 from utils.data.batch_adapter import collate_batch
 from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler
@@ -60,7 +60,7 @@ def run(rank, config, world_size, port):
         if runtime["init_checkpoint"]:
             model.load_state_dict(load_model_weights(runtime["init_checkpoint"]), strict=True)
         loss = Loss(**config["loss"]).to(device)
-        task = Task(model, loss).to(device)
+        task = Task(model, loss, dimension=2).to(device)
         wrapped_task = DistributedDataParallel(
             task, device_ids=[device.index] if device.type == "cuda" else None,
         ) if world_size > 1 else task

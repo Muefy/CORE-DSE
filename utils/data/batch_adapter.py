@@ -1,4 +1,4 @@
-"""将独立 Dataset 的样本转换为统一波形batch，检查源数并保留有效长度。"""
+"""将规范样本整理为统一批次，校验监督目标、有效长度和可选说话人方向。"""
 
 from numbers import Integral
 
@@ -9,75 +9,71 @@ from utils.data.data_contract import get_target_count
 
 
 def collate_batch(samples):
-    """校验配对波形及方向后补齐时间轴，返回统一的batch字典。"""
+    """按时间轴补齐混合与目标，保留真实有效长度和未知场景人数。"""
     if not samples:
-        raise ValueError("不能整理空batch")
+        raise ValueError("不能整理空 batch")
     normalized = []
     for sample in samples:
-        uid = str(sample.get("uid", "")).strip()
-        if not uid:
-            raise ValueError("Dataset 样本必须提供非空 uid")
-        noisy = torch.as_tensor(sample["noisy"], dtype=torch.float32)
-        references = torch.as_tensor(sample["references"], dtype=torch.float32)
-        if noisy.ndim != 2 or references.ndim != 2:
-            raise ValueError(f"样本 {uid} 必须使用 noisy[C,T] 和 references[S,T]")
-        if noisy.shape[-1] != references.shape[-1]:
-            raise ValueError(f"样本 {uid} 的mixture与参考长度不一致")
-        length = int(sample["length"])
-        if length != sample["length"] or not 0 < length <= noisy.shape[-1]:
-            raise ValueError(f"样本 {uid} 的有效长度不合法：{sample['length']}")
-        target_count = get_target_count(sample)
-        if target_count != references.shape[0]:
-            raise ValueError(f"样本 {uid} 的 target_count 与参考目标数不一致")
-        scene_value = sample.get("scene_speaker_count")
-        scene_count = None if scene_value is None else int(scene_value)
-        if scene_count is not None and (
-            isinstance(scene_value, bool) or not isinstance(scene_value, Integral) or scene_count < target_count
-        ):
-            raise ValueError(f"样本 {uid} 的场景人数必须为不小于监督目标数的整数或 None")
-        sample_rate = int(sample["sample_rate"])
-        if sample_rate != sample["sample_rate"] or sample_rate <= 0:
-            raise ValueError(f"样本 {uid} 的 sample_rate 必须为正整数")
-        if noisy.shape[0] <= 0 or not torch.isfinite(noisy).all() or not torch.isfinite(references).all():
-            raise ValueError(f"样本 {uid} 的波形通道为空或包含非有限值")
+        sample_id = sample.get("sample_id")
+        if not isinstance(sample_id, str) or not sample_id.strip():
+            raise ValueError("样本必须提供非空 sample_id")
+        mixture = torch.as_tensor(sample["mixture"], dtype=torch.float32)
+        targets = torch.as_tensor(sample["targets"], dtype=torch.float32)
+        if mixture.ndim != 2 or targets.ndim != 2 or mixture.shape[-1] != targets.shape[-1]:
+            raise ValueError(f"样本 {sample_id} 必须使用时间轴一致的 mixture[C,T] 和 targets[S,T]")
+        length = sample["valid_length"]
+        if isinstance(length, bool) or not isinstance(length, Integral) or not 0 < length <= mixture.shape[-1]:
+            raise ValueError(f"样本 {sample_id} 的 valid_length 不合法")
+        count = get_target_count(sample)
+        if targets.shape[0] != count:
+            raise ValueError(f"样本 {sample_id} 的 target_count 与 targets 不一致")
+        people = sample.get("num_speakers")
+        if people is not None and (isinstance(people, bool) or not isinstance(people, Integral) or people < count):
+            raise ValueError(f"样本 {sample_id} 的 num_speakers 必须为不小于目标数的整数或 None")
+        sample_rate = sample["sample_rate"]
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, Integral) or sample_rate <= 0:
+            raise ValueError(f"样本 {sample_id} 的 sample_rate 必须为正整数")
+        if mixture.shape[0] <= 0 or not torch.isfinite(mixture).all() or not torch.isfinite(targets).all():
+            raise ValueError(f"样本 {sample_id} 的波形通道为空或含非有限值")
+        for target, waveform in enumerate(targets[:, :int(length)]):
+            if not torch.any(waveform != 0):
+                raise ValueError(f"样本 {sample_id} 的目标 {target} 有效片段全静音")
         entry = {
-            "uid": uid, "noisy": noisy, "references": references, "length": length,
-            "target_count": target_count, "scene_speaker_count": scene_count,
-            "sample_rate": sample_rate,
+            "sample_id": sample_id.strip(), "mixture": mixture, "targets": targets,
+            "valid_length": int(length), "sample_rate": int(sample_rate),
+            "target_count": count, "num_speakers": None if people is None else int(people),
         }
-        if "doa" in sample:
-            doa = torch.as_tensor(sample["doa"], dtype=torch.float32)
-            if doa.ndim != 2 or doa.shape[0] != target_count or doa.shape[1] not in (1, 2):
-                raise ValueError(f"样本 {uid} 的 doa 应为 [S,1] 或 [S,2]")
-            if not torch.isfinite(doa).all():
-                raise ValueError(f"样本 {uid} 的 doa 包含非有限值")
-            entry["doa"] = doa
+        if "speaker_doas_deg" in sample:
+            directions = torch.as_tensor(sample["speaker_doas_deg"], dtype=torch.float32)
+            if directions.shape != (count, 2) or not torch.isfinite(directions).all():
+                raise ValueError(f"样本 {sample_id} 的 speaker_doas_deg 必须为有限的 [S,2]")
+            if torch.any((directions[:, 0] < 0) | (directions[:, 0] >= 360) | (directions[:, 1].abs() > 90)):
+                raise ValueError(f"样本 {sample_id} 的方向角度超出范围")
+            entry["speaker_doas_deg"] = directions
         normalized.append(entry)
-    target_counts = {sample["target_count"] for sample in normalized}
-    channel_counts = {sample["noisy"].shape[0] for sample in normalized}
-    sample_rates = {sample["sample_rate"] for sample in normalized}
-    if len(target_counts) != 1 or len(channel_counts) != 1 or len(sample_rates) != 1 or min(sample_rates) <= 0:
-        raise ValueError("同一batch的监督目标数、通道数和采样率必须一致")
-    max_length = max(sample["noisy"].shape[-1] for sample in normalized)
+    if len({sample["sample_id"] for sample in normalized}) != len(normalized):
+        raise ValueError("同一 batch 内 sample_id 不得重复")
+    if any(len({sample[field] for sample in normalized}) != 1 for field in ("target_count", "sample_rate")) or len({sample["mixture"].shape[0] for sample in normalized}) != 1:
+        raise ValueError("同一 batch 的目标数、通道数和采样率必须一致")
+    max_length = max(sample["mixture"].shape[-1] for sample in normalized)
     batch = {
-        "uid": [sample["uid"] for sample in normalized],
-        "noisy": torch.stack([pad(sample["noisy"], (0, max_length - sample["noisy"].shape[-1])) for sample in normalized]),
-        "references": torch.stack([pad(sample["references"], (0, max_length - sample["references"].shape[-1])) for sample in normalized]),
-        "lengths": torch.tensor([sample["length"] for sample in normalized], dtype=torch.long),
-        "sample_rate": normalized[0]["sample_rate"],
-        "target_count": normalized[0]["target_count"],
-        "scene_speaker_count": [sample["scene_speaker_count"] for sample in normalized],
+        "sample_id": [sample["sample_id"] for sample in normalized],
+        "mixture": torch.stack([pad(sample["mixture"], (0, max_length - sample["mixture"].shape[-1])) for sample in normalized]),
+        "targets": torch.stack([pad(sample["targets"], (0, max_length - sample["targets"].shape[-1])) for sample in normalized]),
+        "valid_lengths": torch.tensor([sample["valid_length"] for sample in normalized], dtype=torch.long),
+        "sample_rate": normalized[0]["sample_rate"], "target_count": normalized[0]["target_count"],
+        "num_speakers": [sample["num_speakers"] for sample in normalized],
     }
-    directions = ["doa" in sample for sample in normalized]
+    directions = ["speaker_doas_deg" in sample for sample in normalized]
     if any(directions):
-        if not all(directions) or len({sample["doa"].shape[-1] for sample in normalized}) != 1:
-            raise ValueError("同一batch必须具有相同的 DOA 存在性和方向维数")
-        batch["doa"] = torch.stack([sample["doa"] for sample in normalized])
+        if not all(directions):
+            raise ValueError("同一 batch 必须具有相同的方向存在性")
+        batch["speaker_doas_deg"] = torch.stack([sample["speaker_doas_deg"] for sample in normalized])
     return batch
 
 
 def to_device(batch, device):
-    """递归迁移batch中的张量，保留样本 ID 与其他非张量元数据。"""
+    """递归迁移张量，保留 sample_id 与物理人数等非张量信息。"""
     if torch.is_tensor(batch):
         return batch.to(device, non_blocking=True)
     if isinstance(batch, dict):

@@ -12,7 +12,7 @@ from .task_base import TaskBase
 class SeparationTask(TaskBase):
     """管理多路波形输出和按损失确定的排列不变匹配。"""
 
-    def __init__(self, model, loss):
+    def __init__(self, model, loss=None):
         """检查模型是否显式接受可按关键字传入的已知监督目标数。"""
         super().__init__(model, loss)
         try:
@@ -30,10 +30,11 @@ class SeparationTask(TaskBase):
 
     def forward(self, batch):
         """必要时传入当前batch的已知目标数，保留实际输出供严格校验。"""
-        target_count = get_target_count(batch)
+        mixture = self._validate_batch_audio(batch)
+        target_count = get_target_count(batch) if self.accepts_target_count or batch.get("target_count") is not None else None
         if self.accepts_target_count:
-            return self._as_waveforms(self.model(batch["noisy"], target_count=target_count))
-        return self._as_waveforms(self.model(batch["noisy"]))
+            return self._as_waveforms(self.model(mixture, target_count=target_count))
+        return self._as_waveforms(self.model(mixture))
 
     def objective(self, prediction, batch):
         """按有效片段匹配各目标，返回逐mixture损失及同一排列的完整预测。"""
@@ -46,7 +47,7 @@ class SeparationTask(TaskBase):
                     self.loss_function,
                 )
             except (RuntimeError, ValueError) as error:
-                raise ValueError(f"PIT 匹配失败：{batch['uid'][index]}：{error}") from error
+                raise ValueError(f"PIT 匹配失败：{batch['sample_id'][index]}：{error}") from error
             losses.append(loss)
             aligned.append(prediction[index, permutation])
         return torch.stack(losses), torch.stack(aligned)

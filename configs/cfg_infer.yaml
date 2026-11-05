@@ -17,22 +17,16 @@ checkpoint:
 
 datasets:
   - name: test  # 当前 run 中唯一的测试集名称
-    root: null  # 测试集根目录，可填写服务器路径
-    noisy_dir: null  # 旧格式 mixture 目录；统一六列 CSV 可保持 null
-    clean_dir: null  # 单路同名参考目录，无参考时为 null
-    csv_path: null  # 统一六列 CSV 可独立定位全部音频；也支持旧 filename/DOA 格式
-    dimension: null  # 2 或 3；null 沿用训练验证集的方向维度
+    format: unified  # unified、legacy_normal、legacy_hard 或 legacy_harder
+    root: null  # 相对 CSV/旧目录参数的显式基准，null 使用实验目录
+    csv_path: null  # 统一 CSV 或所选专用旧格式的原始 CSV
+    data_path: null  # 只用于旧格式 noisy 目录，null 使用 CSV 同级 noisy
+    clean_path: null  # 只用于旧格式 clean 目录，null 使用 CSV 同级 clean
+    dimension: null  # 2 或 3；null 沿用训练方向维度
     sample_rate: null  # null 沿用训练采样率，不隐式重采样
     num_channels: null  # null 沿用模型输入通道数
-    reference_channel: null  # null 沿用训练参考通道
-    filename_column: filename  # CSV 中与 mixture 相对路径精确对应的字段
-    doa_column: null  # 单目标 DOA 字段；null 按 dimension 选择训练格式
-    references_column: references  # 多参考路径列表，相对 CSV 所在目录
-    doas_column: doas  # 与各参考同序的方向列表
-    target_count_column: target_count  # 无参考时声明实际输出源数的字段
-    target_count: null  # 无参考时也可显式固定源数，单路任务自动为 1
-    noisy_suffix: ""  # 旧命名可填写 _noisy.wav；空字符串表示同名配对
-    clean_suffix: ""  # 与 noisy_suffix 配套，如 _clean.wav
+    target_channel: null  # 目标文件及混合比较通道，null 沿用训练设置，默认0
+    target_count: null  # 无标签时可固定输出数量；固定输出模型允许首次前向推导
 
 runtime:
   device: auto  # auto、cpu 或 cuda；显式 cuda 不会回退到 CPU

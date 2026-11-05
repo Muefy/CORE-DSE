@@ -6,7 +6,7 @@ from torch.utils.data import DataLoader
 
 Model = None  # 接入时直接导入真实模型，并填写配置中的 network_config。
 from utils.data.dataloader_enhancement import EnhancementDataset as Dataset
-from utils.losses.loss_hybrid_legacy import HybridLoss as Loss
+from utils.losses.loss_hybrid import HybridLoss as Loss
 from utils.tasks.task_enhancement import EnhancementTask as Task
 from utils.data.batch_adapter import collate_batch
 from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler

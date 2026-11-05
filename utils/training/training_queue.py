@@ -14,6 +14,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from utils.training.atomic_io import replace_file, read_json
+
 import psutil
 import yaml
 from omegaconf import OmegaConf
@@ -21,6 +23,7 @@ from omegaconf import OmegaConf
 from utils.training.training_config import apply_config_overrides, format_yaml_sections
 from utils.training.automatic_evaluation import (
     MANAGED_ENV, load_completed_training, run_automatic_evaluation, validate_completed_resume,
+    reconcile_completed_training,
 )
 
 
@@ -49,7 +52,7 @@ def _atomic_json(path, payload):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        replace_file(temporary, path)
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -168,13 +171,13 @@ def _prepare_jobs(options, gpu_count):
         if type(batch) is not int or type(micro) is not int or min(batch, micro) < 1 or batch % (gpu_count * micro):
             raise ValueError(f"任务 {name} 的 global_batch_size 必须能被 GPU 数 × micro_batch_size 整除")
         fingerprint = {
-            "entry": str(entry), "entry_sha256": hashlib.sha256(entry.read_bytes()).hexdigest(),
+            "entry": str(entry),
             "configuration": definition, "overrides": overrides, "replace_sections": replacements,
         }
         digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
         prepared.append({
             "name": name, "entry": str(entry), "config_path": str(config_path),
-            "definition_hash": digest, "configuration": _gpu_configuration(definition, gpu_count),
+            "definition_hash": digest, "entry_sha256": hashlib.sha256(entry.read_bytes()).hexdigest(), "configuration": _gpu_configuration(definition, gpu_count),
             "target_epochs": epochs,
         })
     return prepared
@@ -333,6 +336,7 @@ def _recover_completed_job(job, record):
     if completed is None:
         return False
     validate_completed_resume(completed, completed["config"], Path(experiment) / "codes")
+    reconcile_completed_training(experiment)
     record.update(status="completed", phase="completed", experiment_dir=str(Path(experiment).resolve()),
                   execution_device=completed["execution_device"], recovered_completed_epoch=completed["epoch"],
                   pid=None, create_time=None, processes=[], last_error=None)
@@ -366,17 +370,19 @@ def _run_job_evaluation(job, record, state, state_path):
 
 def _initialize_state(path, jobs, gpu_ids):
     """校验已有任务定义并为新任务建立可恢复状态。"""
-    state = _read_json(path) if path.is_file() else {"version": 1, "jobs": {}, "created_at": _timestamp()}
-    if state.get("version") != 1 or not isinstance(state.get("jobs"), dict):
+    state = _read_json(path) if path.is_file() else {"version": 2, "jobs": {}, "created_at": _timestamp()}
+    if state.get("version") != 2 or not isinstance(state.get("jobs"), dict):
         raise ValueError(f"无法识别队列状态格式：{path}")
     _check_previous_processes(state)
     for job in jobs:
         old = state["jobs"].get(job["name"])
         if old is not None and old.get("definition_hash") != job["definition_hash"]:
             raise ValueError(f"任务 {job['name']} 的定义已改变，请使用新的 name 或 state_dir")
+        if old is not None and not _recover_event(old) and old["entry_sha256"] != job["entry_sha256"]:
+            raise ValueError(f"未绑定实验的任务 {job['name']} 入口源码已改变，请使用新的name")
         if old is None:
             state["jobs"][job["name"]] = {
-                "definition_hash": job["definition_hash"], "entry": job["entry"],
+                "definition_hash": job["definition_hash"], "entry_sha256": job["entry_sha256"], "entry": job["entry"],
                 "config_path": job["config_path"], "status": "pending", "pid": None,
                 "create_time": None, "processes": [], "experiment_dir": None,
                 "attempts": [], "last_error": None,

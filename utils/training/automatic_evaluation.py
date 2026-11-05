@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from utils.training.atomic_io import replace_file, read_json
+
 import psutil
 import yaml
 
@@ -34,8 +36,8 @@ def capture_execution_device(config, use_cuda):
 
 
 def automatic_evaluation_enabled(config):
-    """只对显式开启的新配置启用自动评估，不给历史配置补默认值。"""
-    return config.get("runtime", {}).get("auto_evaluate", False) is True
+    """读取完整配置中显式声明的自动评估开关。"""
+    return config["runtime"]["auto_evaluate"] is True
 
 
 def _timestamp():
@@ -45,7 +47,7 @@ def _timestamp():
 
 def _read_json(path):
     """读取完整发布的实验元信息。"""
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return read_json(path)
 
 
 def _atomic_json(path, payload):
@@ -58,7 +60,7 @@ def _atomic_json(path, payload):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        replace_file(temporary, path)
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -128,19 +130,22 @@ def load_completed_training(experiment_dir, target_epochs=None):
             "identity": copy.deepcopy(progress.get("identity"))}
 
 
-def validate_completed_resume(completed, config, source_root, model_class=None, loss_class=None):
+def validate_completed_resume(completed, config, code_root, model_class=None, loss_class=None, dataset_class=None, task_class=None, entry_name=None):
     """不实例化 Dataset，核对终轮断点的训练身份、索引内容和源码后跳过训练。"""
     identity = completed.get("identity")
-    if not isinstance(identity, dict) or identity.get("schema") != 1:
+    if not isinstance(identity, dict) or identity.get("schema") != 2:
         raise ValueError("终轮断点缺少有效训练身份，不能直接跳过训练校验")
     directory = Path(completed["experiment_dir"])
     info = _read_json(directory / "codes" / "experiment_info.json")
-    expected_model = (f"{model_class.__module__}.{model_class.__qualname__}" if model_class is not None
-                      else info.get("model_class", identity.get("model")))
-    expected_loss = (f"{loss_class.__module__}.{loss_class.__qualname__}" if loss_class is not None
-                     else identity.get("loss_class"))
+    components = info["components"]
+    def class_name(component, label):
+        """将当前类或已冻结类描述用于严格身份比对。"""
+        return components[label] if component is None else f"{component.__module__}.{component.__qualname__}"
+    expected_model = class_name(model_class, "Model")
+    expected_loss = class_name(loss_class, "Loss")
     expected = {
         "model": expected_model, "loss_class": expected_loss, "network_config": config["network_config"],
+        "task_class": class_name(task_class, "Task"), "entry": info["entry"] if entry_name is None else entry_name,
         "task": config["task"], "loss": config["loss"], "optimizer": config["optimizer"],
         "scheduler": config["scheduler"],
         **{key: config["runtime"][key] for key in ("seed", "deterministic")},
@@ -155,12 +160,28 @@ def validate_completed_resume(completed, config, source_root, model_class=None, 
         options = config[section]
         rules = {key: value for key, value in options.items() if key not in {"data_path", "csv_path", "clean_path"}}
         saved = identity.get(section, {})
+        if saved.get("class") != class_name(dataset_class, "Dataset"):
+            raise ValueError(f"终轮续训Dataset类已改变：{section}")
         index = Path(options["csv_path"])
         if not index.is_file() or saved.get("rules") != rules or saved.get("csv_sha256") != hashlib.sha256(index.read_bytes()).hexdigest():
             raise ValueError(f"终轮续训数据身份已改变或索引不可用：{section}")
-    from utils.training.experiment_snapshot import validate_resume_sources
+    from utils.training.experiment_snapshot import validate_resume_code
 
-    validate_resume_sources(directory, source_root)
+    validate_resume_code(directory, code_root)
+
+
+def reconcile_completed_training(experiment_dir):
+    """以完整进度修复终轮排名、历史CSV与权重池，避免完成态绕过修复。"""
+    from utils.training.checkpoint_manager import CheckpointManager
+    from utils.training.training_logger import TrainingLogger
+    manager = CheckpointManager(experiment_dir)
+    progress = manager.load_progress()
+    logger = TrainingLogger(experiment_dir, tensorboard=False, resume_epoch=progress["epoch"])
+    try:
+        logger.restore_history(progress["history"])
+    finally:
+        logger.close()
+    return progress
 
 
 def _remaining_processes(state):
@@ -235,6 +256,7 @@ def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
 
         def event(details):
             """记录本次结果目录，不把子进程事件提前当作整树成功退出。"""
+            state.update({key: details[key] for key in ("inference_status", "evaluation_status", "prediction_run") if key in details})
             if details.get("run_dir"):
                 state["run_dir"] = details["run_dir"]
             if details.get("stage") and details["stage"] != state.get("stage"):
@@ -249,6 +271,7 @@ def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
             if completed is None:
                 raise ValueError("自动评估只接受已经完成目标 epochs 的完整训练实验")
             validate_completed_resume(completed, completed["config"], directory / "codes")
+            reconcile_completed_training(directory)
             context = completed["execution_device"]
             if not isinstance(context, dict) or context.get("device") not in {"cpu", "cuda"}:
                 raise ValueError("最终训练断点缺少 execution_device，不能猜测自动评估设备")
@@ -261,10 +284,16 @@ def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
             from utils.inference.inference_launcher import launch_frozen_inference
 
             tokens = context.get("device_tokens", [])
+            overrides = {"mode": "infer_evaluate", "experiment_dir": str(directory),
+                         "runtime": {"device": context["device"], "gpu_ids": list(range(len(tokens))) if tokens else []}}
+            previous_run = previous.get("run_dir")
+            if previous_run:
+                run_file = Path(previous_run) / "run.json"
+                if run_file.is_file() and _read_json(run_file).get("inference_status") == "completed":
+                    overrides.update(mode="evaluate", prediction_run=previous_run)
             result = launch_frozen_inference(
                 directory,
-                overrides={"mode": "infer_evaluate", "experiment_dir": str(directory),
-                           "runtime": {"device": context["device"], "gpu_ids": list(range(len(tokens))) if tokens else []}},
+                overrides=overrides,
                 on_started=started, on_event=event, device_context=context,
             )
             state["status"] = "completed" if result.get("status") == "completed" else "eval_failed"

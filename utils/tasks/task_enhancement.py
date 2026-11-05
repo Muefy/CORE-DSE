@@ -1,14 +1,15 @@
-"""适配仅接收mixture波形、不接收 DOA 的单路增强模型。"""
+"""将只接收混合波形的单路增强模型接入规范训练与推理任务。"""
 
-from .task_base import TaskBase
 from utils.data.data_contract import get_target_count
+from .task_base import TaskBase
 
 
 class EnhancementTask(TaskBase):
-    """将无方向条件的单路增强模型接入公共训练引擎。"""
+    """执行无 DOA 的单目标波形增强。"""
 
     def forward(self, batch):
-        """输入 [B,C,T] mixture并将单路输出统一为 [B,1,T]。"""
+        """输入规范混合波形并返回 [B,1,T]。"""
+        mixture = self._validate_batch_audio(batch)
         if get_target_count(batch) != 1:
-            raise ValueError("单路增强任务的监督目标数必须为 1")
-        return self._as_waveforms(self.model(batch["noisy"]))
+            raise ValueError("单路增强的 target_count 必须为 1")
+        return self._as_waveforms(self.model(mixture))

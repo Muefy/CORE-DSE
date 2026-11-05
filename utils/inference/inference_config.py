@@ -2,6 +2,7 @@
 
 import copy
 import json
+import time
 from pathlib import Path
 
 import yaml
@@ -23,8 +24,14 @@ METRIC_GROUPS = {
 
 
 def read_json(path):
-    """读取 UTF-8 的实验或进程协议记录。"""
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    """读取完整 JSON，短暂避让 Windows 原子替换时的共享锁。"""
+    for attempt in range(51):
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except PermissionError:
+            if attempt == 50:
+                raise
+            time.sleep(0.02)
 
 
 def absolute_path(value, base):
@@ -100,8 +107,8 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     resource = config["resources"]["root"]
     if resource is None:
         resource = information.get("inference", {}).get("resource_root")
-        if not resource and information.get("origin_project_root"):
-            resource = str(Path(information["origin_project_root"]) / "utils" / "evaluation" / "pretrained")
+        if not resource and information.get("origin_code_root"):
+            resource = str(Path(information["origin_code_root"]) / "utils" / "evaluation" / "pretrained")
     if not resource:
         raise ValueError("快照缺少原始资源目录，请显式填写 resources.root")
     config["resources"]["root"] = str(absolute_path(resource, experiment))
@@ -114,7 +121,8 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         raise ValueError("datasets 必须为非空列表")
     data_defaults = train.get("validation_dataset", {})
     names = set()
-    fields = {"name", "root", "noisy_dir", "clean_dir", "csv_path", "dimension", "filename_column", "doa_column", "references_column", "doas_column", "target_count_column", "reference_channel", "num_channels", "sample_rate", "noisy_suffix", "clean_suffix", "target_count"}
+    fields = {"name", "format", "root", "data_path", "clean_path", "csv_path", "dimension",
+              "target_channel", "num_channels", "sample_rate", "target_count"}
     for item in datasets:
         if not isinstance(item, dict) or set(item) - fields:
             raise ValueError("每个 dataset 必须为映射且不能含未知参数")
@@ -124,7 +132,7 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         names.add(name)
         root = absolute_path(item["root"], experiment) if item.get("root") is not None else experiment
         item["root"] = str(root)
-        for field in ("noisy_dir", "clean_dir", "csv_path"):
+        for field in ("data_path", "clean_path", "csv_path"):
             if item.get(field) is not None:
                 item[field] = str(absolute_path(item[field], root))
             else:
@@ -132,23 +140,26 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         defaults = {
             "sample_rate": data_defaults.get("sample_rate", 16000),
             "num_channels": train["network_config"].get("n_channels", data_defaults.get("num_channels", 6)),
-            "reference_channel": data_defaults.get("reference_channel", 0),
-            "dimension": data_defaults.get("dimension", 3 if expected_task == "extraction_3d" else 2),
-            "filename_column": "filename", "references_column": "references", "doas_column": "doas",
-            "target_count_column": "target_count", "target_count": None,
-            "noisy_suffix": "", "clean_suffix": "",
+            "target_channel": data_defaults.get("target_channel", 0),
+            "dimension": data_defaults.get("dimension", 3 if expected_task in {"extraction_3d", "doa_separation"} else 2),
+            "format": "unified", "target_count": None,
         }
         for field, value in defaults.items():
             if item.get(field) is None:
                 item[field] = copy.deepcopy(value)
-        item.setdefault("doa_column", None)
-        if not item["doa_column"]:
-            item["doa_column"] = "target_doa_deg" if item["dimension"] == 2 else "target_doa_sph_deg"
+        if item["format"] not in {"unified", "legacy_normal", "legacy_hard", "legacy_harder"}:
+            raise ValueError("dataset.format 必须显式选择统一格式或三种真实旧格式")
+        if not item["csv_path"]:
+            raise ValueError("每个测试集必须显式提供 csv_path")
+        if item["format"] == "unified" and (item["data_path"] is not None or item["clean_path"] is not None):
+            raise ValueError("统一格式只使用 CSV 内路径，data_path/clean_path 仅用于专用旧格式")
         for field in ("sample_rate", "num_channels"):
             if type(item[field]) is not int or item[field] < 1:
                 raise ValueError(f"dataset.{field} 必须为正整数")
-        if item["dimension"] not in {2, 3} or type(item["reference_channel"]) is not int or item["reference_channel"] < 0:
-            raise ValueError("dataset dimension/reference_channel 不合法")
+        if type(item["dimension"]) is not int or item["dimension"] not in {2, 3} or type(item["target_channel"]) is not int or item["target_channel"] < 0:
+            raise ValueError("dataset dimension/target_channel 不合法")
+        if item["target_channel"] >= item["num_channels"]:
+            raise ValueError("target_channel 亦用于混合比较通道，不能超出混合通道范围")
         if item["num_channels"] != train["network_config"].get("n_channels", item["num_channels"]):
             raise ValueError("测试集通道数与训练模型不一致")
         if item["sample_rate"] != data_defaults.get("sample_rate", 16000):

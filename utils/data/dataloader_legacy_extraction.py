@@ -1,69 +1,109 @@
-"""为旧 Normal/Hard/Harder 提供专用格式校验，复用离线波形读取与同步裁剪。"""
+"""仅为真实旧 Normal/Hard/Harder CSV 提供显式解析，复用规范波形读取。"""
 
-from utils.data.dataloader_extraction import ExtractionDataset
+import ast
+import math
+from pathlib import Path, PureWindowsPath
+
+from utils.data.data_contract import get_target_count, parse_integer, read_metadata
+from utils.data.dataloader_extraction import OfflineWaveDataset
 
 
-class LegacyExtractionDataset(ExtractionDataset):
-    """读取旧 noisy/clean 配对及原始 CSV，监督目标数始终为1。"""
+def parse_legacy_dataset_row(row, csv_path, task, *, format, require_targets=True,
+                             target_count=None, data_path=None, clean_path=None):
+    """将指定历史格式转成规范元数据，无参考推理不依赖 clean 文件存在。"""
+    if format not in {"legacy_normal", "legacy_hard", "legacy_harder"}:
+        raise ValueError(f"未知历史格式：{format}")
+    if task not in {"enhancement", "extraction_2d", "extraction_3d"}:
+        raise ValueError("真实旧格式只保存唯一 clean 目标，不能用于全目标分离")
+    if target_count is not None and get_target_count({"target_count": target_count}) != 1:
+        raise ValueError("真实旧数据的监督目标数固定为 1")
+    filename = row.get("filename")
+    if not isinstance(filename, str) or not filename.strip():
+        raise ValueError("旧 CSV 必须提供 filename")
+    filename = filename.strip()
+    if Path(filename).name != filename or PureWindowsPath(filename).name != filename or Path(filename).suffix.lower() != ".wav":
+        raise ValueError("旧 filename 必须为带 .wav 后缀的单个文件名")
+    csv_parent = Path(csv_path).resolve().parent
+    mixture_root = Path(data_path).expanduser().resolve() if data_path is not None else csv_parent / "noisy"
+    if clean_path is not None:
+        target_root = Path(clean_path).expanduser().resolve()
+    elif mixture_root.name == "noisy":
+        target_root = mixture_root.parent / "clean"
+    else:
+        raise ValueError("旧 data_path 不以 noisy 结尾，请显式填写 clean_path")
+    mixture, target = mixture_root / filename, target_root / filename
+    if not mixture.is_file():
+        raise FileNotFoundError(f"旧混合音频不存在：{mixture}")
+    if require_targets and not target.is_file():
+        raise FileNotFoundError(f"旧目标音频不存在：{target}")
+    if mixture.resolve() == target.resolve():
+        raise ValueError("旧混合音频不能同时作为目标参考")
+    if format == "legacy_normal":
+        try:
+            direction = [float(row["target_doa_deg"]), 0.0]
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("旧 Normal 必须提供有限的 target_doa_deg") from error
+        physical_count = 2
+        value = row.get("num_speakers")
+        if value is not None and str(value).strip() and parse_integer(value, "num_speakers", 1) != 2:
+            raise ValueError("旧 Normal 固定为两人场景")
+    else:
+        try:
+            values = ast.literal_eval(str(row["target_doa_sph_deg"]).strip())
+            if not isinstance(values, (list, tuple)) or len(values) != 2 or any(isinstance(value, bool) for value in values):
+                raise ValueError("三维目标方向应为一对角度")
+            direction = [float(value) for value in values]
+        except (KeyError, SyntaxError, TypeError, ValueError) as error:
+            raise ValueError("旧 Hard/Harder 必须提供 target_doa_sph_deg=(方位角,俯仰角)") from error
+        physical_count = parse_integer(row.get("num_speakers"), "num_speakers", 1)
+    if not all(math.isfinite(value) for value in direction) or not -90 <= direction[1] <= 90:
+        raise ValueError("旧目标方向必须有限且俯仰角位于 [-90,90]")
+    direction[0] %= 360.0
+    return {
+        "sample_id": filename, "mixture_path": mixture.resolve(), "target_paths": [target.resolve()],
+        "target_count": 1, "num_speakers": physical_count,
+        "speaker_doas_deg": [direction], "target_indices": [0],
+    }
+
+
+class LegacyExtractionDataset(OfflineWaveDataset):
+    """读取真实旧 noisy/clean 配对，返回规范单目标样本。"""
 
     DATASET_NAME = "legacy"
     DOA_DIMENSION = 2
     DOA_COLUMN = "target_doa_deg"
     FIXED_SCENE_SPEAKERS = None
 
-    def __init__(self, data_path, csv_path, dimension=None, doa_column=None, **kwargs):
-        """绑定旧格式的文件名、方向和人数列，其余参数沿用公共 Dataset。"""
-        if dimension is not None and dimension != self.DOA_DIMENSION:
+    def __init__(self, data_path, csv_path, clean_path=None, dimension=None,
+                 reference_channel=0, **kwargs):
+        """保留历史目录参数及目标维数检查，其余读取配置使用公共参数。"""
+        if dimension is not None and (isinstance(dimension, bool) or dimension != self.DOA_DIMENSION):
             raise ValueError(f"{type(self).__name__} 的 dimension 必须为 {self.DOA_DIMENSION}")
-        if doa_column not in (None, self.DOA_COLUMN):
-            raise ValueError(f"{type(self).__name__} 固定读取 {self.DOA_COLUMN} 列")
-        for key, expected in (("filename_column", "filename"), ("scene_speaker_column", "num_speakers")):
-            if key in kwargs and kwargs[key] != expected:
-                raise ValueError(f"旧 {self.DATASET_NAME} 的 {key} 必须为 {expected}")
-        self._legacy_header_checked = False
-        super().__init__(
-            data_path=data_path, csv_path=csv_path,
-            dimension=self.DOA_DIMENSION, doa_column=self.DOA_COLUMN, **kwargs,
+        if "target_channel" in kwargs:
+            raise ValueError("专用 Legacy 请使用 reference_channel 选择原参考通道")
+        self.data_path = Path(data_path).expanduser().resolve()
+        self.clean_path = Path(clean_path).expanduser().resolve() if clean_path is not None else None
+        self.TASK = f"extraction_{self.DOA_DIMENSION}d"
+        super().__init__(csv_path, target_channel=reference_channel, **kwargs)
+
+    def _load_metadata(self, num_data_tot):
+        """显式选择唯一历史格式，不在新 Dataset 中保留猜测或回退。"""
+        return read_metadata(
+            self.csv_path, self.TASK, format=f"legacy_{self.DATASET_NAME.lower()}",
+            data_path=self.data_path, clean_path=self.clean_path, num_data_tot=num_data_tot,
         )
-
-    def _parse_row(self, row, uid):
-        """拒绝新六列格式，并校验旧数据所需列后解析单路参考。"""
-        if not self._legacy_header_checked:
-            if self.is_synthesis_format:
-                raise ValueError(f"{type(self).__name__} 仅读取旧 {self.DATASET_NAME} CSV；新六列 CSV 请使用公共 Dataset")
-            required = {"filename", self.DOA_COLUMN}
-            if self.FIXED_SCENE_SPEAKERS is None:
-                required.add("num_speakers")
-            missing = required - set(self.csv_columns)
-            if missing:
-                raise ValueError(f"旧 {self.DATASET_NAME} CSV 缺少必需列：{sorted(missing)}")
-            self._legacy_header_checked = True
-        return super()._parse_row(row, uid)
-
-    def _scene_count(self, row, target_count):
-        """保留真实场景人数，不能把一条 clean 参考误判成单人场景。"""
-        value = row.get("num_speakers")
-        if self.FIXED_SCENE_SPEAKERS is not None:
-            if value is not None and str(value).strip():
-                count = super()._scene_count(row, target_count)
-                if count != self.FIXED_SCENE_SPEAKERS:
-                    raise ValueError(f"旧 {self.DATASET_NAME} 固定为 {self.FIXED_SCENE_SPEAKERS} 人场景")
-            return self.FIXED_SCENE_SPEAKERS
-        if value is None or not str(value).strip():
-            raise ValueError(f"旧 {self.DATASET_NAME} 必须提供有效的 num_speakers")
-        return super()._scene_count(row, target_count)
 
 
 def preview_dataset(dataset_class, options):
-    """使用入口顶部 args 读取首条样本，便于直接在 VS Code 检查旧数据。"""
+    """直接读取旧数据首条样本，显示统一字段及原始场景人数。"""
     dataset = dataset_class(**options)
     sample = dataset[0]
     summary = {
-        "dataset": type(dataset).__name__, "samples": len(dataset), "uid": sample["uid"],
-        "mixture_shape": tuple(sample["noisy"].shape),
-        "target_shape": tuple(sample["references"].shape), "length": sample["length"],
-        "sample_rate": sample["sample_rate"], "target_count": sample["target_count"],
-        "scene_speaker_count": sample["scene_speaker_count"], "doa_deg": sample["doa"].tolist(),
+        "dataset": type(dataset).__name__, "samples": len(dataset), "sample_id": sample["sample_id"],
+        "mixture_shape": tuple(sample["mixture"].shape), "target_shape": tuple(sample["targets"].shape),
+        "valid_length": sample["valid_length"], "sample_rate": sample["sample_rate"],
+        "target_count": sample["target_count"], "num_speakers": sample["num_speakers"],
+        "speaker_doas_deg": sample["speaker_doas_deg"].tolist(),
     }
     print(summary)
     return summary

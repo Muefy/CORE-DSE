@@ -9,6 +9,8 @@ import time
 import uuid
 from pathlib import Path
 
+from utils.training.atomic_io import replace_file
+
 
 def _plain_value(value):
     """将张量和嵌套指标转换为日志可序列化的普通值。"""
@@ -118,8 +120,8 @@ class TrainingLogger:
         if key != self.phase_key:
             self.phase_key = key
             self.phase_started = time.monotonic()
-        elapsed = time.monotonic() - self.phase_started
-        eta = elapsed * max(0, total - completed) / completed if completed else None
+        elapsed = float(stats.pop("elapsed_seconds", time.monotonic() - self.phase_started))
+        eta = stats.pop("eta_seconds", elapsed * max(0, total - completed) / completed if completed else None)
         stats = _plain_value(stats)
         values = {
             "进度": f"{completed}/{total}",
@@ -136,7 +138,7 @@ class TrainingLogger:
             for name, value in values.items():
                 table.add_row(str(name), _format_value(value))
             self.live.update(table, refresh=True)
-        elif completed in (0, total) or completed % self.log_interval == 0:
+        elif completed in (0, 1, total) or completed % self.log_interval == 0:
             detail = " | ".join(f"{name}={_format_value(value)}" for name, value in values.items())
             self.log(f"epoch={epoch}/{epochs} {phase} | {detail}")
 
@@ -150,7 +152,7 @@ class TrainingLogger:
                 writer.writerows(self.history)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, self.history_path)
+            replace_file(temporary, self.history_path)
         finally:
             if temporary.exists():
                 temporary.unlink()

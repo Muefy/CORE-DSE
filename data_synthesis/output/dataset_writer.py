@@ -143,7 +143,7 @@ def publish_manifest(root, split, rows, expected_count):
     with temporary.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS)
         writer.writeheader()
-        writer.writerows(sorted(rows, key=lambda row: row["sample_id"]))
+        writer.writerows(sorted(rows, key=lambda row: int(row["sample_id"])))
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, path)

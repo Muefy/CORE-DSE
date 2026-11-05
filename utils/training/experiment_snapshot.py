@@ -14,6 +14,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from utils.training.atomic_io import replace_file, read_json
+
 import torch
 import yaml
 
@@ -39,7 +41,7 @@ def _write_json_atomic(path, payload):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        replace_file(temporary, path)
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -47,6 +49,13 @@ def _write_json_atomic(path, payload):
 
 def create_experiment(config, entry_path=None, model_class=None, resume=False):
     """主进程独占创建时间戳实验目录，或定位显式指定的续训目录。"""
+    prepared = os.environ.get("CORE_DSE_PREPARED_EXPERIMENT")
+    if prepared:
+        directory = Path(prepared).resolve()
+        if entry_path is None or Path(entry_path).resolve().parent != directory / "codes":
+            raise ValueError("预建实验上下文与实际冻结入口不符")
+        validate_resume_code(directory, directory / "codes")
+        return directory
     resume_path = config.get("runtime", {}).get("resume_path")
     if resume or resume_path:
         if not resume_path:
@@ -82,32 +91,33 @@ def report_queue_experiment(experiment_dir):
     _write_json_atomic(destination, {"experiment_dir": str(directory)})
 
 
-def _local_module_file(module_name, source_root):
+def _local_module_file(module_name, code_root):
     """将本地模块名解析为源码路径，第三方依赖由版本记录描述。"""
     if not module_name:
         return None
-    candidate = source_root.joinpath(*module_name.split("."))
+    candidate = code_root.joinpath(*module_name.split("."))
     for path in (candidate.with_suffix(".py"), candidate / "__init__.py"):
-        if path.is_file() and path.resolve().is_relative_to(source_root):
+        if path.is_file() and path.resolve().is_relative_to(code_root):
             return path.resolve()
     return None
 
 
-def _source_dependencies(initial_paths, source_root):
+def _code_dependencies(initial_paths, code_root, overrides=None):
     """递归补齐静态导入的本地源码以及包初始化文件。"""
     pending = list(initial_paths)
-    sources = set()
+    overrides = {} if overrides is None else overrides
+    code_files = set()
     imported_packages = set()
     while pending:
         path = Path(pending.pop()).resolve()
-        if path in sources:
+        if path in code_files:
             continue
-        if not path.is_relative_to(source_root):
+        if not path.is_relative_to(code_root):
             raise ValueError(f"待冻结源码不在项目内：{path}")
-        sources.add(path)
-        relative = path.relative_to(source_root)
+        code_files.add(path)
+        relative = path.relative_to(code_root)
         parent_parts = relative.parts[:-1]
-        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+        tree = ast.parse(overrides.get(path, path.read_text(encoding="utf-8-sig")), filename=str(path))
         for node in ast.walk(tree):
             names = []
             if isinstance(node, ast.Import):
@@ -126,16 +136,16 @@ def _source_dependencies(initial_paths, source_root):
                 if not name:
                     continue
                 imported_packages.add(name.split(".")[0])
-                dependency = _local_module_file(name, source_root)
+                dependency = _local_module_file(name, code_root)
                 if dependency is not None:
                     pending.append(dependency)
         for parent in path.parents:
-            if parent == source_root:
+            if parent == code_root:
                 break
             initialization = parent / "__init__.py"
             if initialization.is_file():
                 pending.append(initialization)
-    return sources, imported_packages
+    return code_files, imported_packages
 
 
 def _environment_info(imported_packages=()):
@@ -202,16 +212,16 @@ def _data_index_info(config):
     return indices
 
 
-def _inference_only_source(path, source_root):
+def _inference_only_code(path, code_root):
     """识别仅用于推理评估的模块，避免其变化影响训练源码身份。"""
-    relative = Path(path).relative_to(source_root)
+    relative = Path(path).relative_to(code_root)
     parts = relative.parts
     return parts[:2] == ("utils", "inference") or (
         parts[:2] == ("utils", "evaluation") and relative.name != "validation_metrics.py"
     )
 
 
-def _prepare_inference_snapshot(config, source_root, model_class):
+def _prepare_inference_snapshot(config, code_root, model_class):
     """选择匹配任务的推理模板并将 Model 占位绑定为实际训练类。"""
     entries = {
         "extraction_2d": "infer_2D.py", "extraction_3d": "infer_3D.py",
@@ -220,8 +230,8 @@ def _prepare_inference_snapshot(config, source_root, model_class):
     }
     if config["task"] not in entries:
         raise ValueError(f"没有匹配任务的推理入口：{config['task']}")
-    entry = source_root / entries[config["task"]]
-    inference_config = source_root / "configs" / "cfg_infer.yaml"
+    entry = code_root / entries[config["task"]]
+    inference_config = code_root / "configs" / "cfg_infer.yaml"
     if not entry.is_file() or not inference_config.is_file():
         raise FileNotFoundError(f"项目缺少推理入口或完整推理配置：{entry}，{inference_config}")
     if not model_class.__name__.isidentifier() or model_class.__module__ == "__main__":
@@ -238,61 +248,58 @@ def _prepare_inference_snapshot(config, source_root, model_class):
     return entry, inference_config, generated
 
 
-def _origin_resource_location(source_root):
+def _origin_resource_location(code_root):
     """原项目运行时记录来源，从冻结源码另建实验时继承最初资源目录。"""
-    information_path = source_root / "experiment_info.json"
-    if source_root.name == "codes" and information_path.is_file():
-        previous = json.loads(information_path.read_text(encoding="utf-8"))
-        origin = previous.get("origin_project_root")
-        resources = previous.get("inference", {}).get("resource_root")
-        if origin and resources:
-            return str(origin), str(resources)
-    return str(source_root), str(source_root / "utils" / "evaluation" / "pretrained")
+    information_path = code_root / "experiment_info.json"
+    if code_root.name == "codes":
+        previous = read_json(information_path)
+        return str(previous["origin_code_root"]), str(previous["inference"]["resource_root"])
+    return str(code_root), str(code_root / "utils" / "evaluation" / "pretrained")
 
 
-def freeze_experiment(experiment_dir, config, entry_path, model_class, source_root):
+def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root, components):
     """分别冻结训练与推理源码，保留可编辑推理配置但不复制外部评估权重。"""
     directory = Path(experiment_dir).resolve()
-    source_root = Path(source_root).resolve()
+    code_root = Path(code_root).resolve()
     entry_path = Path(entry_path).resolve()
     codes = directory / "codes"
     config_path = directory / "config.yaml"
     if config_path.exists() or any(codes.iterdir()):
         raise FileExistsError(f"原始实验快照不可覆盖：{directory}")
     initial_paths = [entry_path, Path(inspect.getfile(model_class)).resolve()]
-    utility_root = source_root / "utils"
+    utility_root = code_root / "utils"
     if (utility_root / "__init__.py").is_file():
         initial_paths.append(utility_root / "__init__.py")
     for component in ("training", "data", "tasks", "losses"):
         initial_paths.extend((utility_root / component).rglob("*.py"))
     initial_paths.append(utility_root / "evaluation" / "validation_metrics.py")
-    training_sources, training_packages = _source_dependencies(initial_paths, source_root)
-    training_sources = {
-        source for source in training_sources if not _inference_only_source(source, source_root)
+    training_code, training_packages = _code_dependencies(initial_paths, code_root)
+    training_code = {
+        code_path for code_path in training_code if not _inference_only_code(code_path, code_root)
     }
     inference_entry, inference_config, generated_entry = _prepare_inference_snapshot(
-        config, source_root, model_class
+        config, code_root, model_class
     )
     inference_initial = [inference_entry, Path(inspect.getfile(model_class)).resolve()]
     for component in ("inference", "evaluation"):
         inference_initial.extend((utility_root / component).rglob("*.py"))
-    inference_sources, inference_packages = _source_dependencies(inference_initial, source_root)
-    sources = training_sources | inference_sources
+    inference_code, inference_packages = _code_dependencies(inference_initial, code_root, {inference_entry: generated_entry})
+    code_files = training_code | inference_code
     manifest, inference_manifest = {}, {}
-    for source in sorted(sources):
-        relative = source.relative_to(source_root)
+    for code_path in sorted(code_files):
+        relative = code_path.relative_to(code_root)
         target = codes / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        if source == inference_entry:
+        if code_path == inference_entry:
             target.write_text(generated_entry, encoding="utf-8", newline="\n")
         else:
-            shutil.copy2(source, target)
+            shutil.copy2(code_path, target)
         checksum = _sha256(target)
-        if source in training_sources:
+        if code_path in training_code:
             manifest[relative.as_posix()] = checksum
-        if source in inference_sources:
+        if code_path in inference_code:
             inference_manifest[relative.as_posix()] = checksum
-    requirements = source_root / "requirements.txt"
+    requirements = code_root / "requirements.txt"
     if requirements.is_file():
         shutil.copy2(requirements, codes / "requirements.txt")
         manifest["requirements.txt"] = _sha256(codes / "requirements.txt")
@@ -300,16 +307,18 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, source_ro
     inference_target = codes / "configs" / "cfg_infer.yaml"
     inference_target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(inference_config, inference_target)
-    origin_root, resource_root = _origin_resource_location(source_root)
+    origin_root, resource_root = _origin_resource_location(code_root)
     info = {
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "entry": entry_path.relative_to(source_root).as_posix(),
+        "entry": entry_path.relative_to(code_root).as_posix(),
         "model_class": f"{model_class.__module__}.{model_class.__qualname__}",
-        "sources": manifest,
-        "origin_project_root": origin_root,
+        "components": components,
+        "code_root": str(codes),
+        "code_sha256": manifest,
+        "origin_code_root": origin_root,
         "inference": {
-            "entry": inference_entry.relative_to(source_root).as_posix(),
-            "config": "configs/cfg_infer.yaml", "sources": inference_manifest,
+            "entry": inference_entry.relative_to(code_root).as_posix(),
+            "config": "configs/cfg_infer.yaml", "code_root": str(codes), "code_sha256": inference_manifest,
             "resource_root": resource_root,
         },
         "environment": _environment_info(training_packages | inference_packages),
@@ -329,10 +338,13 @@ def record_resume(experiment_dir, config):
         info = json.load(stream)
     info.setdefault("resumes", []).append({
         "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "runtime": config.get("runtime", {}),
+        "runtime": config["runtime"],
+        "batch_runtime": {key: config["trainer"][key] for key in ("micro_batch_size", "validation_batch_size")},
         "data_indices": _data_index_info(config),
         "data_roots": {
-            key: config.get(key, {}).get("data_path")
+            key: {"csv_path": config[key]["csv_path"],
+                  "audio_root": config[key].get("data_path", str(Path(config[key]["csv_path"]).parent)),
+                  "target_root": config[key].get("clean_path")}
             for key in ("train_dataset", "validation_dataset")
         },
         "environment": _environment_info(info.get("environment", {}).get("packages", {})),
@@ -340,21 +352,34 @@ def record_resume(experiment_dir, config):
     _write_json_atomic(path, info)
 
 
-def validate_resume_sources(experiment_dir, source_root):
+def validate_resume_code(experiment_dir, code_root):
     """完整续训前比对冻结源码，拒绝以内容变化的同名实现继续原实验。"""
     directory = Path(experiment_dir).resolve()
-    source_root = Path(source_root).resolve()
+    code_root = Path(code_root).resolve()
     information_path = directory / "codes" / "experiment_info.json"
-    with information_path.open(encoding="utf-8") as stream:
-        information = json.load(stream)
-    manifest = information.get("sources")
+    information = read_json(information_path)
+    manifest = information.get("code_sha256")
     if not isinstance(manifest, dict) or not manifest:
         raise ValueError(f"原实验缺少有效源码校验清单：{information_path}")
+    if information.get("entry") not in manifest:
+        raise ValueError("训练源码清单缺少实际入口")
+    inference = information.get("inference")
+    inference_manifest = inference.get("code_sha256") if isinstance(inference, dict) else None
+    if not isinstance(inference_manifest, dict) or not inference_manifest or inference.get("entry") not in inference_manifest:
+        raise ValueError("冻结推理源码清单缺失或未包含入口")
+    for filename, checksum in inference_manifest.items():
+        if filename in manifest and manifest[filename] != checksum:
+            raise ValueError(f"训练与推理源码校验清单冲突：{filename}")
+    manifest = {**manifest, **inference_manifest}
+    expected_python = {filename for filename in manifest if Path(filename).suffix == ".py"}
+    actual_python = {path.relative_to(code_root).as_posix() for path in code_root.rglob("*.py")}
+    if actual_python != expected_python:
+        raise ValueError(f"冻结Python文件集合已改变：新增={sorted(actual_python - expected_python)}，缺失={sorted(expected_python - actual_python)}")
     changed = []
     for filename, expected in manifest.items():
         relative = Path(filename)
-        candidate = source_root / relative
-        if relative.is_absolute() or not candidate.resolve().is_relative_to(source_root):
+        candidate = code_root / relative
+        if relative.is_absolute() or not candidate.resolve().is_relative_to(code_root):
             raise ValueError(f"原实验源码清单含越界路径：{filename}")
         if not candidate.is_file():
             changed.append(f"缺少 {filename}")
@@ -362,8 +387,19 @@ def validate_resume_sources(experiment_dir, source_root):
             changed.append(f"内容变化 {filename}")
     if changed:
         details = "；".join(changed)
-        frozen_entry = directory / "codes" / information.get("entry", "train_2D.py")
+        frozen_entry = directory / "codes" / information["entry"]
         raise ValueError(
             f"当前源码与原实验不一致，拒绝完整续训：{details}。"
             f"请使用 codes 中的冻结入口 {frozen_entry}，或仅加载权重新建实验。"
         )
+
+
+def record_model_backend(experiment_dir, backend):
+    """记录模型实际计算后端和内部精度，便于核查官方扩展行为。"""
+    path = Path(experiment_dir).resolve() / "codes" / "experiment_info.json"
+    information = json.loads(path.read_text(encoding="utf-8"))
+    previous = information.get("model_runtime_backend")
+    if previous is not None and previous != backend:
+        raise ValueError("模型计算后端已改变，请新建实验")
+    information["model_runtime_backend"] = backend
+    _write_json_atomic(path, information)

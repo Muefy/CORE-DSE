@@ -1,6 +1,7 @@
 """按冻结区间读取语音和循环噪声，检查有效性并记录实际波形 SHA256。"""
 
 import hashlib
+from pathlib import Path
 
 import numpy as np
 import soundfile as sf
@@ -12,6 +13,13 @@ def _waveform_sha256(audio):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _check_file_identity(segment):
+    """读取前后核对索引时的文件属性，拒绝运行中更换同音频头的内容。"""
+    stat = Path(segment["path"]).stat()
+    if stat.st_size != segment["size_bytes"] or stat.st_mtime_ns != segment["mtime_ns"]:
+        raise ValueError(f"建立索引后音频文件大小或mtime发生变化：{segment['path']}")
+
+
 def _read_segments(audio_record, sample_rate, cache):
     """只读取计划内的区间，校验音频头并记录实际选中通道的内容校验值。"""
     channel = int(audio_record.get("channel", 0))
@@ -19,6 +27,7 @@ def _read_segments(audio_record, sample_rate, cache):
         raise ValueError("来源计划的通道或区间列表无效")
     pieces = []
     for segment in audio_record["segments"]:
+        _check_file_identity(segment)
         start, frames = int(segment["start"]), int(segment["frames"])
         if start < 0 or frames <= 0:
             raise ValueError(f"来源区间必须非空且起点非负：{segment}")
@@ -39,6 +48,7 @@ def _read_segments(audio_record, sample_rate, cache):
             if audio.shape[0] != frames or not np.isfinite(audio).all():
                 raise ValueError(f"来源区间不完整或包含非有限数：{segment['path']}")
             cache[key] = np.ascontiguousarray(audio[:, channel], dtype=np.float32)
+            _check_file_identity(segment)
         segment["waveform_sha256"] = _waveform_sha256(cache[key])
         pieces.append(cache[key])
     return np.ascontiguousarray(np.concatenate(pieces), dtype=np.float32)

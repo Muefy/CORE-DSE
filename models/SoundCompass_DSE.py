@@ -1,21 +1,20 @@
 """SoundCompass-DSE：基于官方 DeepASA 的单目标语音增强模型。
 
 本脚本保留 SoundCompass 的 SPIN 相位外积、球谐 DOA 条件、Musical
-BandSplit 和 DeepASA/DeFTAN 主干，仅实现 DSE 任务。为兼容当前项目，
+BandSplit 和 DeepASA/DeFTAN 主干，仅实现 DSE 任务。当前 DSE 改编中，
 输入固定为六麦克风，STFT 使用现有的平方根 Hann 窗，解码头直接映射
 mic0 目标的复频谱实部/虚部，再通过 iSTFT 输出单通道时域波形。
 官方的 GaborSTFT、频率归一化、anechoic/reverb 多通道双输出头和
 迭代细化不在本实现中使用。
 
-DeepASA 相关模块依据 SoundCompass GPL-2.0 开源实现整理。若当前环境
-没有 mamba_ssm 或 flash_attn，脚本会自动使用 PyTorch 回退实现，并在
-导入时给出提示。
+DeepASA 相关模块依据 SoundCompass GPL-2.0 开源实现整理，固定使用
+官方 Mamba 与 FlashAttention；缺少依赖或设备不支持时明确报错。
+注意力内部沿用官方 BF16 计算，模型参数和时域接口保持 FP32。
 """
 
 import copy
 import io
 import math
-import warnings
 from contextlib import redirect_stdout
 from functools import partial
 from typing import Optional
@@ -28,14 +27,15 @@ from librosa import hz_to_midi, midi_to_hz
 from torch import Tensor
 from torch.nn import Parameter, init
 
-# 官方 CUDA 扩展是可选的；缺失时由下方的 Attention/BiMamba 提供回退。
+# 导入错误延迟到本模型构造时报告，不影响其他模型运行。
 try:
     from flash_attn import flash_attn_func as _flash_attn_func
 
     _FLASH_ATTN_AVAILABLE = True
-except Exception:
+except Exception as error:
     _flash_attn_func = None
     _FLASH_ATTN_AVAILABLE = False
+    _FLASH_IMPORT_ERROR = str(error)
 
 try:
     from mamba_ssm.models.mixer_seq_simple import _init_weights as _mamba_init_weights
@@ -49,7 +49,7 @@ try:
     )
 
     _MAMBA_AVAILABLE = True
-except Exception:
+except Exception as error:
     _mamba_init_weights = None
     _MambaBlock = None
     _Mamba2Simple = None
@@ -57,15 +57,20 @@ except Exception:
     _RMSNorm = None
     _MAMBA_FUSED_PATH_AVAILABLE = False
     _MAMBA_AVAILABLE = False
+    _MAMBA_IMPORT_ERROR = str(error)
 
 
-if not (_FLASH_ATTN_AVAILABLE and _MAMBA_AVAILABLE):
-    warnings.warn(
-        "SoundCompass-DSE: 未检测到完整官方 flash_attn/mamba_ssm，"
-        "将使用 PyTorch Attention/双向 GRU 回退实现。",
-        RuntimeWarning,
-        stacklevel=2,
-    )
+def validate_official_dependencies():
+    """检查官方扩展和 BF16 CUDA 设备，禁止替换为其他网络或后端。"""
+    missing = []
+    if not _MAMBA_AVAILABLE:
+        missing.append("mamba_ssm: " + _MAMBA_IMPORT_ERROR)
+    if not _FLASH_ATTN_AVAILABLE:
+        missing.append("flash_attn: " + _FLASH_IMPORT_ERROR)
+    if missing:
+        raise ImportError("SoundCompass-DSE 需要官方 Mamba/FlashAttention：" + "; ".join(missing))
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise RuntimeError("SoundCompass-DSE 官方后端需要支持 BF16 的 CUDA 设备")
 
 
 if _MAMBA_AVAILABLE:
@@ -481,10 +486,12 @@ class SoundCompassFrontend(nn.Module):
 
 
 class Attention(nn.Module):
-    """官方 Attention；优先 FlashAttention，缺失时使用 PyTorch SDPA。"""
+    """采用官方 FlashAttention，内部 Q/K/V 使用 BF16。"""
 
     def __init__(self, dim: int, heads: int, dropout: float):
+        """构造投影，多头保留输出映射，单头按官方使用恒等映射。"""
         super().__init__()
+        validate_official_dependencies()
         inner_dim = dim * heads
         self.heads = heads
         self.head_dim = dim
@@ -494,153 +501,72 @@ class Attention(nn.Module):
         self.to_v = nn.Linear(dim, inner_dim, bias=False)
         self.dropout = dropout
         self.to_out = nn.Sequential(
-            nn.Linear(inner_dim, dim),
-            nn.Dropout(dropout),
-        )
+            nn.Linear(inner_dim, dim), nn.Dropout(dropout),
+        ) if heads != 1 else nn.Identity()
 
     def forward(self, x: Tensor) -> Tensor:
-        """输入 [B,L,C]，输出同形状注意力特征。"""
+        """对 CUDA 序列执行注意力，评估阶段关闭随机丢弃。"""
+        if not x.is_cuda:
+            raise RuntimeError("SoundCompass-DSE FlashAttention 仅支持 CUDA 输入")
         batch, length, _ = x.shape
         q = self.to_q(x).reshape(batch, length, self.heads, self.head_dim)
         k = self.to_k(x).reshape(batch, length, self.heads, self.head_dim)
         v = self.to_v(x).reshape(batch, length, self.heads, self.head_dim)
-        if _FLASH_ATTN_AVAILABLE and x.is_cuda:
-            try:
-                q_bf16 = q.to(torch.bfloat16)
-                k_bf16 = k.to(torch.bfloat16)
-                v_bf16 = v.to(torch.bfloat16)
-                output = _flash_attn_func(
-                    q_bf16,
-                    k_bf16,
-                    v_bf16,
-                    dropout_p=self.dropout if self.training else 0.0,
-                ).to(x.dtype)
-            except Exception:
-                output = self._sdpa(q, k, v)
-        else:
-            output = self._sdpa(q, k, v)
-        output = output.reshape(batch, length, self.heads * self.head_dim)
-        return self.to_out(output)
-
-    def _sdpa(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        """使用 PyTorch scaled dot-product attention 完成回退计算。"""
-        q = q.permute(0, 2, 1, 3)
-        k = k.permute(0, 2, 1, 3)
-        v = v.permute(0, 2, 1, 3)
-        output = F.scaled_dot_product_attention(
-            q,
-            k,
-            v,
+        output = _flash_attn_func(
+            q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16),
             dropout_p=self.dropout if self.training else 0.0,
-            scale=self.scale,
-        )
-        return output.permute(0, 2, 1, 3)
+        ).to(x.dtype)
+        return self.to_out(output.reshape(batch, length, self.heads * self.head_dim))
 
 
 class BiMamba(nn.Module):
-    """官方双向 Mamba；缺少扩展时回退为双向 GRU。"""
+    """执行官方双向 Mamba 状态扫描及末端线性融合。"""
 
     def __init__(self, in_channels: int, n_layer: int = 1, bidirectional: bool = True):
+        """配置官方扫描模块，不提供替代网络。"""
         super().__init__()
-        self.using_official_mamba = _MAMBA_AVAILABLE
+        validate_official_dependencies()
         self.bidirectional = bidirectional
-        if self.using_official_mamba:
-            self.forward_blocks = nn.ModuleList(
-                [
-                    _MambaBlock(
-                        in_channels,
-                        mixer_cls=partial(
-                            _BlockCompatibleMamba2Simple,
-                            layer_idx=index,
-                            d_state=16,
-                            d_conv=4,
-                            expand=4,
-                            headdim=16,
-                        ),
-                        norm_cls=partial(_RMSNorm, eps=1.0e-5),
-                        mlp_cls=nn.Identity,
-                        fused_add_norm=False,
-                    )
-                    for index in range(n_layer)
-                ]
-            )
-            if bidirectional:
-                self.backward_blocks = nn.ModuleList(
-                    [
-                        _MambaBlock(
-                            in_channels,
-                            mixer_cls=partial(
-                                _BlockCompatibleMamba2Simple,
-                                layer_idx=index,
-                                d_state=16,
-                                d_conv=4,
-                                expand=4,
-                                headdim=16,
-                            ),
-                            norm_cls=partial(_RMSNorm, eps=1.0e-5),
-                            mlp_cls=nn.Identity,
-                            fused_add_norm=False,
-                        )
-                        for index in range(n_layer)
-                    ]
-                )
-            if _mamba_init_weights is not None:
-                self.apply(partial(_mamba_init_weights, n_layer=n_layer))
-        else:
-            self.forward_gru = nn.GRU(
+        self.forward_blocks = nn.ModuleList([
+            _MambaBlock(
                 in_channels,
-                in_channels,
-                num_layers=n_layer,
-                batch_first=True,
-                bidirectional=False,
-            )
-            if bidirectional:
-                self.backward_gru = nn.GRU(
+                mixer_cls=partial(_BlockCompatibleMamba2Simple, layer_idx=index,
+                                  d_state=16, d_conv=4, expand=4, headdim=16),
+                norm_cls=partial(_RMSNorm, eps=1.0e-5),
+                mlp_cls=nn.Identity, fused_add_norm=False,
+            ) for index in range(n_layer)
+        ])
+        if bidirectional:
+            self.backward_blocks = nn.ModuleList([
+                _MambaBlock(
                     in_channels,
-                    in_channels,
-                    num_layers=n_layer,
-                    batch_first=True,
-                    bidirectional=False,
-                )
+                    mixer_cls=partial(_BlockCompatibleMamba2Simple, layer_idx=index,
+                                      d_state=16, d_conv=4, expand=4, headdim=16),
+                    norm_cls=partial(_RMSNorm, eps=1.0e-5),
+                    mlp_cls=nn.Identity, fused_add_norm=False,
+                ) for index in range(n_layer)
+            ])
+        self.apply(partial(_mamba_init_weights, n_layer=n_layer))
         self.FC = nn.Linear(2 * in_channels, 2 * in_channels)
 
     def forward(self, input_tensor: Tensor) -> Tensor:
-        """输入 [B,L,C]，输出 [B,L,2C]。"""
-        if self.using_official_mamba:
-            for_residual = None
-            forward_feature = input_tensor.clone()
-            for block in self.forward_blocks:
-                forward_feature, for_residual = block(forward_feature, for_residual)
-            residual = (
-                forward_feature + for_residual
-                if for_residual is not None
-                else forward_feature
-            )
-            if self.bidirectional:
-                back_residual = None
-                backward_feature = torch.flip(input_tensor, [1])
-                for block in self.backward_blocks:
-                    backward_feature, back_residual = block(
-                        backward_feature,
-                        back_residual,
-                    )
-                back_residual = (
-                    backward_feature + back_residual
-                    if back_residual is not None
-                    else backward_feature
-                )
-                residual = torch.cat((residual, torch.flip(back_residual, [1])), dim=-1)
-            else:
-                residual = torch.cat((residual, residual), dim=-1)
-            return self.FC(residual)
-
-        forward_feature, _ = self.forward_gru(input_tensor)
+        """将 [B,L,C] 经双向状态扫描转换为 [B,L,2C]。"""
+        if not input_tensor.is_cuda:
+            raise RuntimeError("SoundCompass-DSE Mamba 需要 CUDA 输入")
+        for_residual = None
+        forward_feature = input_tensor.clone()
+        for block in self.forward_blocks:
+            forward_feature, for_residual = block(forward_feature, for_residual)
+        residual = forward_feature + for_residual if for_residual is not None else forward_feature
         if self.bidirectional:
-            backward_feature, _ = self.backward_gru(torch.flip(input_tensor, [1]))
-            backward_feature = torch.flip(backward_feature, [1])
-            residual = torch.cat((forward_feature, backward_feature), dim=-1)
+            back_residual = None
+            backward_feature = torch.flip(input_tensor, [1])
+            for block in self.backward_blocks:
+                backward_feature, back_residual = block(backward_feature, back_residual)
+            backward_feature = backward_feature + back_residual if back_residual is not None else backward_feature
+            residual = torch.cat((residual, torch.flip(backward_feature, [1])), dim=-1)
         else:
-            residual = torch.cat((forward_feature, forward_feature), dim=-1)
+            residual = torch.cat((residual, residual), dim=-1)
         return self.FC(residual)
 
 
@@ -960,8 +886,8 @@ class SoundCompassDSEComplexityProfiler:
             + cls._linear_macs(attention.to_k, n_vectors)
             + cls._linear_macs(attention.to_v, n_vectors)
         )
-        output_layer = attention.to_out[0]
-        projection_macs += cls._linear_macs(output_layer, n_vectors)
+        if isinstance(attention.to_out, nn.Sequential):
+            projection_macs += cls._linear_macs(attention.to_out[0], n_vectors)
         matrix_macs = 2 * batch * attention.heads * length * length * attention.head_dim
         return int(projection_macs + matrix_macs)
 
@@ -989,42 +915,15 @@ class SoundCompassDSEComplexityProfiler:
         scan_macs = batch * length * mixer.d_inner * (3 * mixer.d_state + 2)
         return int(projection_macs + convolution_macs + scan_macs)
 
-    @staticmethod
-    def _gru_macs(gru: nn.GRU, batch: int, length: int) -> int:
-        """统计 PyTorch GRU 回退路径的矩阵乘法和门控逐点操作。"""
-        total = 0
-        input_size = gru.input_size
-        hidden_size = gru.hidden_size
-        for _ in range(gru.num_layers):
-            per_token = 3 * hidden_size * (input_size + hidden_size)
-            if gru.bias:
-                per_token += 6 * hidden_size
-            per_token += 7 * hidden_size
-            total += batch * length * per_token
-            input_size = hidden_size
-        return int(total)
-
     @classmethod
-    def _bimamba_macs(
-        cls,
-        module: BiMamba,
-        batch: int,
-        length: int,
-    ) -> int:
-        """统计双向 Mamba 或双向 GRU 回退，以及末端融合线性层。"""
-        total = 0
-        if module.using_official_mamba:
-            for block in module.forward_blocks:
-                total += cls._mamba2_mixer_macs(block.mixer, batch, length)
-            if module.bidirectional:
-                for block in module.backward_blocks:
-                    total += cls._mamba2_mixer_macs(block.mixer, batch, length)
-        else:
-            total += cls._gru_macs(module.forward_gru, batch, length)
-            if module.bidirectional:
-                total += cls._gru_macs(module.backward_gru, batch, length)
-        total += cls._linear_macs(module.FC, batch * length)
-        return int(total)
+    def _bimamba_macs(cls, module: BiMamba, batch: int, length: int) -> int:
+        """统计官方双向 Mamba 及末端融合线性层。"""
+        total = sum(cls._mamba2_mixer_macs(block.mixer, batch, length)
+                    for block in module.forward_blocks)
+        if module.bidirectional:
+            total += sum(cls._mamba2_mixer_macs(block.mixer, batch, length)
+                         for block in module.backward_blocks)
+        return int(total + cls._linear_macs(module.FC, batch * length))
 
     @classmethod
     def _profile_deepasa(
@@ -1380,7 +1279,10 @@ class SoundCompassDSE(nn.Module):
         stft_length: STFT 窗长和 FFT 点数，默认 512。
         stft_shift: STFT 帧移，默认 256。
         n_layers: DeepASA 的 DeFTANblock 层数，默认 3。
+        hidden_dim: MambaFFN 隐藏维度，必须等于 4 * emb_dim。
     """
+
+    required_device = "cuda"
 
     def __init__(
         self,
@@ -1399,7 +1301,13 @@ class SoundCompassDSE(nn.Module):
         dropout: float = 0.1,
         eps: float = 1.0e-5,
     ):
+        """组装六麦单目标模型，并检查官方后端依赖。"""
         super().__init__()
+        validate_official_dependencies()
+        self.runtime_backend = {
+            "mamba": "mamba2_simple", "attention": "flash_attention",
+            "attention_dtype": "bfloat16", "mamba_use_mem_eff_path": _MAMBA_FUSED_PATH_AVAILABLE,
+        }
         if stft_length <= 0 or stft_shift <= 0:
             raise ValueError("STFT 参数必须为正数")
         if sample_rate <= 0 or emb_dim <= 0 or n_layers <= 0:
@@ -1412,6 +1320,8 @@ class SoundCompassDSE(nn.Module):
             raise ValueError("DeepASA 的层数、隐藏维度和卷积参数必须为正数")
         if hidden_dim % 2 != 0:
             raise ValueError("hidden_dim 必须为偶数，以匹配官方 MambaFFN")
+        if hidden_dim != 4 * emb_dim:
+            raise ValueError("官方 MambaFFN 要求 hidden_dim == 4 * emb_dim")
         if not 0.0 <= dropout <= 1.0:
             raise ValueError("dropout 必须位于 [0, 1]")
 

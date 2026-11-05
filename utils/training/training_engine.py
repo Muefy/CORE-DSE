@@ -14,8 +14,8 @@ from utils.training.distributed_training import (
     gather_objects, rank_zero_call, require_finite, synchronize_buffers,
 )
 from utils.training.experiment_snapshot import (
-    create_experiment, freeze_experiment, record_resume, report_queue_experiment,
-    validate_resume_sources,
+    create_experiment, record_resume, report_queue_experiment, record_model_backend,
+    validate_resume_code,
 )
 from utils.training.random_seed import capture_random_state, restore_random_state
 from utils.training.training_logger import TrainingLogger
@@ -25,7 +25,8 @@ def _dataset_identity(dataset, options):
     """用索引内容与读取规则辨别数据，允许音频根目录迁移。"""
     rules = {key: value for key, value in options.items()
              if key not in {"data_path", "csv_path", "clean_path"}}
-    return {"count": len(dataset), "rules": rules,
+    return {"class": f"{type(dataset).__module__}.{type(dataset).__qualname__}",
+            "count": len(dataset), "rules": rules,
             "csv_sha256": hashlib.sha256(Path(options["csv_path"]).read_bytes()).hexdigest()}
 
 
@@ -62,8 +63,10 @@ class TrainingEngine:
             raise ValueError("训练和验证 DataLoader 均须提供独立的 generator")
         model_class, loss_class = type(task.model), type(task.loss_function)
         self.identity = {
-            "schema": 1, "model": f"{model_class.__module__}.{model_class.__qualname__}",
+            "schema": 2, "model": f"{model_class.__module__}.{model_class.__qualname__}",
             "network_config": config["network_config"], "task": config["task"],
+            "entry": Path(entry_path).name,
+            "task_class": f"{type(task).__module__}.{type(task).__qualname__}",
             "loss_class": f"{loss_class.__module__}.{loss_class.__qualname__}", "loss": config["loss"],
             "optimizer": config["optimizer"], "scheduler": config["scheduler"],
             "seed": self.runtime["seed"], "deterministic": self.runtime["deterministic"],
@@ -83,7 +86,7 @@ class TrainingEngine:
         self.history, self.start_epoch = [], 1
         restored_state = None
         if resume:
-            rank_zero_call(lambda: validate_resume_sources(self.experiment_dir, Path(entry_path).resolve().parent))
+            rank_zero_call(lambda: validate_resume_code(self.experiment_dir, Path(entry_path).resolve().parent))
             progress = torch.load(self.experiment_dir / "checkpoints" / "progress.tar",
                                   map_location="cpu", weights_only=False)
             if progress["identity"] != self.identity:
@@ -104,9 +107,7 @@ class TrainingEngine:
             rank_zero_call(lambda: record_resume(self.experiment_dir, config))
             rank_zero_call(lambda: report_queue_experiment(self.experiment_dir))
         else:
-            rank_zero_call(lambda: freeze_experiment(
-                self.experiment_dir, config, entry_path, model_class, Path(entry_path).resolve().parent
-            ))
+            rank_zero_call(lambda: validate_resume_code(self.experiment_dir, Path(entry_path).resolve().parent))
         self.logger = TrainingLogger(self.experiment_dir, rank=rank,
                                      tensorboard=self.runtime["tensorboard"], log_interval=self.runtime["log_interval"],
                                      resume_epoch=self.start_epoch - 1 if resume else None)
@@ -116,6 +117,10 @@ class TrainingEngine:
                         f"task={config['task']} device={device} world_size={world_size} "
                         f"global batch size={self.trainer['global_batch_size']} 累积={self.accumulation}")
         self.logger.log(f"实验说明：\n{config['exp_info']}")
+        backend = getattr(self.task.model, "runtime_backend", {})
+        rank_zero_call(lambda: record_model_backend(self.experiment_dir, backend))
+        if backend:
+            self.logger.log(f"模型实际后端：{backend}")
         if resume:
             self.logger.log(f"从完整epoch={self.start_epoch - 1}恢复，源码及原始配置保持冻结")
             if progress["world_size"] != world_size:
@@ -137,9 +142,8 @@ class TrainingEngine:
             update = step % self.accumulation == 0
             context = self.wrapped.no_sync() if self.world_size > 1 and not update else contextlib.nullcontext()
             with context:
-                prediction = self.wrapped(batch)
-                losses, _ = self.task.objective(prediction, batch)
-                require_finite(losses, self.device, f"训练epoch={epoch},样本={batch['uid']}")
+                losses, _ = self._forward_objective(batch, self.wrapped, f"训练epoch={epoch}")
+                require_finite(losses, self.device, f"训练epoch={epoch},样本={batch['sample_id']}")
                 (losses.mean() / self.accumulation).backward()
             total_loss += losses.detach().double().sum().item()
             count += len(losses)
@@ -159,6 +163,7 @@ class TrainingEngine:
                                      updates=self.scheduler.completed_updates,
                                      throughput=count * self.world_size / max(elapsed, 1e-6),
                                      memory_mb=torch.cuda.max_memory_allocated(self.device) / 2**20 if self.device.type == "cuda" else 0,
+                                     elapsed_seconds=elapsed,
                                      eta_seconds=elapsed * (len(self.train_loader) - step) / step)
         totals = gather_objects((total_loss, count, target_queries))
         loss = sum(row[0] for row in totals) / sum(row[1] for row in totals)
@@ -178,10 +183,9 @@ class TrainingEngine:
         started = time.perf_counter()
         for step, batch in enumerate(self.valid_loader, 1):
             batch = to_device(batch, self.device)
-            prediction = self.task(batch)
-            losses, aligned = self.task.objective(prediction, batch)
+            losses, aligned = self._forward_objective(batch, self.task, f"验证epoch={epoch}")
             if not torch.isfinite(losses).all():
-                raise FloatingPointError(f"验证loss非有限，样本={batch['uid']}")
+                raise FloatingPointError(f"验证loss非有限，样本={batch['sample_id']}")
             rows = self.metrics.evaluate(aligned, batch)
             for row, loss in zip(rows, losses.cpu().tolist()):
                 row["loss"] = loss
@@ -190,16 +194,17 @@ class TrainingEngine:
                 elapsed = time.perf_counter() - started
                 self.logger.progress(epoch, self.trainer["epochs"], "valid", step, len(self.valid_loader),
                                      loss=sum(row["loss"] for row in records) / len(records),
+                                     elapsed_seconds=elapsed,
                                      eta_seconds=elapsed * (len(self.valid_loader) - step) / step)
         records = [row for group in gather_objects(records) for row in group]
-        if len(records) != len(self.valid_dataset) or len({row["uid"] for row in records}) != len(records):
+        if len(records) != len(self.valid_dataset) or len({row["sample_id"] for row in records}) != len(records):
             raise ValueError("验证样本出现重复或遗漏")
-        records.sort(key=lambda row: row["uid"])
+        records.sort(key=lambda row: row["sample_id"])
         for row in records:
             if row.get("pesq_failure"):
-                self.logger.log(f"PESQ uid={row['uid']} eligible={row['pesq_eligible']}：{row['pesq_failure']}", level="WARNING")
+                self.logger.log(f"PESQ sample_id={row['sample_id']} eligible={row['pesq_eligible']}：{row['pesq_failure']}", level="WARNING")
             if row.get("si_sdr_failure"):
-                self.logger.log(f"SI-SDR uid={row['uid']}：{row['si_sdr_failure']}", level="WARNING")
+                self.logger.log(f"SI-SDR sample_id={row['sample_id']}：{row['si_sdr_failure']}", level="WARNING")
         scores = {"loss": _qualified_mean(records, "loss"),
                   "pesq": _qualified_mean(records, "pesq"), "si_sdr": _qualified_mean(records, "si_sdr")}
         groups = {}
@@ -207,14 +212,26 @@ class TrainingEngine:
             subset = [row for row in records if row["target_count"] == target_count]
             groups[str(target_count)] = {"count": len(subset), **{key: _qualified_mean(subset, key) for key in scores}}
         scene_groups = {}
-        for scene in sorted({str(row["scene_speaker_count"]) if row["scene_speaker_count"] is not None else "unknown" for row in records}):
-            subset = [row for row in records if (str(row["scene_speaker_count"]) if row["scene_speaker_count"] is not None else "unknown") == scene]
+        for scene in sorted({str(row["num_speakers"]) if row["num_speakers"] is not None else "unknown" for row in records}):
+            subset = [row for row in records if (str(row["num_speakers"]) if row["num_speakers"] is not None else "unknown") == scene]
             scene_groups[scene] = {"count": len(subset), **{key: _qualified_mean(subset, key) for key in scores}}
         return scores, {"validation_samples": len(records), "by_target_count": groups,
-                        "by_scene_speaker_count": scene_groups,
+                        "by_num_speakers": scene_groups,
                         "validation_target_queries": sum(row["target_count"] for row in records),
                         "pesq_eligible_samples": sum(row["pesq_eligible"] for row in records),
                         "validation_seconds": time.perf_counter() - started}
+
+    def _forward_objective(self, batch, forward, phase):
+        """为模型前向和损失错误补齐阶段、实际模型与样本定位信息。"""
+        try:
+            prediction = forward(batch)
+            return self.task.objective(prediction, batch)
+        except (RuntimeError, ValueError, FloatingPointError) as error:
+            model = type(self.task.model)
+            raise RuntimeError(
+                f"{phase}，模型={model.__module__}.{model.__qualname__}，"
+                f"样本={batch['sample_id']}：{error}"
+            ) from error
 
     def _rank_state(self):
         """保存本 rank 数据集、读取器及通用随机状态。"""

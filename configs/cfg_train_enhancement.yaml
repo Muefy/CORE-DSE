@@ -11,14 +11,12 @@ network_config: {}  # 接入实际模型后填写对应构造参数
 data_root: /path/to/offline_enhancement  # 数据集根目录，训练与验证路径在下方引用
 
 train_dataset:
-  data_path: ${data_root}/train/noisy  # mixture 音频目录
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
   sample_rate: 16000  # 音频采样率，单位 Hz
   length_in_seconds: 4  # 截取片段长度，单位秒
   random_start_point: false  # 训练是否随机裁剪；验证必须为 false
 
 validation_dataset:
-  data_path: ${data_root}/valid/noisy  # mixture 音频目录
   csv_path: ${data_root}/valid/valid.csv  # 对应索引 CSV 路径
   sample_rate: 16000  # 音频采样率，单位 Hz
   length_in_seconds: 4  # 截取片段长度，单位秒

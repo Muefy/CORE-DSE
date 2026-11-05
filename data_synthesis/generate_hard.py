@@ -1,5 +1,6 @@
 """生成三维 Hard 场景数据，方向覆盖完整方位角及俯仰角范围。
 
+实际生成由 codes 中的冻结快照子进程执行。
 修改顶部 args 后可直接在 VS Code 运行；只生成测试集时将 splits 改为 ["test"]。
 来源、场景和整体电平使用独立随机流，原始语料保持不变。
 """
@@ -15,8 +16,9 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from data_synthesis.audio.corpus_index import prepare_indexes
 from data_synthesis.runtime.synthesis_args import validate_args
-from data_synthesis.runtime.synthesis_runner import run_generation
+from data_synthesis.runtime.synthesis_runner import run_generation, run_prepared
 from data_synthesis.scene.array_geometry import get_array_positions
+from data_synthesis.output.synthesis_snapshot import verify_entry_snapshot
 from data_synthesis.scene.scene_hard import sample_scene
 
 
@@ -79,7 +81,12 @@ args = {
 
 
 def main(run_args=None):
-    """校验完整参数、准备选中来源，并显式启动本入口的场景生成流程。"""
+    """校验和准备原始音频，再冻结代码并启动本入口绑定的生成策略。"""
+    entry_path = str(Path(__file__).resolve())
+    verify_entry_snapshot(entry_path)
+    prepared_result = run_prepared(entry_path, sample_scene)
+    if prepared_result is not None:
+        return prepared_result
     original_args = copy.deepcopy(args if run_args is None else run_args)
     config = validate_args(original_args, "hard")
     indexes = prepare_indexes(config)

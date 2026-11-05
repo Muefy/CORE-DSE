@@ -1,4 +1,4 @@
-"""在 evaluation 目录统一离线评估指标、固定源配对和失败记录，只读取显式共享权重。"""
+"""在 evaluation 目录统一离线评估指标、固定目标配对和失败记录，只读取显式共享权重。"""
 
 import copy
 import hashlib
@@ -45,17 +45,17 @@ def _array(value, label):
     return np.ascontiguousarray(value)
 
 
-def match_predictions(prediction, references):
+def match_predictions(prediction, targets):
     """按去均值 SI-SDR 最大总分匹配1至5路源，仅确定一次评估排列。"""
     from torchmetrics.functional.audio.sdr import scale_invariant_signal_distortion_ratio
 
-    prediction, references = _array(prediction, "prediction[S,T]"), _array(references, "references[S,T]")
-    if prediction.shape != references.shape or not 1 <= prediction.shape[0] <= 5:
-        raise ValueError("盲分离匹配要求预测和参考形状一致，且源数为1至5")
-    if np.any(np.sum((references - references.mean(axis=-1, keepdims=True)) ** 2, axis=-1) <= 1e-8):
+    prediction, targets = _array(prediction, "prediction[S,T]"), _array(targets, "targets[S,T]")
+    if prediction.shape != targets.shape or not 1 <= prediction.shape[0] <= 5:
+        raise ValueError("盲分离匹配要求预测和参考形状一致，且目标数为1至5")
+    if np.any(np.sum((targets - targets.mean(axis=-1, keepdims=True)) ** 2, axis=-1) <= 1e-8):
         raise ValueError("盲分离匹配的有效参考包含静音或去均值后能量过低的源")
     target_count = prediction.shape[0]
-    estimate, expected = torch.from_numpy(prediction), torch.from_numpy(references)
+    estimate, expected = torch.from_numpy(prediction), torch.from_numpy(targets)
     with torch.inference_mode():
         pairwise = scale_invariant_signal_distortion_ratio(
             estimate[None, :, :].expand(target_count, -1, -1),
@@ -71,9 +71,9 @@ def match_predictions(prediction, references):
 
 
 class MetricSuite:
-    """按启用组计算逐源指标，分开记录计算失败和条件不适用。"""
+    """按启用组计算逐目标指标，分开记录计算失败和条件不适用。"""
 
-    def __init__(self, metrics, resource_root, device="cpu"):
+    def __init__(self, metrics, resource_root, device="cpu", has_targets=True, has_multiple_targets=True):
         """校验布尔开关、依赖和共享权重，提前构造需要复用的评估模型。"""
         self.metrics = copy.deepcopy(DEFAULT_METRICS)
         if metrics is not None:
@@ -92,29 +92,31 @@ class MetricSuite:
             raise RuntimeError("所选 CUDA 评估设备不可用")
         self.resource_root = Path(resource_root).expanduser().resolve()
         self.functions, self.resources, self.dependencies = {}, {}, {}
+        self._pesq_eligibility = {}
         self.dependencies["torch"] = _version("torch")
         self.dependencies["numpy"] = _version("numpy")
         if any(any(options.values()) for group, options in self.metrics.items() if group != "non_intrusive") or self.metrics["non_intrusive"]["srmr"]:
             self.dependencies["torchmetrics"] = _version("torchmetrics")
-        if any(self.metrics["signal"].values()):
+        if has_targets and any(self.metrics["signal"].values()):
             from torchmetrics.functional.audio.sdr import scale_invariant_signal_distortion_ratio, signal_distortion_ratio
             from torchmetrics.functional.audio.snr import scale_invariant_signal_noise_ratio, signal_noise_ratio
 
             self.functions.update(snr=signal_noise_ratio, si_snr=scale_invariant_signal_noise_ratio,
                                   sdr=signal_distortion_ratio, si_sdr=scale_invariant_signal_distortion_ratio)
-        if self.metrics["perceptual"]["pesq"]:
-            importlib.import_module("pesq")
+        if has_targets and self.metrics["perceptual"]["pesq"]:
+            pesq_module = importlib.import_module("pesq")
+            self._pesq_reference_errors = (pesq_module.BufferTooShortError, pesq_module.NoUtterancesError)
             from torchmetrics.functional.audio.pesq import perceptual_evaluation_speech_quality
 
             self.functions["pesq"] = perceptual_evaluation_speech_quality
             self.dependencies["pesq"] = _version("pesq")
-        if self.metrics["perceptual"]["stoi"] or self.metrics["perceptual"]["estoi"]:
+        if has_targets and (self.metrics["perceptual"]["stoi"] or self.metrics["perceptual"]["estoi"]):
             importlib.import_module("pystoi")
             from torchmetrics.functional.audio.stoi import short_time_objective_intelligibility
 
             self.functions["stoi"] = short_time_objective_intelligibility
             self.dependencies["pystoi"] = _version("pystoi")
-        if any(self.metrics["separation"].values()):
+        if has_multiple_targets and any(self.metrics["separation"].values()):
             from utils.evaluation.bss_metrics import fixed_bss_metrics
 
             self.functions["bss"] = fixed_bss_metrics
@@ -170,7 +172,7 @@ class MetricSuite:
 
     @staticmethod
     def _record(target, metric, value=None, status="ok", reason=""):
-        """构造统一逐源记录，并将非有限的计算结果明确记为失败。"""
+        """构造统一逐目标记录，并将非有限的计算结果明确记为失败。"""
         if status == "ok":
             value = float(value)
             if not np.isfinite(value):
@@ -187,13 +189,13 @@ class MetricSuite:
             return self.functions[name](estimate, reference, **BSS_PARAMETERS)
         return self.functions[name](estimate, reference, zero_mean=True)
 
-    def _paired(self, name, estimate, reference, noisy, sample_rate):
+    def _paired(self, name, estimate, reference, mixture_channel_waveform, sample_rate):
         """计算信号或感知指标，PESQ 高采样率转换仅用于该项计算。"""
         if name in SIGNAL_NAMES:
             improvement = name in {"snri", "si_snri", "sdri", "si_sdri"}
             base = name[:-1] if improvement else name
             enhanced = self._signal(base, estimate, reference)
-            return enhanced - self._signal(base, noisy, reference) if improvement else enhanced
+            return enhanced - self._signal(base, mixture_channel_waveform, reference) if improvement else enhanced
         if name == "pesq":
             if sample_rate not in {8000, 16000}:
                 if sample_rate < 16000:
@@ -206,19 +208,36 @@ class MetricSuite:
             return self.functions["pesq"](estimate, reference, sample_rate, "wb" if sample_rate == 16000 else "nb")
         return self.functions["stoi"](estimate, reference, sample_rate, extended=name == "estoi")
 
-    def evaluate(self, prediction, references, mixture, sample_rate, task, reference_channel=0):
-        """评估已配对的完整有效波形，返回逐源指标及其成功、失败或不适用原因。"""
+    def _reference_pesq_status(self, target, sample_rate):
+        """用同一 PESQ 数值实现预检参考资格，预测变化不改变资格集合。"""
+        values = target.detach().cpu().numpy()
+        key = sample_rate, values.size, hashlib.sha256(values.tobytes()).hexdigest()
+        if key not in self._pesq_eligibility:
+            try:
+                value = float(self._paired("pesq", target, target, target, sample_rate))
+                if not np.isfinite(value):
+                    raise RuntimeError("PESQ 参考自比较返回非有限值")
+                status = True, ""
+            except self._pesq_reference_errors as error:
+                status = False, f"参考无 PESQ 资格：{type(error).__name__}: {error}"
+            except Exception as error:
+                raise RuntimeError(f"PESQ 参考资格预检失败：{error}") from error
+            self._pesq_eligibility[key] = status
+        return self._pesq_eligibility[key]
+
+    def evaluate(self, prediction, targets, mixture, sample_rate, task, mixture_channel=0):
+        """评估已配对的完整有效波形，返回逐目标指标及其成功、失败或不适用原因。"""
         prediction, mixture = _array(prediction, "prediction[S,T]"), _array(mixture, "mixture[C,T]")
-        references = None if references is None else _array(references, "references[S,T]")
+        targets = None if targets is None else _array(targets, "targets[S,T]")
         if type(sample_rate) is not int or sample_rate <= 0:
             raise ValueError("sample_rate 必须为正整数")
-        if mixture.shape[-1] != prediction.shape[-1] or (references is not None and references.shape != prediction.shape):
-            raise ValueError("评估波形的源数和有效长度必须严格一致")
-        if type(reference_channel) is not int or not 0 <= reference_channel < mixture.shape[0]:
-            raise ValueError("reference_channel 超出 mixture 的通道范围")
+        if mixture.shape[-1] != prediction.shape[-1] or (targets is not None and targets.shape != prediction.shape):
+            raise ValueError("评估波形的目标数和有效长度必须严格一致")
+        if type(mixture_channel) is not int or not 0 <= mixture_channel < mixture.shape[0]:
+            raise ValueError("mixture_channel 超出 mixture 的通道范围")
         estimate = torch.from_numpy(prediction).to(self.device)
-        expected = None if references is None else torch.from_numpy(references).to(self.device)
-        noisy = torch.from_numpy(mixture[reference_channel]).to(self.device)
+        expected = None if targets is None else torch.from_numpy(targets).to(self.device)
+        mixture_channel_waveform = torch.from_numpy(mixture[mixture_channel]).to(self.device)
         records = []
         for target in range(prediction.shape[0]):
             reference_error = None
@@ -230,13 +249,16 @@ class MetricSuite:
                         continue
                     label = SIGNAL_NAMES.get(name, name.upper())
                     if expected is None:
-                        records.append(self._record(target, label, status="not_applicable", reason="缺少参考源"))
+                        records.append(self._record(target, label, status="not_applicable", reason="缺少参考目标"))
+                    elif name == "pesq" and not self._reference_pesq_status(expected[target], sample_rate)[0]:
+                        records.append(self._record(target, label, status="not_applicable",
+                                                    reason=self._reference_pesq_status(expected[target], sample_rate)[1]))
                     elif reference_error:
                         records.append(self._record(target, label, status="failed", reason=reference_error))
                     else:
                         try:
                             with torch.inference_mode():
-                                value = self._paired(name, estimate[target], expected[target], noisy, sample_rate)
+                                value = self._paired(name, estimate[target], expected[target], mixture_channel_waveform, sample_rate)
                             records.append(self._record(target, label, value))
                         except Exception as error:
                             records.append(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}"))
@@ -269,7 +291,7 @@ class MetricSuite:
                         raise ValueError("SIR/SAR 的完整参考包含静音或能量过低的源")
                     # 本地精确求解适配兼容 NumPy 2，并避开 Windows MKL 的 Torch batch 限制。
                     _, sir, sar = self.functions["bss"](
-                        references.astype(np.float64), prediction.astype(np.float64),
+                        targets.astype(np.float64), prediction.astype(np.float64),
                         compute_permutation=False, **BSS_PARAMETERS,
                     )
                     values = {"SIR": sir, "SAR": sar}

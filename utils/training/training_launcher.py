@@ -1,10 +1,9 @@
 """启动训练进程并管理设备、DDP及退出清理，随后可在独立进程中自动推理评估。"""
 
-import json
 import os
 import signal
 import socket
-import tempfile
+import sys
 import threading
 from contextlib import contextmanager
 from datetime import timedelta
@@ -89,57 +88,55 @@ def _spawn_training(worker, config, world_size):
 
 
 def _launch_training(worker, config):
-    """校验训练资源，终轮完成后按独立状态运行可选的自动评估。"""
+    """校验资源，协调冻结启动，并在冻结目录执行训练或完整进度修复。"""
     if not callable(worker):
-        raise TypeError("worker 必须是模块顶层定义的可调用训练函数")
-    runtime = config["runtime"]
-    enabled = automatic_evaluation_enabled(config)
-    managed = os.environ.get(MANAGED_ENV) == "1"
-    automatic = enabled and not managed
-    # 已完成训练的重启只进入后处理，不再次创建模型、数据集或训练日志。
-    if not managed and runtime.get("resume_path"):
-        completed = load_completed_training(runtime["resume_path"], config["trainer"]["epochs"])
-        if completed is not None:
-            validate_completed_resume(
-                completed, config, Path(worker.__globals__["__file__"]).resolve().parent,
-                worker.__globals__.get("Model"), worker.__globals__.get("Loss"),
-            )
-            return {"training_status": "completed", "experiment_dir": completed["experiment_dir"],
-                    "automatic_evaluation": run_automatic_evaluation(completed["experiment_dir"], enabled=enabled)}
+        raise TypeError("worker 必须是模块顶层训练函数")
+    runtime, trainer = config["runtime"], config["trainer"]
     use_cuda = runtime["device"] == "cuda" or (runtime["device"] == "auto" and torch.cuda.is_available())
+    if runtime["device"] == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("配置要求 CUDA，但当前 CUDA 不可用")
     gpu_ids = runtime["gpu_ids"]
     if use_cuda and (not gpu_ids or len(set(gpu_ids)) != len(gpu_ids) or
-                     any(not isinstance(item, int) or item < 0 or item >= torch.cuda.device_count() for item in gpu_ids)):
+                     any(type(item) is not int or item < 0 or item >= torch.cuda.device_count() for item in gpu_ids)):
         raise ValueError(f"runtime.gpu_ids 无效，可用 GPU 数为 {torch.cuda.device_count()}")
     world_size = len(gpu_ids) if use_cuda else runtime["cpu_processes"]
-    trainer = config["trainer"]
     if trainer["global_batch_size"] % (world_size * trainer["micro_batch_size"]):
-        raise ValueError("global batch size 必须能被进程数与per-rank micro-batch size的乘积整除")
-    os.environ["PYTHONHASHSEED"] = str(runtime["seed"])
-    if automatic:
-        with tempfile.TemporaryDirectory(prefix="core_training_") as temporary:
-            event_path = Path(temporary) / "experiment.json"
-            old_event = os.environ.get("CORE_DSE_QUEUE_EVENT_FILE")
-            os.environ["CORE_DSE_QUEUE_EVENT_FILE"] = str(event_path)
-            try:
-                _spawn_training(worker, config, world_size)
-                if not event_path.is_file():
-                    raise RuntimeError("训练结束但没有报告实验目录，不能自动推理评估")
-                directory = json.loads(event_path.read_text(encoding="utf-8"))["experiment_dir"]
-                if load_completed_training(directory, trainer["epochs"]) is None:
-                    raise RuntimeError("训练未提交目标 epoch 的完整断点")
-            finally:
-                if old_event is None:
-                    os.environ.pop("CORE_DSE_QUEUE_EVENT_FILE", None)
-                else:
-                    os.environ["CORE_DSE_QUEUE_EVENT_FILE"] = old_event
-        evaluation = run_automatic_evaluation(directory, enabled=enabled)
-        if evaluation.get("status") == "eval_failed":
-            print(f"训练已完成，自动推理评估失败：{evaluation.get('error')}", flush=True)
-        return {"training_status": "completed", "experiment_dir": directory, "automatic_evaluation": evaluation}
+        raise ValueError("global batch size 必须能被进程数与每卡微批量的乘积整除")
+    completed = load_completed_training(runtime["resume_path"], trainer["epochs"]) if runtime["resume_path"] else None
+    if completed is None:
+        model_class = worker.__globals__["Model"]
+        required_device = getattr(model_class, "required_device", None)
+        if required_device is not None and required_device != ("cuda" if use_cuda else "cpu"):
+            raise ValueError(f"{model_class.__name__} 官方后端要求 {required_device} 设备")
+        dependency_check = getattr(sys.modules[model_class.__module__], "validate_official_dependencies", None)
+        if dependency_check is not None:
+            dependency_check()
+    if not os.environ.get("CORE_DSE_PREPARED_EXPERIMENT"):
+        from utils.training.frozen_training import run_frozen_training
+        return run_frozen_training(worker, config)
+    from utils.training.experiment_snapshot import validate_resume_code
+    from utils.training.automatic_evaluation import reconcile_completed_training
+    entry = Path(worker.__globals__["__file__"]).resolve()
+    directory = Path(os.environ["CORE_DSE_PREPARED_EXPERIMENT"]).resolve()
+    if entry.parent != directory / "codes":
+        raise ValueError("实际训练入口不属于预建实验快照")
+    validate_resume_code(directory, entry.parent)
+    if runtime["resume_path"]:
+        completed = load_completed_training(runtime["resume_path"], trainer["epochs"])
+        if completed is not None:
+            validate_completed_resume(
+                completed, config, entry.parent, worker.__globals__["Model"], worker.__globals__["Loss"],
+                worker.__globals__["Dataset"], worker.__globals__["Task"], entry.name,
+            )
+            reconcile_completed_training(directory)
+            from utils.training.experiment_snapshot import report_queue_experiment
+            report_queue_experiment(directory)
+            return {"training_status": "completed", "experiment_dir": str(directory)}
     if world_size > 1:
-        return _spawn_training(worker, config, world_size)
-    return worker(0, config, 1, None)
+        _spawn_training(worker, config, world_size)
+    else:
+        worker(0, config, 1, None)
+    return {"training_status": "completed", "experiment_dir": str(directory)}
 
 
 def launch_training(worker, config):

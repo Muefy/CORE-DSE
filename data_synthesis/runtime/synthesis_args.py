@@ -7,6 +7,8 @@ from pathlib import Path
 
 import soundfile as sf
 
+from data_synthesis.scene.array_geometry import get_array_positions, validate_scene_feasibility
+
 
 SPLITS = ("train", "valid", "test")
 SCENARIOS = ("normal", "hard", "harder")
@@ -175,6 +177,8 @@ def _validate_effective(config):
     if config["target_type"] not in ("early", "dry"):
         raise ValueError("target_type 必须为 early 或 dry")
     config["early_ms"] = _number(config["early_ms"], "early_ms", minimum=0.0, strict_minimum=True)
+    if round(config["early_ms"] * config["sample_rate"] / 1000) < 1:
+        raise ValueError("early_ms对应的采样点数必须至少为1")
     config["significant_threshold"] = _number(config["significant_threshold"], "significant_threshold", minimum=0.0, maximum=1.0, strict_minimum=True)
     config["noise_split_ratios"] = _probabilities(config["noise_split_ratios"], 3, "noise_split_ratios")
     for key in ("snr_db", "sir_db"):
@@ -205,11 +209,14 @@ def _validate_effective(config):
         config[key] = _pair(config[key], key, minimum=0.0, positive=True)
     config["array_height"] = _pair(config["array_height"], "array_height", minimum=0.0)
     config["min_speaker_angle_deg"] = _number(config["min_speaker_angle_deg"], "min_speaker_angle_deg", minimum=0.0, maximum=180.0)
+    if config["min_speaker_angle_deg"] >= 180:
+        raise ValueError("min_speaker_angle_deg必须处于[0,180)")
     config["elevation_deg"] = _pair(config["elevation_deg"], "elevation_deg", minimum=-90.0, maximum=90.0)
     if config["scenario"] == "normal" and config["elevation_deg"] != [0.0, 0.0]:
         raise ValueError("normal 是二维场景，elevation_deg 必须为 [0,0]")
     config["diffuse_probability"] = _number(config["diffuse_probability"], "diffuse_probability", minimum=0.0, maximum=1.0)
     config["sound_speed"] = _number(config["sound_speed"], "sound_speed", minimum=0.0, strict_minimum=True)
+    validate_scene_feasibility(config, upper, get_array_positions(config))
 
 
 def validate_args(args, scenario):

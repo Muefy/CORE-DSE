@@ -1,5 +1,6 @@
 """从真实冻结入口启动独立推理进程，管理 GPU 可见性、状态回调和整个子进程树。"""
 
+import ast
 import hashlib
 import json
 import os
@@ -129,20 +130,53 @@ def _frozen_entry(experiment):
     inference = info.get("inference")
     if not isinstance(inference, dict) or not inference.get("entry"):
         raise ValueError("实验没有冻结推理入口；本入口仅适用于已保存推理工具的新实验")
-    code_root = experiment / "codes"
-    checksums = inference.get("code_sha256")
-    if not isinstance(checksums, dict) or not checksums or inference["entry"] not in checksums:
+    code_root = (experiment / "codes").resolve()
+    training_checksums, inference_checksums = info.get("code_sha256"), inference.get("code_sha256")
+    if (not isinstance(training_checksums, dict) or not training_checksums
+            or not isinstance(inference_checksums, dict) or not inference_checksums
+            or inference["entry"] not in inference_checksums):
         raise ValueError("冻结推理信息缺少完整的 code_sha256 校验表")
+    if any(training_checksums[key] != value for key, value in inference_checksums.items() if key in training_checksums):
+        raise ValueError("训练与推理冻结校验表存在冲突")
+    checksums = {**training_checksums, **inference_checksums}
     for relative, checksum in checksums.items():
+        if (not isinstance(relative, str) or Path(relative).is_absolute() or ".." in Path(relative).parts
+                or not isinstance(checksum, str) or len(checksum) != 64
+                or any(character not in "0123456789abcdef" for character in checksum)):
+            raise ValueError("冻结推理校验表包含非法路径或 SHA256")
         path = (code_root / relative).resolve()
         if not path.is_relative_to(code_root) or not path.is_file():
             raise FileNotFoundError(f"冻结推理源码不存在或越界：{relative}")
-        # YAML 是用户可编辑的测试集配置，不参与源码完整性限制。
-        if path.suffix == ".py" and hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
+        if hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
             raise ValueError(f"冻结推理源码 SHA256 不一致：{relative}")
+    actual_python = {path.relative_to(code_root).as_posix() for path in code_root.rglob("*.py") if path.is_file()}
+    declared_python = {relative for relative in checksums if Path(relative).suffix == ".py"}
+    if actual_python != declared_python:
+        raise ValueError(f"冻结源码清单与实际 .py 不一致，未记录={sorted(actual_python-declared_python)}，缺失={sorted(declared_python-actual_python)}")
     entry = (code_root / inference["entry"]).resolve()
     if not entry.is_relative_to(code_root) or not entry.is_file():
         raise FileNotFoundError(f"冻结推理入口不存在或越界：{entry}")
+    # 静态核对本地导入闭包，避免删掉一项校验记录后仍执行未记录的 helper。
+    for relative in checksums:
+        path = code_root / relative
+        if path.suffix != ".py":
+            continue
+        package = list(Path(relative).parts[:-1])
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                prefix = package[:len(package) - node.level + 1] if node.level else []
+                module = ".".join(prefix + ([node.module] if node.module else []))
+                names = [module, *[f"{module}.{alias.name}" for alias in node.names]]
+            for name in names:
+                if not name:
+                    continue
+                candidate = code_root.joinpath(*name.split("."))
+                for dependency in (candidate.with_suffix(".py"), candidate / "__init__.py"):
+                    if dependency.is_file() and dependency.relative_to(code_root).as_posix() not in checksums:
+                        raise ValueError(f"冻结校验表缺少本地依赖：{dependency.relative_to(code_root)}")
     return entry, inference
 
 
@@ -252,6 +286,9 @@ def inference_entry_main(entry_path, model_class, expected_task, config_path, ov
     entry = Path(entry_path).resolve()
     frozen = entry.parent.name == "codes" and (entry.parent / "experiment_info.json").is_file()
     if frozen:
+        recorded_entry, _ = _frozen_entry(entry.parent.parent)
+        if recorded_entry != entry:
+            raise ValueError("直接运行的入口不是本实验记录的冻结入口")
         from utils.inference.inference_engine import execute_frozen_inference
 
         job_file = os.environ.get("CORE_DSE_INFERENCE_JOB")
