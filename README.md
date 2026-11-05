@@ -60,6 +60,20 @@ Adam 默认峰值学习率为1e-3，最低1e-6，按实际更新总数预热10%�
 
 逐 DOA 分离必须提供方向；多参考源数据可通过 `data_synthesis/` 生成，统一六列 CSV 见下文。增强 CSV 也可使用同名 clean 配对，或通过 `reference_column` 指定参考路径列。
 
+旧合成数据也提供可直接导入的专用读取器，无需移动音频或转换CSV：
+
+| 专用脚本 | Dataset 类 | 旧CSV训练必需列 |
+|---|---|---|
+| `utils/data/dataloader_legacy_normal.py` | `LegacyNormalDataset` | `filename`、`target_doa_deg` |
+| `utils/data/dataloader_legacy_hard.py` | `LegacyHardDataset` | `filename`、`num_speakers`、`target_doa_sph_deg` |
+| `utils/data/dataloader_legacy_harder.py` | `LegacyHarderDataset` | 同Hard，适用v1、v2及v2 dry |
+
+`data_path` 指向旧 `<split>/noisy/`，`csv_path` 指向 `<split>/<split>.csv`；默认读取同级 `clean/` 中CSV文件名完全相同的参考，也可显式设置 `clean_path`。各类的 `CSV_COLUMNS` 列出原生成脚本的完整表头；额外声学字段保留原样，单元素干扰元组及不适用的 `nan` 不影响目标读取。Normal使用二维方位角并固定场景人数为2；Hard/Harder使用三维目标方向和CSV中的实际人数，监督源数始终为1。
+
+三个脚本顶部 `args` 用于直接运行时预览首条样本。用于训练时，将训练入口的Dataset导入改为相应专用类并继续使用训练YAML传参；例如二维选择 `LegacyNormalDataset as Dataset`，三维选择 `LegacyHardDataset as Dataset` 或 `LegacyHarderDataset as Dataset`。Normal/Hard及Harder v1默认6通道，Harder v2/v2 dry需设置 `num_channels=8`，模型通道数也须匹配。专用读取器不会裁掉通道、重新归一化或转换early/dry参考。
+
+旧数据仅含一条目标clean，不能直接充当全源分离数据；新六列CSV继续使用公共Dataset，旧格式专用类会明确拒绝该格式。现有训练入口默认导入保持不变。
+
 自定义 Dataset 提供 `source_counts`、`set_epoch()`、`state_dict()`、`load_state_dict()`。样本字典使用 `uid`、`noisy[C,T]`、`references[S,T]`、`length`、`sample_rate`、`source_count`，另可提供 `doa[S,D]` 和 `scene_speaker_count`。场景人数未知时保留空值，不能把单路监督当成单人场景。
 
 任务输出统一为 `[B,S,T]`；固定对应任务先逐源计算，再平均每条mixture。盲分离按所选损失执行 PIT，指标复用该排列。支持单输入固定源数模型，也支持显式声明 `forward(noisy, source_count=S)` 的已知源数模型；不估计人数、不截断或补齐错误输出。
