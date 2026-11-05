@@ -42,10 +42,10 @@ def write_yaml(path, configuration):
 
 def read_inference_options(path, overrides=None, replace_sections=None):
     """先整节替换、再递归覆盖，保留引用直到实验路径已确定。"""
-    source = Path(path).expanduser().resolve()
-    if not source.is_file():
-        raise FileNotFoundError(f"推理 YAML 不存在：{source}")
-    configuration = OmegaConf.load(source)
+    options_path = Path(path).expanduser().resolve()
+    if not options_path.is_file():
+        raise FileNotFoundError(f"推理 YAML 不存在：{options_path}")
+    configuration = OmegaConf.load(options_path)
     return apply_config_overrides(configuration, overrides=overrides, replace_sections=replace_sections)
 
 
@@ -114,7 +114,7 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         raise ValueError("datasets 必须为非空列表")
     data_defaults = train.get("validation_dataset", {})
     names = set()
-    fields = {"name", "root", "noisy_dir", "clean_dir", "csv_path", "dimension", "filename_column", "doa_column", "references_column", "doas_column", "source_count_column", "reference_channel", "num_channels", "sample_rate", "noisy_suffix", "clean_suffix", "source_count"}
+    fields = {"name", "root", "noisy_dir", "clean_dir", "csv_path", "dimension", "filename_column", "doa_column", "references_column", "doas_column", "target_count_column", "reference_channel", "num_channels", "sample_rate", "noisy_suffix", "clean_suffix", "target_count"}
     for item in datasets:
         if not isinstance(item, dict) or set(item) - fields:
             raise ValueError("每个 dataset 必须为映射且不能含未知参数")
@@ -135,7 +135,7 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
             "reference_channel": data_defaults.get("reference_channel", 0),
             "dimension": data_defaults.get("dimension", 3 if expected_task == "extraction_3d" else 2),
             "filename_column": "filename", "references_column": "references", "doas_column": "doas",
-            "source_count_column": "source_count", "source_count": None,
+            "target_count_column": "target_count", "target_count": None,
             "noisy_suffix": "", "clean_suffix": "",
         }
         for field, value in defaults.items():
@@ -155,6 +155,6 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
             raise ValueError("测试集采样率与训练配置不一致，框架不隐式重采样")
         if expected_task in {"extraction_2d", "extraction_3d"} and item["dimension"] != (2 if expected_task.endswith("2d") else 3):
             raise ValueError("测试集 DOA dimension 与推理任务不一致")
-        if item["source_count"] is not None and (type(item["source_count"]) is not int or item["source_count"] < 1):
-            raise ValueError("source_count 必须为正整数或 null")
+        if item["target_count"] is not None and (type(item["target_count"]) is not int or item["target_count"] < 1):
+            raise ValueError("target_count 必须为正整数或 null")
     return config, train, information

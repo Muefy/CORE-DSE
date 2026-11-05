@@ -1,8 +1,8 @@
-"""为每条混合冻结逐源语音与循环噪声区间，保持人数和时长变化时的来源前缀。"""
+"""冻结各说话人原始音频及循环噪声区间，保持人数和时长变化时的音频前缀。"""
 
 import math
 
-from data_synthesis.runtime.random_seed import make_rng, stage_seed
+from data_synthesis.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
 
 
 def _segment(record, start, frames):
@@ -26,11 +26,11 @@ def _speaker_count(config, index):
     return int(rng.choice(list(range(lower, upper + 1)), p=config.get("speaker_probabilities")))
 
 
-def _speech_plan(records, speaker_id, source_index, config, index, frames):
+def _plan_speaker_audio(records, speaker_id, speaker_index, config, index, frames):
     """按独立源序号选文件和首起点，后续拼接不影响其他源或噪声。"""
     if not records:
         raise ValueError(f"说话人 {speaker_id!r} 没有可用 utterance")
-    rng = make_rng(config["seed"], config["split"], index, "speech_source", source_index)
+    rng = make_rng(config["seed"], config["split"], index, "speaker_audio", speaker_index)
     record = records[int(rng.randint(len(records)))]
     # 首起点不使用目标时长作为上界，短版本因此始终是长版本的原始内容前缀。
     start = int(rng.randint(int(record["frames"])))
@@ -47,18 +47,18 @@ def _speech_plan(records, speaker_id, source_index, config, index, frames):
             record = records[int(rng.randint(len(records)))]
             start = 0
     return {
-        "speaker_id": str(speaker_id), "source_index": int(source_index), "channel": 0,
+        "speaker_id": str(speaker_id), "speaker_index": int(speaker_index), "channel": 0,
         "sample_rate": int(config["sample_rate"]), "frames": int(frames),
-        "seed": stage_seed(config["seed"], config["split"], index, "speech_source", source_index),
+        "seed": stage_seed(config["seed"], config["split"], index, "speaker_audio", speaker_index),
         "segments": segments,
     }
 
 
-def _noise_plan(records, config, index, frames):
+def _plan_noise_audio(records, config, index, frames):
     """冻结噪声文件和起点，用最多两个读取区间描述一个循环周期。"""
     if not records:
         raise ValueError(f"{config['split']} 的噪声池为空")
-    rng = make_rng(config["seed"], config["split"], index, "noise_source")
+    rng = make_rng(config["seed"], config["split"], index, "noise_audio")
     record = records[int(rng.randint(len(records)))]
     file_frames = int(record["frames"])
     if file_frames <= 0:
@@ -71,7 +71,7 @@ def _noise_plan(records, config, index, frames):
         segments.append(_segment(record, 0, template_frames - first))
     return {
         "channel": 0, "sample_rate": int(config["sample_rate"]), "frames": int(frames),
-        "seed": stage_seed(config["seed"], config["split"], index, "noise_source"),
+        "seed": stage_seed(config["seed"], config["split"], index, "noise_audio"),
         "segments": segments,
         "loop": {
             "method": "circular_repeat", "start_frame": start, "period_frames": file_frames,
@@ -82,7 +82,7 @@ def _noise_plan(records, config, index, frames):
     }
 
 
-def plan_sources(indexes, split_config, index):
+def plan_audio(indexes, split_config, index):
     """冻结说话人顺序及每个原始片段，声学重试不得重新生成此计划。"""
     if isinstance(index, bool) or not isinstance(index, int) or index < 0:
         raise ValueError("样本 index 必须为非负整数")
@@ -94,21 +94,23 @@ def plan_sources(indexes, split_config, index):
     frames = int(round(float(split_config["duration"]) * int(split_config["sample_rate"])))
     if frames <= 0:
         raise ValueError("片段采样点数必须为正数")
-    count = _speaker_count(split_config, index)
+    speaker_count = _speaker_count(split_config, index)
     speech_index = indexes["speech"][split]
     speaker_ids = speech_index["speaker_ids"]
-    if not 1 <= count <= len(speaker_ids):
-        raise ValueError(f"需要 {count} 名不同说话人，但 {split} 只有 {len(speaker_ids)} 名")
+    if not 1 <= speaker_count <= len(speaker_ids):
+        raise ValueError(f"需要 {speaker_count} 名不同说话人，但 {split} 只有 {len(speaker_ids)} 名")
     # 固定全池排列再取前缀，增加人数时不会替换已有说话人或改变源的顺序。
     order = make_rng(split_config["seed"], split, index, "speaker_order").permutation(len(speaker_ids))
-    selected = [str(speaker_ids[int(position)]) for position in order[:count]]
+    selected = [str(speaker_ids[int(position)]) for position in order[:speaker_count]]
     speech = [
-        _speech_plan(speech_index["files"][speaker_id], speaker_id, slot, split_config, index, frames)
+        _plan_speaker_audio(speech_index["files"][speaker_id], speaker_id, slot, split_config, index, frames)
         for slot, speaker_id in enumerate(selected)
     ]
     return {
-        "version": 1, "split": split, "index": int(index), "sample_id": f"{index + 1:06d}",
+        "version": 2, "random_rule_version": RANDOM_RULE_VERSION,
+        "split": split, "index": int(index), "sample_id": f"{index + 1:06d}",
         "sample_rate": int(split_config["sample_rate"]), "frames": frames,
-        "num_speakers": int(count), "speaker_ids": selected, "target_index": 0,
-        "speech": speech, "noise": _noise_plan(indexes["noise"][split], split_config, index, frames),
+        "num_speakers": int(speaker_count), "speaker_ids": selected, "target_index": 0,
+        "speaker_audio": speech,
+        "noise_audio": _plan_noise_audio(indexes["noise"][split], split_config, index, frames),
     }

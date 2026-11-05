@@ -9,9 +9,9 @@ from data_synthesis.scene.array_geometry import (
 )
 
 
-def _sample_source(config, rng, room, center, existing):
+def _sample_emitter(config, rng, room, center, existing, distance_range):
     """在已固定房间和阵列中抽取满足球面角间隔的合法方向及距离。"""
-    minimum, maximum = checked_range(config["source_distance"], "source_distance", positive=True)
+    minimum, maximum = checked_range(distance_range, "声源距离", positive=True)
     for _ in range(int(config["direction_max_trials"])):
         direction = uniform_sphere_direction(config, rng)
         if any(spherical_angle_distance(direction, old) < config["min_speaker_angle_deg"] for old in existing):
@@ -24,9 +24,9 @@ def _sample_source(config, rng, room, center, existing):
     raise SceneSamplingError("Harder固定阵列下无法采样合法的方向与距离")
 
 
-def sample_scene(config, rng, num_speakers, array_positions, include_noise_source):
+def sample_scene(config, rng, speaker_count, array_positions, include_point_noise):
     """按房型概率采样房间，并返回球面方向约束的多说话人场景。"""
-    validate_scene_inputs(config, num_speakers, array_positions)
+    validate_scene_inputs(config, speaker_count, array_positions)
     profiles = config["room_profiles"]
     if not isinstance(profiles, dict) or not profiles:
         raise ValueError("room_profiles必须是非空房型字典")
@@ -41,13 +41,13 @@ def sample_scene(config, rng, num_speakers, array_positions, include_noise_sourc
             room, rt60 = sample_room_parameters(config, rng, profiles[room_type])
             center = sample_center(room, array_positions, config, rng)
             directions, distances = [], []
-            for _ in range(int(num_speakers)):
-                direction, distance = _sample_source(config, rng, room, center, directions)
+            for _ in range(int(speaker_count)):
+                direction, distance = _sample_emitter(config, rng, room, center, directions, config["speaker_distance"])
                 directions.append(direction)
                 distances.append(distance)
             noise_direction, noise_distance = (None, None)
-            if include_noise_source:
-                noise_direction, noise_distance = _sample_source(config, rng, room, center, [])
+            if include_point_noise:
+                noise_direction, noise_distance = _sample_emitter(config, rng, room, center, [], config["noise_distance"])
             return build_scene(room, rt60, center, array_positions, directions, distances,
                                noise_direction, noise_distance, room_type, config)
         except SceneSamplingError:

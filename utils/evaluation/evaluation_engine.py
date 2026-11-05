@@ -24,9 +24,9 @@ def prepare_evaluation(config, datasets):
             raise ValueError(f"已有预测与 dataset={dataset['name']} 的 mixture 清单不一致")
         for sample in samples:
             rows = indexed[sample["uid"]]
-            if sample["source_count"] is None:
-                sample["source_count"] = len(rows)
-            if len(rows) != sample["source_count"]:
+            if sample["target_count"] is None:
+                sample["target_count"] = len(rows)
+            if len(rows) != sample["target_count"]:
                 raise ValueError(f"已有预测源数不一致：{sample['uid']}")
             for row in rows:
                 path = absolute_path(row["prediction_path"], run)
@@ -52,7 +52,7 @@ def create_metric_suite(config):
 def read_prediction_audio(rows, sample):
     """读取已保存的 PCM16 预测，保留量化后的数值并检查完整源数与长度。"""
     prediction = np.stack([sf.read(row["prediction_path"], dtype="float32")[0] for row in rows])
-    if prediction.shape != (sample["source_count"], sample["num_samples"]) or not np.isfinite(prediction).all():
+    if prediction.shape != (sample["target_count"], sample["num_samples"]) or not np.isfinite(prediction).all():
         raise ValueError(f"PCM16 预测形状或数值错误：{sample['uid']}")
     return prediction
 
@@ -63,11 +63,11 @@ def finalize_evaluation(run, task, prediction_records, suite):
     for dataset, samples, indexed in prediction_records:
         predictions, metrics = [], []
         for position, sample in enumerate(samples, 1):
-            rows = sorted(indexed[sample["uid"]], key=lambda row: int(row["source_index"]))
+            rows = sorted(indexed[sample["uid"]], key=lambda row: int(row["target_index"]))
             count = len(rows)
-            if sample["source_count"] is None:
-                sample["source_count"] = count
-            if count != sample["source_count"] or [int(row["source_index"]) for row in rows] != list(range(count)):
+            if sample["target_count"] is None:
+                sample["target_count"] = count
+            if count != sample["target_count"] or [int(row["target_index"]) for row in rows] != list(range(count)):
                 raise ValueError(f"worker 的预测源数不完整：{sample['uid']}")
             mixture, references = read_sample(sample, dataset)
             prediction = read_prediction_audio(rows, sample)
@@ -76,12 +76,12 @@ def finalize_evaluation(run, task, prediction_records, suite):
 
                 prediction, permutation = match_predictions(prediction, references)
                 rows = [rows[int(index)] for index in permutation]
-                original_order = [int(row["prediction_source_index"]) for row in rows]
-                for source, row in enumerate(rows):
-                    row.update(source_index=source, permutation=json.dumps(original_order), matching="si_sdr")
-            for source, row in enumerate(rows):
-                row.update(source_index=source, source_count=count,
-                           reference_path=sample["reference_paths"][source] if references is not None else "")
+                original_order = [int(row["prediction_target_index"]) for row in rows]
+                for target, row in enumerate(rows):
+                    row.update(target_index=target, permutation=json.dumps(original_order), matching="si_sdr")
+            for target, row in enumerate(rows):
+                row.update(target_index=target, target_count=count,
+                           reference_path=sample["reference_paths"][target] if references is not None else "")
             predictions.extend(rows)
             if suite is not None:
                 for row in suite.evaluate(prediction, references, mixture, sample["sample_rate"], task,
@@ -89,10 +89,10 @@ def finalize_evaluation(run, task, prediction_records, suite):
                     metrics.append({"uid": sample["uid"], **row})
                     if row["status"] == "failed":
                         with (run / "run.log").open("a", encoding="utf-8") as log:
-                            log.write(f"metric_failed dataset={dataset['name']} uid={sample['uid']} source={row['source_index']} metric={row['metric']} reason={row['reason']}\n")
+                            log.write(f"metric_failed dataset={dataset['name']} uid={sample['uid']} target={row['target_index']} metric={row['metric']} reason={row['reason']}\n")
             print(f"stage={'evaluate' if suite else 'index'} dataset={dataset['name']} mixture={position}/{len(samples)} uid={sample['uid']}", flush=True)
-        predictions.sort(key=lambda row: (row["uid"], int(row["source_index"])))
-        metrics.sort(key=lambda row: (row["uid"], row["source_index"], row["metric"]))
+        predictions.sort(key=lambda row: (row["uid"], int(row["target_index"])))
+        metrics.sort(key=lambda row: (row["uid"], row["target_index"], row["metric"]))
         write_csv(run / dataset["name"] / "predictions.csv", predictions, PREDICTION_FIELDS)
         write_csv(run / dataset["name"] / "metrics.csv", metrics, METRIC_FIELDS)
         summaries.extend(summarize_metrics(dataset["name"], samples, metrics))

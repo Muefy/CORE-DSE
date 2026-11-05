@@ -29,8 +29,8 @@ datasets:
     doa_column: null  # 单目标 DOA 字段；null 按 dimension 选择训练格式
     references_column: references  # 多参考路径列表，相对 CSV 所在目录
     doas_column: doas  # 与各参考同序的方向列表
-    source_count_column: source_count  # 无参考时声明实际输出源数的字段
-    source_count: null  # 无参考时也可显式固定源数，单路任务自动为 1
+    target_count_column: target_count  # 无参考时声明实际输出源数的字段
+    target_count: null  # 无参考时也可显式固定源数，单路任务自动为 1
     noisy_suffix: ""  # 旧命名可填写 _noisy.wav；空字符串表示同名配对
     clean_suffix: ""  # 与 noisy_suffix 配套，如 _clean.wav
 

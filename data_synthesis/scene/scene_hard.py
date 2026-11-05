@@ -9,13 +9,13 @@ from data_synthesis.scene.array_geometry import (
 )
 
 
-def sample_scene(config, rng, num_speakers, array_positions, include_noise_source):
+def sample_scene(config, rng, speaker_count, array_positions, include_point_noise):
     """先抽距离及独立方位/俯仰角，再求容纳全部声源的阵列位置。"""
-    validate_scene_inputs(config, num_speakers, array_positions)
+    validate_scene_inputs(config, speaker_count, array_positions)
     minimum_angle = float(config["min_speaker_angle_deg"])
     elevation = checked_range(config["elevation_deg"], "elevation_deg")
-    if num_speakers > 1 and (num_speakers * minimum_angle >= 360
-                            or (num_speakers - 1) * minimum_angle >= elevation[1] - elevation[0]):
+    if speaker_count > 1 and (speaker_count * minimum_angle >= 360
+                            or (speaker_count - 1) * minimum_angle >= elevation[1] - elevation[0]):
         raise ValueError("Hard说话人数与独立角度间隔不相容")
     trials = int(config["scene_max_trials"])
     for _ in range(trials):
@@ -26,8 +26,8 @@ def sample_scene(config, rng, num_speakers, array_positions, include_noise_sourc
         for _ in range(trials):
             directions, distances = [], []
             try:
-                for _ in range(int(num_speakers)):
-                    distance = float(rng.uniform(*config["source_distance"]))
+                for _ in range(int(speaker_count)):
+                    distance = float(rng.uniform(*config["speaker_distance"]))
                     for _ in range(int(config["direction_max_trials"])):
                         direction = [float(rng.uniform(0.0, 360.0)), float(rng.uniform(*elevation))]
                         if all(circular_angle_distance(direction[0], old[0]) > minimum_angle
@@ -37,10 +37,10 @@ def sample_scene(config, rng, num_speakers, array_positions, include_noise_sourc
                         raise SceneSamplingError("Hard独立方位角和俯仰角间隔采样失败")
                     directions.append(direction)
                     distances.append(distance)
-                noise_distance = float(rng.uniform(*config["source_distance"])) if include_noise_source else None
-                noise_direction = uniform_sphere_direction(config, rng) if include_noise_source else None
+                noise_distance = float(rng.uniform(*config["noise_distance"])) if include_point_noise else None
+                noise_direction = uniform_sphere_direction(config, rng) if include_point_noise else None
                 offsets = [direction_to_unit(*doa) * distance for doa, distance in zip(directions, distances)]
-                if include_noise_source:
+                if include_point_noise:
                     offsets.append(direction_to_unit(*noise_direction) * noise_distance)
                 center = sample_center(room, array_positions, config, rng, np.asarray(offsets))
                 return build_scene(room, rt60, center, array_positions, directions, distances,

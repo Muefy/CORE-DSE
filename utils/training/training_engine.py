@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 from utils.data.batch_adapter import to_device
+from utils.data.data_contract import get_target_count
 from utils.training.checkpoint_manager import CheckpointManager
 from utils.training.automatic_evaluation import capture_execution_device
 from utils.training.distributed_training import (
@@ -142,7 +143,7 @@ class TrainingEngine:
                 (losses.mean() / self.accumulation).backward()
             total_loss += losses.detach().double().sum().item()
             count += len(losses)
-            target_queries += len(losses) * batch["source_count"]
+            target_queries += len(losses) * get_target_count(batch)
             if update:
                 norm = torch.nn.utils.clip_grad_norm_(self.task.model.parameters(), self.trainer["clip_grad_norm"])
                 require_finite(norm, self.device, f"梯度epoch={epoch}")
@@ -202,16 +203,16 @@ class TrainingEngine:
         scores = {"loss": _qualified_mean(records, "loss"),
                   "pesq": _qualified_mean(records, "pesq"), "si_sdr": _qualified_mean(records, "si_sdr")}
         groups = {}
-        for source_count in sorted({row["source_count"] for row in records}):
-            subset = [row for row in records if row["source_count"] == source_count]
-            groups[str(source_count)] = {"count": len(subset), **{key: _qualified_mean(subset, key) for key in scores}}
+        for target_count in sorted({row["target_count"] for row in records}):
+            subset = [row for row in records if row["target_count"] == target_count]
+            groups[str(target_count)] = {"count": len(subset), **{key: _qualified_mean(subset, key) for key in scores}}
         scene_groups = {}
         for scene in sorted({str(row["scene_speaker_count"]) if row["scene_speaker_count"] is not None else "unknown" for row in records}):
             subset = [row for row in records if (str(row["scene_speaker_count"]) if row["scene_speaker_count"] is not None else "unknown") == scene]
             scene_groups[scene] = {"count": len(subset), **{key: _qualified_mean(subset, key) for key in scores}}
-        return scores, {"validation_samples": len(records), "by_source_count": groups,
+        return scores, {"validation_samples": len(records), "by_target_count": groups,
                         "by_scene_speaker_count": scene_groups,
-                        "validation_target_queries": sum(row["source_count"] for row in records),
+                        "validation_target_queries": sum(row["target_count"] for row in records),
                         "pesq_eligible_samples": sum(row["pesq_eligible"] for row in records),
                         "validation_seconds": time.perf_counter() - started}
 

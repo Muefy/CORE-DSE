@@ -54,17 +54,17 @@ def match_predictions(prediction, references):
         raise ValueError("盲分离匹配要求预测和参考形状一致，且源数为1至5")
     if np.any(np.sum((references - references.mean(axis=-1, keepdims=True)) ** 2, axis=-1) <= 1e-8):
         raise ValueError("盲分离匹配的有效参考包含静音或去均值后能量过低的源")
-    source_count = prediction.shape[0]
+    target_count = prediction.shape[0]
     estimate, expected = torch.from_numpy(prediction), torch.from_numpy(references)
     with torch.inference_mode():
         pairwise = scale_invariant_signal_distortion_ratio(
-            estimate[None, :, :].expand(source_count, -1, -1),
-            expected[:, None, :].expand(-1, source_count, -1), zero_mean=True,
+            estimate[None, :, :].expand(target_count, -1, -1),
+            expected[:, None, :].expand(-1, target_count, -1), zero_mean=True,
         ).numpy()
     if not np.isfinite(pairwise).all():
         raise ValueError("盲分离 SI-SDR 配对矩阵包含非有限值")
     # 枚举顺序稳定；相同总分保留较早的排列。
-    permutation = max(itertools.permutations(range(source_count)), key=lambda order: sum(
+    permutation = max(itertools.permutations(range(target_count)), key=lambda order: sum(
         float(pairwise[index, candidate]) for index, candidate in enumerate(order)
     ))
     return np.ascontiguousarray(prediction[list(permutation)]), list(permutation)
@@ -159,7 +159,7 @@ class MetricSuite:
                            "bss": {**BSS_PARAMETERS, "backend": "numpy", "dtype": "float64", "compute_permutation": False},
                            "srmr": SRMR_PARAMETERS,
                            "pesq": "8000Hz:nb;16000Hz:wb;higher rates resampled to16000Hz",
-                           "improvement": "same-source enhanced score minus mixture reference-channel score",
+                           "improvement": "same-target enhanced score minus mixture reference-channel score",
                            "dnsmos": {"sample_rate": 16000, "window_seconds": 9.01, "hop_seconds": 1, "personalized": False},
                            "nisqa_output_order": list(NISQA_NAMES),
                            "nisqa": {key: value for key, value in self.nisqa.args.items() if key.startswith(("ms_", "cnn_", "td_", "pool_"))}
@@ -169,13 +169,13 @@ class MetricSuite:
         })
 
     @staticmethod
-    def _record(source, metric, value=None, status="ok", reason=""):
+    def _record(target, metric, value=None, status="ok", reason=""):
         """构造统一逐源记录，并将非有限的计算结果明确记为失败。"""
         if status == "ok":
             value = float(value)
             if not np.isfinite(value):
                 value, status, reason = None, "failed", "指标返回 NaN 或 Inf"
-        return {"source_index": int(source), "metric": metric, "value": value, "status": status, "reason": reason}
+        return {"target_index": int(target), "metric": metric, "value": value, "status": status, "reason": reason}
 
     def _signal(self, name, estimate, reference):
         """按固定参数计算一项信号指标，复用 improvement 的基础分数。"""
@@ -220,9 +220,9 @@ class MetricSuite:
         expected = None if references is None else torch.from_numpy(references).to(self.device)
         noisy = torch.from_numpy(mixture[reference_channel]).to(self.device)
         records = []
-        for source in range(prediction.shape[0]):
+        for target in range(prediction.shape[0]):
             reference_error = None
-            if expected is not None and torch.sum((expected[source] - expected[source].mean()) ** 2).item() <= 1e-8:
+            if expected is not None and torch.sum((expected[target] - expected[target].mean()) ** 2).item() <= 1e-8:
                 reference_error = "有效参考为静音或去均值后能量过低"
             for group in ("signal", "perceptual"):
                 for name, enabled in self.metrics[group].items():
@@ -230,16 +230,16 @@ class MetricSuite:
                         continue
                     label = SIGNAL_NAMES.get(name, name.upper())
                     if expected is None:
-                        records.append(self._record(source, label, status="not_applicable", reason="缺少参考源"))
+                        records.append(self._record(target, label, status="not_applicable", reason="缺少参考源"))
                     elif reference_error:
-                        records.append(self._record(source, label, status="failed", reason=reference_error))
+                        records.append(self._record(target, label, status="failed", reason=reference_error))
                     else:
                         try:
                             with torch.inference_mode():
-                                value = self._paired(name, estimate[source], expected[source], noisy, sample_rate)
-                            records.append(self._record(source, label, value))
+                                value = self._paired(name, estimate[target], expected[target], noisy, sample_rate)
+                            records.append(self._record(target, label, value))
                         except Exception as error:
-                            records.append(self._record(source, label, status="failed", reason=f"{type(error).__name__}: {error}"))
+                            records.append(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}"))
             for name, enabled in self.metrics["non_intrusive"].items():
                 if not enabled:
                     continue
@@ -249,20 +249,20 @@ class MetricSuite:
                 try:
                     with torch.inference_mode():
                         if name == "dnsmos":
-                            result = self.dnsmos(prediction[source], sample_rate)
+                            result = self.dnsmos(prediction[target], sample_rate)
                             values = [result[key] for key in DNSMOS_NAMES]
                         elif name == "nisqa":
-                            values = self.nisqa(prediction[source], sample_rate)
+                            values = self.nisqa(prediction[target], sample_rate)
                         else:
-                            values = [self.functions["srmr"](estimate[source], sample_rate, **SRMR_PARAMETERS)]
-                    records.extend(self._record(source, label, value) for label, value in zip(labels, values))
+                            values = [self.functions["srmr"](estimate[target], sample_rate, **SRMR_PARAMETERS)]
+                    records.extend(self._record(target, label, value) for label, value in zip(labels, values))
                 except Exception as error:
-                    records.extend(self._record(source, label, status="failed", reason=f"{type(error).__name__}: {error}") for label in labels)
+                    records.extend(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}") for label in labels)
         bss_names = [name.upper() for name, enabled in self.metrics["separation"].items() if enabled]
         if bss_names:
             reason = "" if expected is not None and prediction.shape[0] > 1 and task in {"separation", "doa_separation"} else "SIR/SAR 仅用于具备完整参考和全部输出的多源分离"
             if reason:
-                records.extend(self._record(source, name, status="not_applicable", reason=reason) for source in range(prediction.shape[0]) for name in bss_names)
+                records.extend(self._record(target, name, status="not_applicable", reason=reason) for target in range(prediction.shape[0]) for name in bss_names)
             else:
                 try:
                     if torch.any(torch.sum((expected - expected.mean(dim=-1, keepdim=True)) ** 2, dim=-1) <= 1e-8):
@@ -273,7 +273,7 @@ class MetricSuite:
                         compute_permutation=False, **BSS_PARAMETERS,
                     )
                     values = {"SIR": sir, "SAR": sar}
-                    records.extend(self._record(source, name, values[name][source]) for source in range(prediction.shape[0]) for name in bss_names)
+                    records.extend(self._record(target, name, values[name][target]) for target in range(prediction.shape[0]) for name in bss_names)
                 except Exception as error:
-                    records.extend(self._record(source, name, status="failed", reason=f"{type(error).__name__}: {error}") for source in range(prediction.shape[0]) for name in bss_names)
+                    records.extend(self._record(target, name, status="failed", reason=f"{type(error).__name__}: {error}") for target in range(prediction.shape[0]) for name in bss_names)
         return records

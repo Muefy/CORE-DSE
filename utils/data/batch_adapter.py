@@ -1,7 +1,11 @@
 """将独立 Dataset 的样本转换为统一波形batch，检查源数并保留有效长度。"""
 
+from numbers import Integral
+
 import torch
 from torch.nn.functional import pad
+
+from utils.data.data_contract import get_target_count
 
 
 def collate_batch(samples):
@@ -22,13 +26,15 @@ def collate_batch(samples):
         length = int(sample["length"])
         if length != sample["length"] or not 0 < length <= noisy.shape[-1]:
             raise ValueError(f"样本 {uid} 的有效长度不合法：{sample['length']}")
-        source_count = int(sample["source_count"])
-        if source_count != sample["source_count"] or source_count <= 0 or source_count != references.shape[0]:
-            raise ValueError(f"样本 {uid} 的 source_count 与参考源数不一致")
+        target_count = get_target_count(sample)
+        if target_count != references.shape[0]:
+            raise ValueError(f"样本 {uid} 的 target_count 与参考目标数不一致")
         scene_value = sample.get("scene_speaker_count")
         scene_count = None if scene_value is None else int(scene_value)
-        if scene_count is not None and (scene_count != scene_value or scene_count < source_count):
-            raise ValueError(f"样本 {uid} 的场景人数必须为不小于监督源数的整数或 None")
+        if scene_count is not None and (
+            isinstance(scene_value, bool) or not isinstance(scene_value, Integral) or scene_count < target_count
+        ):
+            raise ValueError(f"样本 {uid} 的场景人数必须为不小于监督目标数的整数或 None")
         sample_rate = int(sample["sample_rate"])
         if sample_rate != sample["sample_rate"] or sample_rate <= 0:
             raise ValueError(f"样本 {uid} 的 sample_rate 必须为正整数")
@@ -36,22 +42,22 @@ def collate_batch(samples):
             raise ValueError(f"样本 {uid} 的波形通道为空或包含非有限值")
         entry = {
             "uid": uid, "noisy": noisy, "references": references, "length": length,
-            "source_count": source_count, "scene_speaker_count": scene_count,
+            "target_count": target_count, "scene_speaker_count": scene_count,
             "sample_rate": sample_rate,
         }
         if "doa" in sample:
             doa = torch.as_tensor(sample["doa"], dtype=torch.float32)
-            if doa.ndim != 2 or doa.shape[0] != source_count or doa.shape[1] not in (1, 2):
+            if doa.ndim != 2 or doa.shape[0] != target_count or doa.shape[1] not in (1, 2):
                 raise ValueError(f"样本 {uid} 的 doa 应为 [S,1] 或 [S,2]")
             if not torch.isfinite(doa).all():
                 raise ValueError(f"样本 {uid} 的 doa 包含非有限值")
             entry["doa"] = doa
         normalized.append(entry)
-    source_counts = {sample["source_count"] for sample in normalized}
+    target_counts = {sample["target_count"] for sample in normalized}
     channel_counts = {sample["noisy"].shape[0] for sample in normalized}
     sample_rates = {sample["sample_rate"] for sample in normalized}
-    if len(source_counts) != 1 or len(channel_counts) != 1 or len(sample_rates) != 1 or min(sample_rates) <= 0:
-        raise ValueError("同一batch的监督源数、通道数和采样率必须一致")
+    if len(target_counts) != 1 or len(channel_counts) != 1 or len(sample_rates) != 1 or min(sample_rates) <= 0:
+        raise ValueError("同一batch的监督目标数、通道数和采样率必须一致")
     max_length = max(sample["noisy"].shape[-1] for sample in normalized)
     batch = {
         "uid": [sample["uid"] for sample in normalized],
@@ -59,7 +65,7 @@ def collate_batch(samples):
         "references": torch.stack([pad(sample["references"], (0, max_length - sample["references"].shape[-1])) for sample in normalized]),
         "lengths": torch.tensor([sample["length"] for sample in normalized], dtype=torch.long),
         "sample_rate": normalized[0]["sample_rate"],
-        "source_count": normalized[0]["source_count"],
+        "target_count": normalized[0]["target_count"],
         "scene_speaker_count": [sample["scene_speaker_count"] for sample in normalized],
     }
     directions = ["doa" in sample for sample in normalized]

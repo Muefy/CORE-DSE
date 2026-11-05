@@ -9,7 +9,7 @@ from pathlib import Path
 
 import soundfile as sf
 
-from data_synthesis.runtime.random_seed import make_rng, stage_seed
+from data_synthesis.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
 from data_synthesis.runtime.synthesis_args import SPLITS, resolve_split
 
 
@@ -169,7 +169,7 @@ def _partition_noise(config, cache):
             donor = max(positive, key=lambda item: (counts[item], -item))
             counts[donor] -= 1
             counts[index] += 1
-    permutation = make_rng(config["seed"], "all", 0, "noise_partition").permutation(len(records))
+    permutation = make_rng(config["seed"], "all", 0, "noise_corpus_partition").permutation(len(records))
     pools = {}
     start = 0
     for split, count in zip(SPLITS, counts):
@@ -179,7 +179,7 @@ def _partition_noise(config, cache):
             raise ValueError(f"{split} 的噪声池为空，请调整 noise_split_ratios")
     identity = {
         "root": str(root), "partition_rule": "seeded_permutation_largest_remainder_nonempty_v1",
-        "partition_seed": stage_seed(config["seed"], "all", 0, "noise_partition"),
+        "partition_seed": stage_seed(config["seed"], "all", 0, "noise_corpus_partition"),
         "requested_ratios": list(ratios), "file_count": len(records),
         "index_sha256": _json_sha256([_record_identity(record) for record in records]),
         "splits": {split: {"file_count": len(pool), "index_sha256": _json_sha256([_record_identity(record) for record in pool])} for split, pool in pools.items()},
@@ -220,7 +220,8 @@ def prepare_indexes(config):
     return {
         "speech": speech, "noise": noise,
         "identity": {
-            "version": 1, "speech": speech_identity, "noise": noise_identity,
+            "version": 1, "random_rule_version": RANDOM_RULE_VERSION,
+            "speech": speech_identity, "noise": noise_identity,
             "audio_identity_scope": "relative_path_header_size_mtime_not_full_content",
             "speech_disjointness_checked_splits": list(config["splits"]),
         },

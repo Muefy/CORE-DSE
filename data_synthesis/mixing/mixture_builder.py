@@ -12,21 +12,21 @@ from data_synthesis.mixing.level_control import (
     rms_dbfs,
     sample_value,
 )
-from data_synthesis.mixing.target_signal import convolve_source, finite_array, make_target
+from data_synthesis.mixing.target_signal import convolve_audio, finite_array, make_target
 
 
-def build_mixture(sources, noise, rir, scene, config, rng, array_positions, noise_type="point"):
+def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions, noise_type="point"):
     """按固定源顺序返回 float32 混合、全源参考和可序列化电平诊断。"""
-    sources = finite_array(sources, "全部源波形", 2)
+    speaker_audio = finite_array(speaker_audio, "全部源波形", 2)
     noise = finite_array(noise, "外部噪声", 1)
     rir = finite_array(rir, "全部 RIR", 3)
     array_positions = finite_array(array_positions, "麦克风坐标", 2)
-    source_count, length = sources.shape
+    speaker_count, length = speaker_audio.shape
     channels = rir.shape[0]
     if noise_type not in {"point", "diffuse"}:
         raise ValueError(f"未知 noise_type：{noise_type}")
-    expected_sources = source_count + int(noise_type == "point")
-    if noise.shape[0] != length or rir.shape[1] != expected_sources:
+    expected_emitters = speaker_count + int(noise_type == "point")
+    if noise.shape[0] != length or rir.shape[1] != expected_emitters:
         raise ValueError("噪声长度或 RIR 源数与当前混音任务不一致")
     if array_positions.shape != (channels, 3):
         raise ValueError("麦克风坐标必须为 [C,3]，且与 RIR 通道数一致")
@@ -41,25 +41,25 @@ def build_mixture(sources, noise, rir, scene, config, rng, array_positions, nois
         raise ValueError("scene 必须是场景元数据字典")
     if config.get("scenario", "normal") not in {"normal", "hard", "harder"}:
         raise ValueError(f"未知 scenario：{config['scenario']}")
-    if "num_speakers" in scene and scene["num_speakers"] != source_count:
+    if "num_speakers" in scene and scene["num_speakers"] != speaker_count:
         raise ValueError("scene.num_speakers 与源波形数量不一致")
     energy(noise, "原始外部噪声")
-    speeches = []
+    speech = []
     target_signals = []
     delays = []
-    for index, source in enumerate(sources):
-        energy(source, f"第 {index} 个原始源")
-        full = convolve_source(source, rir[:, index])
+    for index, audio in enumerate(speaker_audio):
+        energy(audio, f"第 {index} 个原始源")
+        full = convolve_audio(audio, rir[:, index])
         energy(full[0], f"第 {index} 个完整混响 Mic_0")
-        target, delay = make_target(source, rir[0, index], config)
+        target, delay = make_target(audio, rir[0, index], config)
         energy(target, f"第 {index} 个有效参考")
-        speeches.append(full)
+        speech.append(full)
         target_signals.append(target)
         delays.append(int(delay))
-    speeches = np.stack(speeches)
+    speech = np.stack(speech)
     targets = np.stack(target_signals)
     if noise_type == "point":
-        external_noise = convolve_source(noise, rir[:, source_count])
+        external_noise = convolve_audio(noise, rir[:, speaker_count])
     else:
         external_noise = finite_array(
             make_diffuse_noise(noise, config, rng, array_positions), "扩散噪声", 2
@@ -68,27 +68,27 @@ def build_mixture(sources, noise, rir, scene, config, rng, array_positions, nois
             raise ValueError("扩散噪声必须返回与混合一致的 [C,T] 波形")
     energy(external_noise[0], "外部噪声 Mic_0")
     requested_sir = []
-    source_gains = [1.0]
-    for index in range(1, source_count):
+    speaker_gains = [1.0]
+    for index in range(1, speaker_count):
         sir = sample_value(config["sir_db"], "sir_db", rng)
         requested_sir.append(sir)
-        source_gains.append(
-            matching_gain(speeches[0, 0], speeches[index, 0], sir, f"第 {index} 个干扰源")
+        speaker_gains.append(
+            matching_gain(speech[0, 0], speech[index, 0], sir, f"第 {index} 个干扰源")
         )
     requested_snr = sample_value(config["snr_db"], "snr_db", rng)
-    noise_gain = matching_gain(speeches[0, 0], external_noise[0], requested_snr, "外部噪声")
-    source_gains = np.asarray(source_gains, dtype=np.float64)
-    speeches = finite_array(speeches * source_gains[:, None, None], "SIR 缩放后全部源", 3)
+    noise_gain = matching_gain(speech[0, 0], external_noise[0], requested_snr, "外部噪声")
+    speaker_gains = np.asarray(speaker_gains, dtype=np.float64)
+    speech = finite_array(speech * speaker_gains[:, None, None], "SIR 缩放后全部源", 3)
     external_noise = finite_array(external_noise * noise_gain, "SNR 缩放后噪声", 2)
-    targets = targets * source_gains[:, None]
-    mixture = np.sum(speeches, axis=0, dtype=np.float64) + external_noise
+    targets = targets * speaker_gains[:, None]
+    mixture = np.sum(speech, axis=0, dtype=np.float64) + external_noise
     mixture, targets, metadata = apply_level_control(mixture, targets, config, rng)
     total_gain = metadata["total_gain"]
-    reference_energy = energy(speeches[0, 0] * total_gain, "最终目标完整混响 Mic_0")
+    reference_energy = energy(speech[0, 0] * total_gain, "最终目标完整混响 Mic_0")
     actual_sir = [
         float(10.0 * (math.log10(reference_energy)
                      - math.log10(energy(speech[0] * total_gain, "最终干扰源 Mic_0"))))
-        for speech in speeches[1:]
+        for speech in speech[1:]
     ]
     actual_snr = float(
         10.0 * (math.log10(reference_energy)
@@ -110,8 +110,8 @@ def build_mixture(sources, noise, rir, scene, config, rng, array_positions, nois
         "achieved_sir_db": actual_sir,
         "requested_snr_db": requested_snr,
         "achieved_snr_db": actual_snr,
-        "source_sir_gains": source_gains.tolist(),
-        "source_total_gains": (source_gains * total_gain).tolist(),
+        "speaker_sir_gains": speaker_gains.tolist(),
+        "speaker_total_gains": (speaker_gains * total_gain).tolist(),
         "noise_snr_gain": float(noise_gain),
         "noise_total_gain": float(noise_gain * total_gain),
         "achieved_rms_dbfs": rms_dbfs(mixture[0], "float32 混合 Mic_0"),

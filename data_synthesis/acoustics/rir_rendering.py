@@ -34,10 +34,21 @@ def _check_scene(scene, config):
     """检查渲染输入的维数及物理参数，使配置错误直接暴露。"""
     dimensions = np.asarray(scene["room_dimensions"], dtype=np.float64)
     microphones = np.asarray(scene["microphone_positions_m"], dtype=np.float64)
-    sources = np.asarray(scene["source_positions_m"], dtype=np.float64)
+    speakers = np.asarray(scene["speaker_positions_m"], dtype=np.float64)
+    noise = scene["noise_position_m"]
+    if noise is None:
+        emitters = speakers
+    else:
+        noise = np.asarray(noise, dtype=np.float64)
+        if noise.shape != (3,) or not np.isfinite(noise).all():
+            raise ValueError("noise_position_m必须为三维有限坐标或None")
+        if speakers.ndim != 2 or speakers.shape[1] != 3:
+            raise ValueError("speaker_positions_m必须为非空的有限坐标数组")
+        emitters = np.concatenate([speakers, noise[None, :]], axis=0)
     if dimensions.shape != (3,) or not np.isfinite(dimensions).all() or np.any(dimensions <= 0):
         raise ValueError("room_dimensions必须为三个有限正数")
-    for positions, name in ((microphones, "microphone_positions_m"), (sources, "source_positions_m")):
+    for positions, name in ((microphones, "microphone_positions_m"), (speakers, "speaker_positions_m"),
+                            (emitters, "说话人及点噪声位置")):
         if (positions.ndim != 2 or positions.shape[0] < 1 or positions.shape[1] != 3
                 or not np.isfinite(positions).all()):
             raise ValueError(f"{name}必须为非空的有限坐标数组")
@@ -53,14 +64,14 @@ def _check_scene(scene, config):
     scenario = config["scenario"]
     if scenario not in ("normal", "hard", "harder"):
         raise ValueError(f"未知场景策略：{scenario}")
-    return dimensions, microphones, sources, speed, rt60, int(fs)
+    return dimensions, microphones, emitters, speed, rt60, int(fs)
 
 
 def render_rir(scene, config, rng):
     """对一个既定场景生成[C,N,L]响应，不在渲染器内重新抽取房间或声源。"""
     import pyroomacoustics as pra
 
-    dimensions, microphones, sources, speed, rt60, fs = _check_scene(scene, config)
+    dimensions, microphones, emitters, speed, rt60, fs = _check_scene(scene, config)
     harder = config["scenario"] == "harder"
     hybrid = harder and scene["room_type"] == "large"
     if hybrid:
@@ -86,8 +97,8 @@ def render_rir(scene, config, rng):
         )
         room.set_sound_speed(speed)
         room.add_microphone_array(pra.MicrophoneArray(np.ascontiguousarray(microphones.T), fs))
-        for source in sources:
-            room.add_source(source)
+        for position in emitters:
+            room.add_source(position)
         if hybrid:
             room.set_ray_tracing()
         try:
@@ -98,8 +109,8 @@ def render_rir(scene, config, rng):
     finally:
         np.random.set_state(previous_state)
 
-    channels, source_count = len(microphones), len(sources)
-    if len(responses) != channels or any(len(row) != source_count for row in responses):
+    channels, emitter_count = len(microphones), len(emitters)
+    if len(responses) != channels or any(len(row) != emitter_count for row in responses):
         raise AcousticSamplingError("PRA返回的RIR通道数或声源数不符")
     lengths = []
     for row in responses:
@@ -110,11 +121,11 @@ def render_rir(scene, config, rng):
                 raise AcousticSamplingError("PRA返回空、全零、过短或非有限的RIR")
             lengths.append(len(response))
     length = max(lengths) if harder else min(lengths)
-    rir = np.zeros((channels, source_count, length), dtype=np.float32)
+    rir = np.zeros((channels, emitter_count, length), dtype=np.float32)
     for channel, row in enumerate(responses):
-        for source, response in enumerate(row):
+        for emitter_index, response in enumerate(row):
             count = min(length, len(response))
-            rir[channel, source, :count] = np.asarray(response[:count], dtype=np.float32)
+            rir[channel, emitter_index, :count] = np.asarray(response[:count], dtype=np.float32)
     if harder:
         threshold = float(config["significant_threshold"])
         start = min(first_significant_index(response, threshold) for row in rir for response in row)
@@ -125,7 +136,7 @@ def render_rir(scene, config, rng):
     rir = np.ascontiguousarray(rir[:, :, start:])
     if rir.shape[-1] <= 8 or not np.isfinite(rir).all() or np.any(~np.any(rir != 0, axis=-1)):
         raise AcousticSamplingError("裁剪后的RIR过短、全零或包含非有限数值")
-    distances = np.linalg.norm(microphones[:, None, :] - sources[None, :, :], axis=-1)
+    distances = np.linalg.norm(microphones[:, None, :] - emitters[None, :, :], axis=-1)
     filter_delay = int(pra.constants.get("frac_delay_length")) // 2
     rt_parameters = {
         key: int(value) if isinstance(value, (int, np.integer)) else float(value)
@@ -150,6 +161,8 @@ def render_rir(scene, config, rng):
         "fractional_delay_length": int(pra.constants.get("frac_delay_length")),
         "backend_num_threads": int(pra.constants.get("num_threads")),
         "pyroomacoustics_version": pra.__version__,
+        "rir_emitter_order": [f"speaker_{index:02d}" for index in range(len(scene["speaker_positions_m"]))]
+        + (["point_noise"] if scene["noise_position_m"] is not None else []),
         "direct_arrival_samples_after_trim": (distances / speed * fs + filter_delay - start).tolist(),
     }
     return rir, metadata

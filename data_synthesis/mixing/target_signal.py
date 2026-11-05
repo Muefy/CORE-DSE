@@ -28,17 +28,17 @@ def first_significant_index(rir, threshold=1e-4):
     return int(np.flatnonzero(np.abs(impulse) >= peak * threshold)[0])
 
 
-def convolve_source(source, rir):
+def convolve_audio(audio, rir):
     """将单源与各麦 RIR 卷积，仅保留与输入源相同的采样点数。"""
-    waveform = finite_array(source, "源波形", 1)
+    waveform = finite_array(audio, "源波形", 1)
     impulses = finite_array(rir, "多通道 RIR", 2)
     result = signal.fftconvolve(waveform[None, :], impulses, mode="full", axes=-1)
     return finite_array(result[:, : waveform.shape[0]], "卷积波形", 2)
 
 
-def make_target(source, rir, config):
+def make_target(audio, rir, config):
     """根据目标类型及配方生成 Mic_0 参考，返回波形和相对到达时延。"""
-    waveform = finite_array(source, "源波形", 1)
+    waveform = finite_array(audio, "源波形", 1)
     impulse = finite_array(rir, "参考麦 RIR", 1)
     delay = first_significant_index(impulse, config.get("significant_threshold", 1e-4))
     target_type = str(config.get("target_type", "early"))
@@ -66,4 +66,4 @@ def make_target(source, rir, config):
     early_rir = np.zeros_like(impulse)
     end = min(impulse.size, start + early_length)
     early_rir[start:end] = impulse[start:end]
-    return convolve_source(waveform, early_rir[None, :])[0], delay
+    return convolve_audio(waveform, early_rir[None, :])[0], delay

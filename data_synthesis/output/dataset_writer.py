@@ -9,7 +9,7 @@ import numpy as np
 import soundfile as sf
 
 
-CSV_FIELDS = ("sample_id", "mixture_path", "target_paths", "source_doas_deg", "num_speakers", "target_index")
+CSV_FIELDS = ("sample_id", "mixture_path", "target_paths", "speaker_doas_deg", "num_speakers", "target_index")
 
 
 def json_value(value):
@@ -124,7 +124,7 @@ def write_audio_sample(root, split, sample_id, mixture, targets, directions, con
     row = {
         "sample_id": sample_id, "mixture_path": mixture_relative,
         "target_paths": json.dumps(target_paths, ensure_ascii=False),
-        "source_doas_deg": format_doas(directions), "num_speakers": len(target_paths), "target_index": 0,
+        "speaker_doas_deg": format_doas(directions), "num_speakers": len(target_paths), "target_index": 0,
     }
     return row, {"mixture": mixture_stats, "targets": target_stats}
 

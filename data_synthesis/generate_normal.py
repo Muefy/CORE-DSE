@@ -58,7 +58,8 @@ args = {
     "room_profiles": {},  # Harder 使用的房间类型预设，其他方案使用空字典
 
     "min_wall_distance": 0.5,  # 声源及所有麦克风距墙的最小距离
-    "source_distance": [0.5, 3.0],  # 声源相对阵列中心的距离区间，单位米
+    "speaker_distance": [0.5, 3.0],  # 说话人相对阵列参考原点的距离区间，单位米
+    "noise_distance": [0.5, 3.0],  # 点噪声相对阵列参考原点的距离区间，单位米
     "array_height": [0.8, 2.0],  # 阵列中心高度区间，单位米
     "min_speaker_angle_deg": 30.0,  # 语音源之间的最小夹角，单位度
     "elevation_deg": [0.0, 0.0],  # 俯仰角范围；Normal 固定为水平面

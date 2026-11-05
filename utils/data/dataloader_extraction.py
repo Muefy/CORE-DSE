@@ -14,7 +14,7 @@ from torch.utils.data import Dataset
 
 
 SYNTHESIS_COLUMNS = (
-    "sample_id", "mixture_path", "target_paths", "source_doas_deg", "num_speakers", "target_index"
+    "sample_id", "mixture_path", "target_paths", "speaker_doas_deg", "num_speakers", "target_index"
 )
 
 
@@ -42,22 +42,22 @@ def parse_integer(value, field, minimum=0):
     return result
 
 
-def parse_source_directions(value, source_count):
+def parse_speaker_directions(value, speaker_count):
     """检查新格式每个参考的方位角和仰角，并保留其原始顺序。"""
-    directions = parse_json_list(value, "source_doas_deg")
-    if len(directions) != source_count:
-        raise ValueError("source_doas_deg 的方向数必须与 num_speakers、target_paths 一致")
+    directions = parse_json_list(value, "speaker_doas_deg")
+    if len(directions) != speaker_count:
+        raise ValueError("speaker_doas_deg 的方向数必须与 num_speakers、target_paths 一致")
     parsed = []
     for direction in directions:
         if not isinstance(direction, list) or len(direction) != 2:
-            raise ValueError("source_doas_deg 中每个方向必须为 [方位角,仰角]")
+            raise ValueError("speaker_doas_deg 中每个方向必须为 [方位角,仰角]")
         if any(isinstance(angle, bool) or not isinstance(angle, (int, float)) for angle in direction):
-            raise ValueError("source_doas_deg 中的角度必须是 JSON 数值")
+            raise ValueError("speaker_doas_deg 中的角度必须是 JSON 数值")
         azimuth, elevation = map(float, direction)
         if not math.isfinite(azimuth) or not 0 <= azimuth < 360:
-            raise ValueError("source_doas_deg 的方位角必须处于 [0,360)")
+            raise ValueError("speaker_doas_deg 的方位角必须处于 [0,360)")
         if not math.isfinite(elevation) or not -90 <= elevation <= 90:
-            raise ValueError("source_doas_deg 的仰角必须处于 [-90,90]")
+            raise ValueError("speaker_doas_deg 的仰角必须处于 [-90,90]")
         parsed.append([azimuth, elevation])
     return parsed
 
@@ -174,7 +174,7 @@ class OfflineWaveDataset(Dataset):
             self.samples.append(sample)
         if not self.samples:
             raise ValueError(f"CSV 没有可用样本：{self.csv_path}")
-        self.source_counts = [len(sample["reference_paths"]) for sample in self.samples]
+        self.target_counts = [len(sample["reference_paths"]) for sample in self.samples]
 
     def _path_from_csv(self, value):
         """将 CSV 中的相对音频路径解析为相对 CSV 所在目录的路径。"""
@@ -214,7 +214,7 @@ class OfflineWaveDataset(Dataset):
             "reference_paths": references,
             "scene_speaker_count": count,
             "_target_index": index,
-            "_source_directions": parse_source_directions(row.get("source_doas_deg"), count),
+            "_speaker_directions": parse_speaker_directions(row.get("speaker_doas_deg"), count),
         }
 
     def _paired_reference(self, uid):
@@ -228,7 +228,7 @@ class OfflineWaveDataset(Dataset):
         parts[matches[-1]] = "clean"
         return Path(*parts)
 
-    def _scene_count(self, row, source_count):
+    def _scene_count(self, row, target_count):
         """读取有依据的场景人数，未提供人数或明确干扰源信息时保留未知。"""
         value = row.get(self.scene_speaker_column)
         if value is None or not str(value).strip():
@@ -239,8 +239,8 @@ class OfflineWaveDataset(Dataset):
                 has_interferer = False
             return 2 if has_interferer else None
         numeric = float(value)
-        if not math.isfinite(numeric) or numeric != int(numeric) or numeric < source_count:
-            raise ValueError(f"场景人数必须为不小于监督源数的整数：{value!r}")
+        if not math.isfinite(numeric) or numeric != int(numeric) or numeric < target_count:
+            raise ValueError(f"场景人数必须为不小于监督目标数的整数：{value!r}")
         return int(numeric)
 
     def _parse_row(self, row, uid):
@@ -249,7 +249,7 @@ class OfflineWaveDataset(Dataset):
             sample = self._synthesis_row(row, uid)
             index = sample.pop("_target_index")
             sample["reference_paths"] = [sample["reference_paths"][index]]
-            sample["_target_direction"] = sample.pop("_source_directions")[index]
+            sample["_target_direction"] = sample.pop("_speaker_directions")[index]
             return sample
         return {
             "uid": uid,
@@ -318,7 +318,7 @@ class OfflineWaveDataset(Dataset):
             "references": references,
             "length": length,
             "sample_rate": self.sample_rate,
-            "source_count": references.shape[0],
+            "target_count": references.shape[0],
             "scene_speaker_count": sample["scene_speaker_count"],
         }
         if "doa" in sample:

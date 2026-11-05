@@ -29,7 +29,7 @@ class SeparationDataset(OfflineWaveDataset):
         """解析全部参考路径，必要时检查每个方向与参考数量一致。"""
         if self.is_synthesis_format:
             sample = self._synthesis_row(row, uid)
-            directions = sample.pop("_source_directions")
+            directions = sample.pop("_speaker_directions")
             sample.pop("_target_index")
             sample["doa"] = [direction[:1] if self.dimension == 2 else direction for direction in directions]
             return sample
@@ -46,7 +46,7 @@ class SeparationDataset(OfflineWaveDataset):
         if scene_count is None:
             scene_count = count
         if scene_count != count:
-            raise ValueError("全说话人分离的参考源数必须与场景人数一致")
+            raise ValueError("全说话人分离的参考目标数必须与场景人数一致")
         sample = {
             "uid": uid,
             "noisy_path": self.data_path / uid,
@@ -57,7 +57,7 @@ class SeparationDataset(OfflineWaveDataset):
         if raw_directions and str(raw_directions).strip():
             directions = parse_sequence(raw_directions, self.doas_column)
             if len(directions) != count:
-                raise ValueError("doas 中的方向数必须与 references 中的参考源数一致")
+                raise ValueError("doas 中的方向数必须与 references 中的参考目标数一致")
             parsed = []
             for value in directions:
                 # 二维方向允许写作单个方位角或长度为一的列表。

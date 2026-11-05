@@ -50,6 +50,7 @@ class TrainingLogger:
     def __init__(
         self, experiment_dir, rank=0, tensorboard=False, log_interval=20, resume_epoch=None
     ):
+        """建立主进程日志和逐轮监督目标统计的写出状态。"""
         self.rank = int(rank)
         self.log_interval = max(1, int(log_interval))
         self.writer = None

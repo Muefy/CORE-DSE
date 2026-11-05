@@ -52,11 +52,11 @@ def checked_range(value, name, positive=False):
     return values
 
 
-def validate_scene_inputs(config, num_speakers, array_positions):
+def validate_scene_inputs(config, speaker_count, array_positions):
     """在抽样前检查公共场景参数，将配置错误与随机失败区分。"""
     validate_array(array_positions)
-    if isinstance(num_speakers, bool) or int(num_speakers) != num_speakers or num_speakers < 1:
-        raise ValueError("num_speakers必须为正整数")
+    if isinstance(speaker_count, bool) or int(speaker_count) != speaker_count or speaker_count < 1:
+        raise ValueError("speaker_count必须为正整数")
     for name in ("scene_max_trials", "direction_max_trials"):
         if isinstance(config[name], bool) or int(config[name]) != config[name] or config[name] < 1:
             raise ValueError(f"{name}必须为正整数")
@@ -67,7 +67,8 @@ def validate_scene_inputs(config, num_speakers, array_positions):
         raise ValueError("墙距必须非负，声速必须为有限正数")
     if not np.isfinite(angle) or not 0 <= angle < 180:
         raise ValueError("min_speaker_angle_deg必须处于[0,180)")
-    checked_range(config["source_distance"], "source_distance", positive=True)
+    checked_range(config["speaker_distance"], "speaker_distance", positive=True)
+    checked_range(config["noise_distance"], "noise_distance", positive=True)
     checked_range(config["array_height"], "array_height")
     elevation = checked_range(config["elevation_deg"], "elevation_deg")
     if elevation[0] < -90 or elevation[1] > 90:
@@ -131,11 +132,11 @@ def uniform_sphere_direction(config, rng):
     return [float(rng.uniform(0.0, 360.0)), math.degrees(math.asin(float(sine)))]
 
 
-def sample_center(room, offsets, config, rng, source_offsets=None):
+def sample_center(room, offsets, config, rng, emitter_offsets=None):
     """采样同时满足全部麦克风、声源墙距和阵列参考高度的中心。"""
     all_offsets = np.asarray(offsets, dtype=np.float64)
-    if source_offsets is not None:
-        all_offsets = np.concatenate([all_offsets, np.asarray(source_offsets)], axis=0)
+    if emitter_offsets is not None:
+        all_offsets = np.concatenate([all_offsets, np.asarray(emitter_offsets)], axis=0)
     wall = float(config["min_wall_distance"])
     lower = wall - all_offsets.min(axis=0)
     upper = np.asarray(room) - wall - all_offsets.max(axis=0)
@@ -161,14 +162,17 @@ def legal_distance(room, center, unit, wall):
 def build_scene(room, rt60, center, array_positions, directions, distances,
                 noise_direction, noise_distance, room_type, config):
     """生成统一场景记录，并复核所有实际麦克风和声源的墙距。"""
-    source_offsets = [direction_to_unit(*doa) * distance for doa, distance in zip(directions, distances)]
-    if noise_direction is not None:
-        source_offsets.append(direction_to_unit(*noise_direction) * noise_distance)
+    speaker_offsets = [direction_to_unit(*doa) * distance for doa, distance in zip(directions, distances)]
     microphones = np.asarray(center)[None, :] + np.asarray(array_positions)
-    sources = np.asarray(center)[None, :] + np.asarray(source_offsets)
+    speakers = np.asarray(center)[None, :] + np.asarray(speaker_offsets)
+    noise_position = (None if noise_direction is None else
+                      np.asarray(center) + direction_to_unit(*noise_direction) * noise_distance)
     wall = float(config["min_wall_distance"])
     tolerance = 1e-10
-    for positions in (microphones, sources):
+    point_positions = [microphones, speakers]
+    if noise_position is not None:
+        point_positions.append(noise_position[None, :])
+    for positions in point_positions:
         if (np.any(positions < wall - tolerance)
                 or np.any(positions > np.asarray(room) - wall + tolerance)
                 or np.any(positions <= 0) or np.any(positions >= np.asarray(room))):
@@ -178,9 +182,10 @@ def build_scene(room, rt60, center, array_positions, directions, distances,
         "rt60_requested_s": float(rt60),
         "array_center_m": np.asarray(center).tolist(),
         "microphone_positions_m": microphones.tolist(),
-        "source_positions_m": sources.tolist(),
-        "source_doas_deg": [[float(az) % 360.0, float(el)] for az, el in directions],
-        "source_distances_m": [float(value) for value in distances],
+        "speaker_positions_m": speakers.tolist(),
+        "noise_position_m": None if noise_position is None else noise_position.tolist(),
+        "speaker_doas_deg": [[float(az) % 360.0, float(el)] for az, el in directions],
+        "speaker_distances_m": [float(value) for value in distances],
         "noise_doa_deg": None if noise_direction is None else [float(noise_direction[0]) % 360.0, float(noise_direction[1])],
         "noise_distance_m": None if noise_distance is None else float(noise_distance),
         "room_type": str(room_type),

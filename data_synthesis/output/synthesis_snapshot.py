@@ -43,16 +43,16 @@ def environment_information():
     return info
 
 
-def _local_sources(entry_path, project_root):
+def _local_code_files(entry_path, project_root):
     """沿显式本地导入收集依赖，仅冻结实际入口可达的合成模块。"""
     pending, seen = [Path(entry_path).resolve()], set()
     while pending:
-        source = pending.pop()
-        if source in seen:
+        code_file = pending.pop()
+        if code_file in seen:
             continue
-        source.relative_to(project_root / "data_synthesis")
-        seen.add(source)
-        tree = ast.parse(source.read_text(encoding="utf-8-sig"), filename=str(source))
+        code_file.relative_to(project_root / "data_synthesis")
+        seen.add(code_file)
+        tree = ast.parse(code_file.read_text(encoding="utf-8-sig"), filename=str(code_file))
         for node in ast.walk(tree):
             modules = [node.module] if isinstance(node, ast.ImportFrom) else [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
             for module in modules:
@@ -65,11 +65,11 @@ def _local_sources(entry_path, project_root):
 
 def _parameter_comments(entry_path):
     """从实际入口提取 args 行内说明，复现脚本保留参数的中文解释。"""
-    source = entry_path.read_text(encoding="utf-8-sig")
-    comments = {token.start[0]: token.string for token in tokenize.generate_tokens(io.StringIO(source).readline)
+    code_text = entry_path.read_text(encoding="utf-8-sig")
+    comments = {token.start[0]: token.string for token in tokenize.generate_tokens(io.StringIO(code_text).readline)
                 if token.type == tokenize.COMMENT}
     descriptions = {}
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(ast.parse(code_text)):
         if isinstance(node, ast.Dict):
             for key, value in zip(node.keys, node.values):
                 if isinstance(key, ast.Constant) and isinstance(key.value, str):
@@ -110,11 +110,11 @@ def create_snapshot(root, entry_path, run_args):
     codes = root / "codes"
     codes.mkdir()
     hashes = {}
-    for source in _local_sources(entry_path, project_root):
-        relative = source.relative_to(project_root)
+    for code_file in _local_code_files(entry_path, project_root):
+        relative = code_file.relative_to(project_root)
         target = codes / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+        shutil.copy2(code_file, target)
         hashes[relative.as_posix()] = file_sha256(target)
     module = ".".join(entry_path.relative_to(project_root).with_suffix("").parts)
     # 完整参数留在 Python args 中，复现无需额外配置文件。
@@ -131,4 +131,4 @@ def create_snapshot(root, entry_path, run_args):
     (codes / "requirements.txt").write_text("\n".join(requirements) + "\n", encoding="utf-8")
     hashes["reproduce.py"] = file_sha256(codes / "reproduce.py")
     hashes["requirements.txt"] = file_sha256(codes / "requirements.txt")
-    return {"entry": entry_path.relative_to(project_root).as_posix(), "source_sha256": hashes, "environment": environment}
+    return {"entry": entry_path.relative_to(project_root).as_posix(), "code_sha256": hashes, "environment": environment}

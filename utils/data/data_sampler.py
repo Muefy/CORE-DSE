@@ -1,14 +1,24 @@
-"""按global batch size 和监督源数规划无放回训练抽样，并提供无补齐验证切分。"""
+"""按global batch size 和监督目标数规划无放回训练抽样，并提供无补齐验证切分。"""
 
 import hashlib
 import random
 from collections import defaultdict
+from numbers import Integral
 
 from torch.utils.data import Sampler
 
+from utils.data.data_contract import get_dataset_target_counts
+
+
+def _integer(value, field, minimum=1):
+    """拒绝被 int() 静默截断的采样参数，保持批量和分布式坐标含义明确。"""
+    if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
+        raise ValueError(f"{field} 必须为不小于 {minimum} 的整数")
+    return int(value)
+
 
 class GlobalBatchSampler(Sampler):
-    """生成各 rank 的micro-batch，同一步的global batch size 始终具有相同监督源数。"""
+    """生成各 rank 的micro-batch，同一步的global batch size 始终具有相同监督目标数。"""
 
     def __init__(
         self,
@@ -20,13 +30,13 @@ class GlobalBatchSampler(Sampler):
         samples_per_epoch=10000,
         seed=10,
     ):
-        """验证 batch 可整除性，并按固定人数配额规划每轮更新数。"""
+        """验证 batch 可整除性，并按固定目标数量配额规划每轮更新数。"""
         self.dataset = dataset
-        self.global_batch_size = int(global_batch_size)
-        self.micro_batch_size = int(micro_batch_size)
-        self.rank = int(rank)
-        self.world_size = int(world_size)
-        self.seed = int(seed)
+        self.global_batch_size = _integer(global_batch_size, "global_batch_size")
+        self.micro_batch_size = _integer(micro_batch_size, "micro_batch_size")
+        self.rank = _integer(rank, "rank", minimum=0)
+        self.world_size = _integer(world_size, "world_size")
+        self.seed = _integer(seed, "seed", minimum=0)
         self.epoch = 0
         if min(self.global_batch_size, self.micro_batch_size, self.world_size) <= 0:
             raise ValueError("global_batch_size、micro_batch_size 和 world_size 必须为正数")
@@ -36,18 +46,16 @@ class GlobalBatchSampler(Sampler):
         if self.global_batch_size % divisor:
             raise ValueError("global_batch_size 必须能被 world_size × micro_batch_size 整除")
         self.accumulation_steps = self.global_batch_size // divisor
-        self.selected_count = len(dataset) if samples_per_epoch is None else int(samples_per_epoch)
+        self.selected_count = len(dataset) if samples_per_epoch is None else _integer(samples_per_epoch, "samples_per_epoch")
         if not 0 < self.selected_count <= len(dataset):
             raise ValueError(f"每轮抽样数必须处于 [1,{len(dataset)}]，当前为 {self.selected_count}")
-        counts = getattr(dataset, "source_counts", None)
-        if counts is None or len(counts) != len(dataset):
-            raise ValueError("Dataset 必须提供与完整样本表等长的 source_counts 列表")
+        counts = get_dataset_target_counts(dataset)
         self.groups = defaultdict(list)
         for index, count in enumerate(counts):
             if int(count) != count or int(count) <= 0:
-                raise ValueError(f"第 {index} 条样本的监督源数不合法：{count}")
+                raise ValueError(f"第 {index} 条样本的监督目标数不合法：{count}")
             self.groups[int(count)].append(index)
-        # 固定人数配额避免每轮随机分组的尾数改变optimizer step总数。
+        # 固定目标数量配额避免每轮随机分组的尾数改变optimizer step总数。
         self.quotas = {
             count: self.selected_count * len(indices) // len(dataset)
             for count, indices in self.groups.items()
@@ -62,15 +70,13 @@ class GlobalBatchSampler(Sampler):
         self.updates_per_epoch = sum(quota // self.global_batch_size for quota in self.quotas.values())
         self.dropped_count = self.selected_count - self.updates_per_epoch * self.global_batch_size
         if self.updates_per_epoch == 0:
-            raise ValueError("按监督源数分组后没有完整global batch size，请增加样本数或减小 batch")
+            raise ValueError("按监督目标数分组后没有完整global batch size，请增加样本数或减小 batch")
         self._batches = []
         self.set_epoch(0)
 
     def set_epoch(self, epoch):
         """使用独立随机流重建global batch，再切分为各 rank 的累积micro-batch。"""
-        if int(epoch) < 0:
-            raise ValueError("epoch 不能为负数")
-        self.epoch = int(epoch)
+        self.epoch = _integer(epoch, "epoch", minimum=0)
         token = f"{self.seed}:{self.epoch}:global_batch_v1".encode("utf-8")
         stream_seed = int.from_bytes(hashlib.blake2b(token, digest_size=8).digest(), "little")
         rng = random.Random(stream_seed)
@@ -116,8 +122,8 @@ class ValidationSampler(Sampler):
     def __init__(self, dataset, rank=0, world_size=1):
         """校验分布式坐标并保留验证数据集引用。"""
         self.dataset = dataset
-        self.rank = int(rank)
-        self.world_size = int(world_size)
+        self.rank = _integer(rank, "rank", minimum=0)
+        self.world_size = _integer(world_size, "world_size")
         if self.world_size <= 0 or not 0 <= self.rank < self.world_size:
             raise ValueError("验证 sampler 的 rank 或 world_size 不合法")
 
@@ -131,23 +137,21 @@ class ValidationSampler(Sampler):
 
 
 class ValidationBatchSampler(Sampler):
-    """按监督源数形成validation batch，各组分别切分 rank 且不补齐或丢弃。"""
+    """按监督目标数形成validation batch，各组分别切分 rank 且不补齐或丢弃。"""
 
     def __init__(self, dataset, batch_size, rank=0, world_size=1):
-        """在每个人数组内无重复分配样本，允许某些 rank 没有任何batch。"""
+        """在每个目标数量组内无重复分配样本，允许某些 rank 没有任何batch。"""
         self.dataset = dataset
-        self.batch_size = int(batch_size)
-        self.rank = int(rank)
-        self.world_size = int(world_size)
+        self.batch_size = _integer(batch_size, "batch_size")
+        self.rank = _integer(rank, "rank", minimum=0)
+        self.world_size = _integer(world_size, "world_size")
         if self.batch_size <= 0 or self.world_size <= 0 or not 0 <= self.rank < self.world_size:
             raise ValueError("验证 batch_size、rank 或 world_size 不合法")
-        counts = getattr(dataset, "source_counts", None)
-        if counts is None or len(counts) != len(dataset):
-            raise ValueError("Dataset 必须提供与完整样本表等长的 source_counts 列表")
+        counts = get_dataset_target_counts(dataset)
         groups = defaultdict(list)
         for index, count in enumerate(counts):
             if int(count) != count or int(count) <= 0:
-                raise ValueError(f"第 {index} 条样本的监督源数不合法：{count}")
+                raise ValueError(f"第 {index} 条样本的监督目标数不合法：{count}")
             groups[int(count)].append(index)
         self._batches = []
         for count in sorted(groups):

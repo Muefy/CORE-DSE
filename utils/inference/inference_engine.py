@@ -95,7 +95,7 @@ def _waveforms(output, count, length):
 def _forward(model, mixture, sample, task, device):
     """保持每次前向仅一个 mixture；逐 DOA 查询复用同一模型参数。"""
     inputs = torch.from_numpy(mixture).unsqueeze(0).to(device)
-    count, length = sample["source_count"], sample["num_samples"]
+    count, length = sample["target_count"], sample["num_samples"]
     with torch.inference_mode():
         if task in {"extraction_2d", "extraction_3d", "doa_separation"}:
             outputs = []
@@ -104,13 +104,13 @@ def _forward(model, mixture, sample, task, device):
                 outputs.append(_waveforms(model(inputs, value), 1, length)[0])
             prediction = torch.stack(outputs)
         elif task == "separation":
-            parameter = inspect.signature(model.forward).parameters.get("source_count")
+            parameter = inspect.signature(model.forward).parameters.get("target_count")
             if parameter is not None:
                 if parameter.kind not in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}:
-                    raise ValueError("source_count 必须是可按关键字传入的显式 forward 参数")
+                    raise ValueError("target_count 必须是可按关键字传入的显式 forward 参数")
                 if count is None and parameter.default is inspect.Parameter.empty:
-                    raise ValueError("模型 forward 必须提供 source_count，测试集却未声明源数")
-                output = model(inputs, source_count=count) if count is not None else model(inputs)
+                    raise ValueError("模型 forward 必须提供 target_count，测试集却未声明源数")
+                output = model(inputs, target_count=count) if count is not None else model(inputs)
             else:
                 output = model(inputs)
             prediction = _waveforms(output, count, length)
@@ -118,9 +118,9 @@ def _forward(model, mixture, sample, task, device):
             prediction = _waveforms(model(inputs), 1, length)
     if count is None:
         count = prediction.shape[0]
-        sample["source_count"] = count
+        sample["target_count"] = count
     if prediction.shape != (count, length):
-        raise ValueError(f"实际查询源数与 source_count 不符：{sample['uid']}")
+        raise ValueError(f"实际查询源数与 target_count 不符：{sample['uid']}")
     return prediction.detach().cpu().numpy()
 
 
@@ -164,25 +164,25 @@ def _run_worker(entry, model_class, expected_task, spec):
             for position, sample in enumerate(samples, 1):
                 mixture, references = read_sample(sample, dataset)
                 prediction = _forward(model, mixture, sample, expected_task, device)
-                permutation = list(range(sample["source_count"]))
+                permutation = list(range(sample["target_count"]))
                 paths = []
-                for source, waveform in enumerate(prediction):
-                    suffix = "_enhanced.wav" if sample["source_count"] == 1 else f"_source_{source+1:02d}.wav"
+                for target, waveform in enumerate(prediction):
+                    suffix = "_enhanced.wav" if sample["target_count"] == 1 else f"_target_{target+1:02d}.wav"
                     path = output_dir / (sample["uid"] + suffix)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     sf.write(path, waveform, sample["sample_rate"], subtype="PCM_16")
                     paths.append(path.resolve())
                 prediction = np.stack([sf.read(path, dtype="float32")[0] for path in paths])
-                if prediction.shape != (sample["source_count"], sample["num_samples"]) or not np.isfinite(prediction).all():
+                if prediction.shape != (sample["target_count"], sample["num_samples"]) or not np.isfinite(prediction).all():
                     raise ValueError(f"PCM16 预测形状或数值错误：{sample['uid']}")
-                for source, path in enumerate(paths):
-                    predictions.append({"uid": sample["uid"], "source_index": source,
-                                        "prediction_source_index": permutation[source], "source_count": sample["source_count"],
+                for target, path in enumerate(paths):
+                    predictions.append({"uid": sample["uid"], "target_index": target,
+                                        "prediction_target_index": permutation[target], "target_count": sample["target_count"],
                                         "mixture_path": sample["mixture_path"],
-                                        "reference_path": sample["reference_paths"][source] if references is not None else "",
+                                        "reference_path": sample["reference_paths"][target] if references is not None else "",
                                         "prediction_path": str(path), "sample_rate": sample["sample_rate"],
                                         "num_samples": sample["num_samples"],
-                                        "doa": json.dumps(sample["doa"][source]) if sample["doa"] else "",
+                                        "doa": json.dumps(sample["doa"][target]) if sample["doa"] else "",
                                         "permutation": json.dumps(permutation), "matching": "unmatched" if expected_task == "separation" else "fixed"})
                 print(f"worker={spec['rank']} dataset={dataset['name']} mixture={position}/{len(samples)} uid={sample['uid']}", flush=True)
             records[dataset["name"]] = {"predictions": predictions}
@@ -217,10 +217,10 @@ def _coordinate(entry, model_class, task, config_path, overrides, replacements, 
     experiment = entry.parent.parent
     config, train, information = load_inference_config(experiment, config_path, task, overrides, replacements)
     datasets = [(dataset, build_samples(dataset, task)) for dataset in config["datasets"]]
-    if task == "separation" and config["mode"] != "evaluate" and any(sample["source_count"] is None for _, samples in datasets for sample in samples):
-        parameter = inspect.signature(model_class.forward).parameters.get("source_count") if model_class else None
+    if task == "separation" and config["mode"] != "evaluate" and any(sample["target_count"] is None for _, samples in datasets for sample in samples):
+        parameter = inspect.signature(model_class.forward).parameters.get("target_count") if model_class else None
         if parameter is not None and parameter.default is inspect.Parameter.empty:
-            raise ValueError("盲分离模型要求 source_count，请在无参考测试集显式提供")
+            raise ValueError("盲分离模型要求 target_count，请在无参考测试集显式提供")
     previous = prepare_evaluation(config, datasets)
     checkpoint = _checkpoint(experiment, config)
     devices = _devices(config)
@@ -235,7 +235,7 @@ def _coordinate(entry, model_class, task, config_path, overrides, replacements, 
             "model_class": information.get("model_class"), "mode": config["mode"],
             "execution_device": {**job.get("execution_device", {}), "device": devices[0]["device"],
                                  "device_tokens": [item["token"] for item in devices if item["token"]]},
-            "metric_metadata": [], "datasets": {dataset["name"]: {"mixtures": len(samples), "target_queries": sum(item["source_count"] for item in samples) if all(item["source_count"] is not None for item in samples) else None} for dataset, samples in datasets}}
+            "metric_metadata": [], "datasets": {dataset["name"]: {"mixtures": len(samples), "target_queries": sum(item["target_count"] for item in samples) if all(item["target_count"] is not None for item in samples) else None} for dataset, samples in datasets}}
     write_json(run / "run_info.json", info)
     (run / "run.log").write_text(f"started_at={info['started_at']} task={task} mode={config['mode']} checkpoint={checkpoint}\nmodel={info['model_class']}\nexp_info:\n{config['exp_info']}\n计数单位：推理每个 worker batch=1 mixture，指标先平均各源再平均 mixture。\n", encoding="utf-8")
     processes, known = [], {}
@@ -250,7 +250,7 @@ def _coordinate(entry, model_class, task, config_path, overrides, replacements, 
         if config["mode"] == "evaluate":
             _emit(job, {**result, "stage": "evaluate"})
             finalize_evaluation(run, task, _prediction_records(config, datasets, [], previous), suite)
-            info["datasets"] = {dataset["name"]: {"mixtures": len(samples), "target_queries": sum(sample["source_count"] for sample in samples)} for dataset, samples in datasets}
+            info["datasets"] = {dataset["name"]: {"mixtures": len(samples), "target_queries": sum(sample["target_count"] for sample in samples)} for dataset, samples in datasets}
             result["status"] = "completed"
             info.update(result, finished_at=datetime.now().astimezone().isoformat(timespec="seconds"))
             write_json(run / "run_info.json", info)
@@ -305,7 +305,7 @@ def _coordinate(entry, model_class, task, config_path, overrides, replacements, 
                 raise
         _emit(job, {**result, "stage": "evaluate" if suite else "index"})
         finalize_evaluation(run, task, _prediction_records(config, datasets, outcomes, previous), suite)
-        info["datasets"] = {dataset["name"]: {"mixtures": len(samples), "target_queries": sum(sample["source_count"] for sample in samples)} for dataset, samples in datasets}
+        info["datasets"] = {dataset["name"]: {"mixtures": len(samples), "target_queries": sum(sample["target_count"] for sample in samples)} for dataset, samples in datasets}
         result["status"] = "completed"
     except BaseException as error:
         terminate_processes(list(known.values()))

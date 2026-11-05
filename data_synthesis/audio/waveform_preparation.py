@@ -12,13 +12,13 @@ def _waveform_sha256(audio):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _read_segments(source, sample_rate, cache):
+def _read_segments(audio_record, sample_rate, cache):
     """只读取计划内的区间，校验音频头并记录实际选中通道的内容校验值。"""
-    channel = int(source.get("channel", 0))
-    if channel < 0 or not source.get("segments"):
+    channel = int(audio_record.get("channel", 0))
+    if channel < 0 or not audio_record.get("segments"):
         raise ValueError("来源计划的通道或区间列表无效")
     pieces = []
-    for segment in source["segments"]:
+    for segment in audio_record["segments"]:
         start, frames = int(segment["start"]), int(segment["frames"])
         if start < 0 or frames <= 0:
             raise ValueError(f"来源区间必须非空且起点非负：{segment}")
@@ -52,32 +52,32 @@ def _require_energy(audio, description):
         raise ValueError(f"{description} 的实际片段全静音，请调整语料或片段规则")
 
 
-def prepare_waveforms(plan, config):
+def prepare_waveforms(audio_plan, config):
     """读取语音 [S,T] 和噪声 [T]，在计划中补齐内容哈希且不重新抽样。"""
     sample_rate = int(config["sample_rate"])
     frames = int(round(float(config["duration"]) * sample_rate))
-    if int(plan["sample_rate"]) != sample_rate or int(plan["frames"]) != frames:
+    if int(audio_plan["sample_rate"]) != sample_rate or int(audio_plan["frames"]) != frames:
         raise ValueError("来源计划的采样率或时长与当前划分配置不一致")
-    if len(plan["speech"]) != int(plan["num_speakers"]) or not plan["speech"]:
+    if len(audio_plan["speaker_audio"]) != int(audio_plan["num_speakers"]) or not audio_plan["speaker_audio"]:
         raise ValueError("来源计划的语音数量与 num_speakers 不一致")
-    plan["waveform_hash_format"] = "sha256_float32_little_endian_contiguous"
+    audio_plan["waveform_hash_format"] = "sha256_float32_little_endian_contiguous"
     cache = {}
-    sources = []
-    for slot, source in enumerate(plan["speech"]):
-        audio = _read_segments(source, sample_rate, cache)
+    speaker_audio = []
+    for slot, audio_record in enumerate(audio_plan["speaker_audio"]):
+        audio = _read_segments(audio_record, sample_rate, cache)
         if len(audio) != frames:
             raise ValueError(f"第 {slot} 路语音长度为 {len(audio)}，预期 {frames}")
-        _require_energy(audio, f"样本 {plan['sample_id']} 第 {slot} 路语音")
-        source["waveform_sha256"] = _waveform_sha256(audio)
-        sources.append(audio)
-    noise_plan = plan["noise"]
+        _require_energy(audio, f"样本 {audio_plan['sample_id']} 第 {slot} 路语音")
+        audio_record["waveform_sha256"] = _waveform_sha256(audio)
+        speaker_audio.append(audio)
+    noise_plan = audio_plan["noise_audio"]
     template = _read_segments(noise_plan, sample_rate, cache)
     loop = noise_plan["loop"]
     if len(template) != int(loop["template_frames"]) or int(loop["output_frames"]) != frames:
         raise ValueError("噪声循环模板长度或输出长度与来源计划不一致")
-    _require_energy(template, f"样本 {plan['sample_id']} 噪声")
+    _require_energy(template, f"样本 {audio_plan['sample_id']} 噪声")
     noise_plan["template_sha256"] = _waveform_sha256(template)
     repetitions = (frames + len(template) - 1) // len(template)
     noise = np.ascontiguousarray(np.tile(template, repetitions)[:frames], dtype=np.float32)
     noise_plan["waveform_sha256"] = _waveform_sha256(noise)
-    return np.ascontiguousarray(np.stack(sources), dtype=np.float32), noise
+    return np.ascontiguousarray(np.stack(speaker_audio), dtype=np.float32), noise

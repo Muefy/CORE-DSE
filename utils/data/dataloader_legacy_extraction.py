@@ -4,7 +4,7 @@ from utils.data.dataloader_extraction import ExtractionDataset
 
 
 class LegacyExtractionDataset(ExtractionDataset):
-    """读取旧 noisy/clean 配对及原始 CSV，监督源数始终为1。"""
+    """读取旧 noisy/clean 配对及原始 CSV，监督目标数始终为1。"""
 
     DATASET_NAME = "legacy"
     DOA_DIMENSION = 2
@@ -40,18 +40,18 @@ class LegacyExtractionDataset(ExtractionDataset):
             self._legacy_header_checked = True
         return super()._parse_row(row, uid)
 
-    def _scene_count(self, row, source_count):
+    def _scene_count(self, row, target_count):
         """保留真实场景人数，不能把一条 clean 参考误判成单人场景。"""
         value = row.get("num_speakers")
         if self.FIXED_SCENE_SPEAKERS is not None:
             if value is not None and str(value).strip():
-                count = super()._scene_count(row, source_count)
+                count = super()._scene_count(row, target_count)
                 if count != self.FIXED_SCENE_SPEAKERS:
                     raise ValueError(f"旧 {self.DATASET_NAME} 固定为 {self.FIXED_SCENE_SPEAKERS} 人场景")
             return self.FIXED_SCENE_SPEAKERS
         if value is None or not str(value).strip():
             raise ValueError(f"旧 {self.DATASET_NAME} 必须提供有效的 num_speakers")
-        return super()._scene_count(row, source_count)
+        return super()._scene_count(row, target_count)
 
 
 def preview_dataset(dataset_class, options):
@@ -62,7 +62,7 @@ def preview_dataset(dataset_class, options):
         "dataset": type(dataset).__name__, "samples": len(dataset), "uid": sample["uid"],
         "mixture_shape": tuple(sample["noisy"].shape),
         "target_shape": tuple(sample["references"].shape), "length": sample["length"],
-        "sample_rate": sample["sample_rate"], "source_count": sample["source_count"],
+        "sample_rate": sample["sample_rate"], "target_count": sample["target_count"],
         "scene_speaker_count": sample["scene_speaker_count"], "doa_deg": sample["doa"].tolist(),
     }
     print(summary)

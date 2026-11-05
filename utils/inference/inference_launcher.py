@@ -129,16 +129,19 @@ def _frozen_entry(experiment):
     inference = info.get("inference")
     if not isinstance(inference, dict) or not inference.get("entry"):
         raise ValueError("实验没有冻结推理入口；本入口仅适用于已保存推理工具的新实验")
-    codes = experiment / "codes"
-    for relative, checksum in inference.get("sources", {}).items():
-        path = (codes / relative).resolve()
-        if not path.is_relative_to(codes) or not path.is_file():
+    code_root = experiment / "codes"
+    checksums = inference.get("code_sha256")
+    if not isinstance(checksums, dict) or not checksums or inference["entry"] not in checksums:
+        raise ValueError("冻结推理信息缺少完整的 code_sha256 校验表")
+    for relative, checksum in checksums.items():
+        path = (code_root / relative).resolve()
+        if not path.is_relative_to(code_root) or not path.is_file():
             raise FileNotFoundError(f"冻结推理源码不存在或越界：{relative}")
         # YAML 是用户可编辑的测试集配置，不参与源码完整性限制。
         if path.suffix == ".py" and hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
             raise ValueError(f"冻结推理源码 SHA256 不一致：{relative}")
-    entry = (codes / inference["entry"]).resolve()
-    if not entry.is_relative_to(codes) or not entry.is_file():
+    entry = (code_root / inference["entry"]).resolve()
+    if not entry.is_relative_to(code_root) or not entry.is_file():
         raise FileNotFoundError(f"冻结推理入口不存在或越界：{entry}")
     return entry, inference
 

@@ -1,4 +1,4 @@
-"""校验扁平合成参数及逐划分覆盖，展开可直接保存的完整配置。"""
+"""校验扁平合成参数和逐划分覆盖，分别管理说话人及点噪声距离。"""
 
 import copy
 import math
@@ -43,7 +43,8 @@ def _defaults(scenario):
         "rms_dbfs": [-35.0, -15.0], "peak_limit": 0.9, "wav_subtype": "PCM_16",
         "room_dimensions": [[3.0, 10.0], [3.0, 10.0], [2.5, 3.0]], "rt60": [0.1, 0.4],
         "room_profiles": {}, "min_wall_distance": 0.5,
-        "source_distance": [0.5, 5.0] if scenario == "harder" else [0.5, 3.0],
+        "speaker_distance": [0.5, 5.0] if scenario == "harder" else [0.5, 3.0],
+        "noise_distance": [0.5, 5.0] if scenario == "harder" else [0.5, 3.0],
         "array_height": [0.8, 2.0],
         "min_speaker_angle_deg": 30.0 if scenario == "normal" else (5.0 if scenario == "harder" else 10.0),
         "elevation_deg": [0.0, 0.0] if scenario == "normal" else [-90.0, 90.0],
@@ -200,7 +201,8 @@ def _validate_effective(config):
     if config["scenario"] == "harder" and not profiles:
         raise ValueError("harder 方案必须提供 room_profiles")
     config["min_wall_distance"] = _number(config["min_wall_distance"], "min_wall_distance", minimum=0.0)
-    config["source_distance"] = _pair(config["source_distance"], "source_distance", minimum=0.0, positive=True)
+    for key in ("speaker_distance", "noise_distance"):
+        config[key] = _pair(config[key], key, minimum=0.0, positive=True)
     config["array_height"] = _pair(config["array_height"], "array_height", minimum=0.0)
     config["min_speaker_angle_deg"] = _number(config["min_speaker_angle_deg"], "min_speaker_angle_deg", minimum=0.0, maximum=180.0)
     config["elevation_deg"] = _pair(config["elevation_deg"], "elevation_deg", minimum=-90.0, maximum=90.0)

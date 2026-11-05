@@ -78,9 +78,9 @@ class SpeechMetrics:
             estimated = prediction[index, :, :length]
             statuses = [self._reference_status(waveform.numpy()) for waveform in expected]
             eligible = all(status[0] for status in statuses)
-            source_count = reference.shape[1]
+            target_count = reference.shape[1]
             record = {
-                "uid": str(batch["uid"][index]), "source_count": source_count,
+                "uid": str(batch["uid"][index]), "target_count": target_count,
                 "pesq": None, "si_sdr": None, "pesq_eligible": eligible,
                 "pesq_failure": None, "si_sdr_failure": None,
             }
@@ -89,25 +89,25 @@ class SpeechMetrics:
             record["scene_speaker_count"] = int(scene_count) if scene_count is not None else None
             if not eligible:
                 record["pesq_failure"] = "; ".join(
-                    f"参考源 {source} 无资格：{status[1]}"
-                    for source, status in enumerate(statuses) if not status[0]
+                    f"参考源 {target} 无资格：{status[1]}"
+                    for target, status in enumerate(statuses) if not status[0]
                 )
             else:
-                source_scores = []
-                for source in range(source_count):
+                target_scores = []
+                for target in range(target_count):
                     try:
                         value = float(self._pesq(
-                            self.sample_rate, expected[source].numpy(),
-                            estimated[source].numpy(), self.mode,
+                            self.sample_rate, expected[target].numpy(),
+                            estimated[target].numpy(), self.mode,
                         ))
                         if not np.isfinite(value):
                             raise ValueError("PESQ 返回非有限值")
-                        source_scores.append(value)
+                        target_scores.append(value)
                     except Exception as error:
-                        record["pesq_failure"] = f"预测源 {source}：{type(error).__name__}: {error}"
+                        record["pesq_failure"] = f"预测源 {target}：{type(error).__name__}: {error}"
                         break
-                if len(source_scores) == source_count:
-                    record["pesq"] = float(np.mean(source_scores))
+                if len(target_scores) == target_count:
+                    record["pesq"] = float(np.mean(target_scores))
             try:
                 scores = si_sdr_score(estimated, expected, zero_mean=self.zero_mean)
                 if not torch.isfinite(scores).all():

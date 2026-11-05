@@ -56,9 +56,9 @@ def _validate_audio(sample, dataset):
 
 def _canonical_samples(dataset, task, csv_path):
     """读取统一六列 CSV，按 target_index 选择单目标或保留全部分离源。"""
-    from utils.data.dataloader_extraction import parse_integer, parse_json_list, parse_source_directions
+    from utils.data.dataloader_extraction import parse_integer, parse_json_list, parse_speaker_directions
 
-    fields = {"sample_id", "mixture_path", "target_paths", "source_doas_deg", "num_speakers", "target_index"}
+    fields = {"sample_id", "mixture_path", "target_paths", "speaker_doas_deg", "num_speakers", "target_index"}
     with csv_path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
         columns = set(reader.fieldnames or [])
@@ -80,7 +80,7 @@ def _canonical_samples(dataset, task, csv_path):
         targets = parse_json_list(row["target_paths"], "target_paths")
         if not isinstance(targets, list) or not targets or any(not isinstance(path, str) or not path.strip() for path in targets):
             raise ValueError(f"样本 {uid} 的 target_paths 必须为非空路径列表")
-        directions = parse_source_directions(row["source_doas_deg"], len(targets))
+        directions = parse_speaker_directions(row["speaker_doas_deg"], len(targets))
         scene_count = parse_integer(row["num_speakers"], "num_speakers", minimum=1)
         if scene_count != len(targets):
             raise ValueError(f"样本 {uid} 的全源列表数量与 num_speakers 不一致")
@@ -100,11 +100,11 @@ def _canonical_samples(dataset, task, csv_path):
         if task == "enhancement":
             directions = None
         count = len(references)
-        if dataset.get("source_count") is not None and dataset["source_count"] != count:
-            raise ValueError(f"样本 {uid} 的监督源数与 dataset.source_count 不符")
+        if dataset.get("target_count") is not None and dataset["target_count"] != count:
+            raise ValueError(f"样本 {uid} 的监督源数与 dataset.target_count 不符")
         sample = {"uid": uid, "filename": Path(row["mixture_path"]).name,
                   "mixture_path": _path(row["mixture_path"], csv_path.parent), "reference_paths": references,
-                  "source_count": count, "scene_speaker_count": scene_count, "doa": directions}
+                  "target_count": count, "scene_speaker_count": scene_count, "doa": directions}
         samples.append(_validate_audio(sample, dataset))
     return samples
 
@@ -168,22 +168,22 @@ def build_samples(dataset, task):
             references = [_path(reference_name, clean_dir)]
         if len(set(references)) != len(references):
             raise ValueError(f"样本 {name} 的参考路径重复")
-        count = dataset.get("source_count")
-        raw_count = row.get(dataset["source_count_column"])
+        count = dataset.get("target_count")
+        raw_count = row.get(dataset["target_count_column"])
         if raw_count is not None and str(raw_count).strip():
             number = float(raw_count)
             if not math.isfinite(number) or number != int(number) or number < 1:
-                raise ValueError(f"样本 {name} 的 source_count 非法")
+                raise ValueError(f"样本 {name} 的 target_count 非法")
             if count is not None and count != int(number):
-                raise ValueError(f"样本 {name} 的 source_count 与配置不符")
+                raise ValueError(f"样本 {name} 的 target_count 与配置不符")
             count = int(number)
         if references:
             if count is not None and count != len(references):
-                raise ValueError(f"样本 {name} 的 source_count 与参考数量不符")
+                raise ValueError(f"样本 {name} 的 target_count 与参考数量不符")
             count = len(references)
         if task in {"enhancement", "extraction_2d", "extraction_3d"}:
             if count not in (None, 1):
-                raise ValueError(f"单路任务 {task} 的 source_count 必须为 1")
+                raise ValueError(f"单路任务 {task} 的 target_count 必须为 1")
             count = 1
         directions = None
         if task in {"extraction_2d", "extraction_3d"}:
@@ -205,13 +205,13 @@ def build_samples(dataset, task):
             if count is None:
                 count = len(directions)
             if count != len(directions) or count < 1:
-                raise ValueError(f"样本 {name} 的 DOA 数量与 source_count 不符")
+                raise ValueError(f"样本 {name} 的 DOA 数量与 target_count 不符")
         if (count is None and task != "separation") or count is not None and (type(count) is not int or count < 1):
-            raise ValueError(f"样本 {name} 无法确定 source_count，请在 CSV 或 dataset 中显式提供")
+            raise ValueError(f"样本 {name} 无法确定 target_count，请在 CSV 或 dataset 中显式提供")
         uid = name[:-len(dataset["noisy_suffix"])] if dataset["noisy_suffix"] and name.endswith(dataset["noisy_suffix"]) else str(Path(name).with_suffix(""))
         sample = {"uid": uid.replace("\\", "/"), "filename": name,
                   "mixture_path": str(audio.resolve()), "reference_paths": references,
-                  "source_count": count, "doa": directions}
+                  "target_count": count, "doa": directions}
         if sample["uid"] in known_uids:
             raise ValueError(f"去除扩展名后的 uid 重复：{sample['uid']}")
         known_uids.add(sample["uid"])
