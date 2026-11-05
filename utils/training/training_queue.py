@@ -1,6 +1,7 @@
 """在固定 GPU 组内依次训练和自动评估，分别恢复训练进度与后处理状态。"""
 
 import copy
+import ast
 import hashlib
 import json
 import os
@@ -161,6 +162,12 @@ def _prepare_jobs(options, gpu_count):
         definition = OmegaConf.to_container(merged, resolve=False)
         if not isinstance(definition, dict):
             raise ValueError("覆盖后的任务配置必须是映射")
+        for node in ast.parse(entry.read_text(encoding="utf-8-sig")).body:
+            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "WORKFLOW_KIND" for target in node.targets):
+                kind = ast.literal_eval(node.value)
+                if kind not in {"jnf_probe", "spatial_probe"}:
+                    raise ValueError("入口 WORKFLOW_KIND 不受支持")
+                definition["workflow_kind"] = kind
         effective = OmegaConf.create(_gpu_configuration(definition, gpu_count))
         # 只展开资源预检使用的节点，task 等入口元数据稍后由实际入口注入。
         epochs = OmegaConf.select(effective, "trainer.epochs", default=None)
@@ -168,6 +175,10 @@ def _prepare_jobs(options, gpu_count):
         micro = OmegaConf.select(effective, "trainer.micro_batch_size", default=None)
         if type(epochs) is not int or epochs < 1:
             raise ValueError(f"任务 {name} 的 trainer.epochs 必须为正整数")
+        if definition.get("workflow_kind"):
+            enabled = definition["workflow_kind"] != "spatial_probe" or OmegaConf.select(effective, "network_config.doa_injection_depth", default=6) == 6
+            if enabled:
+                epochs += int(OmegaConf.select(effective, "probe.epochs"))
         if type(batch) is not int or type(micro) is not int or min(batch, micro) < 1 or batch % (gpu_count * micro):
             raise ValueError(f"任务 {name} 的 global_batch_size 必须能被 GPU 数 × micro_batch_size 整除")
         fingerprint = {
@@ -295,7 +306,11 @@ def _attempt_configuration(job, record, gpu_count):
     )
     if experiment is None and explicit_resume:
         experiment = str(_absolute(explicit_resume))
-    if experiment and (Path(experiment) / "checkpoints" / "progress.tar").is_file():
+    has_progress = False
+    if experiment:
+        checkpoint_root = Path(experiment) / "checkpoints"
+        has_progress = (checkpoint_root / "progress.tar").is_file() or any((checkpoint_root / stage / "progress.tar").is_file() for stage in ("stage1", "stage2"))
+    if experiment and has_progress:
         directory = Path(experiment).resolve()
         info = _read_json(directory / "codes" / "experiment_info.json")
         entry = (directory / "codes" / info["entry"]).resolve()
@@ -303,7 +318,11 @@ def _attempt_configuration(job, record, gpu_count):
             raise ValueError(f"冻结入口不存在或越界：{entry}")
         configuration = yaml.safe_load((directory / "config.yaml").read_text(encoding="utf-8"))
         configuration = _gpu_configuration(configuration, gpu_count, directory)
-        return str(entry), configuration, int(configuration["trainer"]["epochs"]), "resume", str(directory)
+        target = int(configuration["trainer"]["epochs"])
+        if configuration.get("workflow_kind"):
+            from utils.training.probe_workflow import probe_total_epochs
+            target = probe_total_epochs(configuration)
+        return str(entry), configuration, target, "resume", str(directory)
     if explicit_resume:
         raise FileNotFoundError(f"显式续训实验没有完整断点：{explicit_resume}")
     return job["entry"], copy.deepcopy(job["configuration"]), job["target_epochs"], "new", None

@@ -44,7 +44,7 @@ class TrainingEngine:
 
     def __init__(self, config, task, wrapped_task, train_loader, valid_loader,
                  optimizer, scheduler, metrics, entry_path, rank=0, world_size=1,
-                 device=torch.device("cpu")):
+                 device=torch.device("cpu"), stage=None, workflow_identity=None):
         """接收入口创建的对象，校验关联后初始化实验记录与恢复状态。"""
         self.config, self.rank, self.world_size, self.device = config, rank, world_size, device
         self.trainer, self.runtime = config["trainer"], config["runtime"]
@@ -76,18 +76,23 @@ class TrainingEngine:
             "train_dataset": _dataset_identity(self.train_dataset, config["train_dataset"]),
             "validation_dataset": _dataset_identity(self.valid_dataset, config["validation_dataset"]),
         }
+        if stage is not None:
+            self.identity.update(stage=stage, workflow_identity=workflow_identity)
         resume = bool(self.runtime["resume_path"])
         self.experiment_dir = Path(rank_zero_call(
             lambda: str(create_experiment(config, entry_path, model_class, resume=resume))
         ))
         if not resume:
             rank_zero_call(lambda: report_queue_experiment(self.experiment_dir))
-        self.checkpoints = CheckpointManager(self.experiment_dir, keep_top_k=self.trainer["keep_top_k"])
+        checkpoint_dir = self.experiment_dir / "checkpoints" / stage if stage else None
+        self.checkpoints = CheckpointManager(self.experiment_dir, keep_top_k=self.trainer["keep_top_k"], checkpoint_dir=checkpoint_dir)
+        if stage is not None:
+            resume = self.checkpoints.progress_path.is_file()
         self.history, self.start_epoch = [], 1
         restored_state = None
         if resume:
             rank_zero_call(lambda: validate_resume_code(self.experiment_dir, Path(entry_path).resolve().parent))
-            progress = torch.load(self.experiment_dir / "checkpoints" / "progress.tar",
+            progress = torch.load(self.checkpoints.progress_path,
                                   map_location="cpu", weights_only=False)
             if progress["identity"] != self.identity:
                 raise ValueError("续训语义已改变：模型、损失、数据、batch或调度不同，请新建实验")
@@ -104,13 +109,15 @@ class TrainingEngine:
                 self.sampler.load_state_dict(restored_state["sampler"])
                 for generator, saved in zip(self.generators, restored_state["loader_generators"]):
                     generator.set_state(saved)
-            rank_zero_call(lambda: record_resume(self.experiment_dir, config))
+            if stage is None:
+                rank_zero_call(lambda: record_resume(self.experiment_dir, config))
             rank_zero_call(lambda: report_queue_experiment(self.experiment_dir))
         else:
             rank_zero_call(lambda: validate_resume_code(self.experiment_dir, Path(entry_path).resolve().parent))
         self.logger = TrainingLogger(self.experiment_dir, rank=rank,
                                      tensorboard=self.runtime["tensorboard"], log_interval=self.runtime["log_interval"],
-                                     resume_epoch=self.start_epoch - 1 if resume else None)
+                                     resume_epoch=self.start_epoch - 1 if resume else None,
+                                     log_dir=self.experiment_dir / "logs" / stage if stage else None)
         if resume:
             rank_zero_call(lambda: self.logger.restore_history(self.history))
         self.logger.log(f"network={config['network']} model={model_class.__module__}.{model_class.__qualname__} "

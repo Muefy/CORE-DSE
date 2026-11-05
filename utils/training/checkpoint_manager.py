@@ -1,10 +1,11 @@
-"""原子保存三榜单共享权重池与完整 epoch 断点，并按已确认进度恢复文件。"""
+"""原子保存三榜权重池与完整 epoch，仅为当前 LOSS-best 添加 best_ 前缀。"""
 
 import copy
 import json
 import math
 import os
 import re
+import shutil
 import uuid
 from pathlib import Path
 
@@ -14,9 +15,9 @@ import torch
 
 
 METRICS = ("loss", "pesq", "si_sdr")
-WEIGHT_PATTERN = re.compile(r"model_epoch_(\d+)\.tar")
+WEIGHT_PATTERN = re.compile(r"(?:best_)?model_epoch_(\d+)\.tar")
 TEMPORARY_PATTERN = re.compile(
-    r"\.(?:progress\.tar|rankings\.json|model_epoch_\d+\.tar)\.[0-9a-f]{32}\.tmp"
+    r"\.(?:progress\.tar|rankings\.json|(?:best_)?model_epoch_\d+\.tar)\.[0-9a-f]{32}\.tmp"
 )
 
 
@@ -51,6 +52,21 @@ def _atomic_json_save(payload, destination):
             temporary.unlink()
 
 
+def _atomic_copy_weight(source, destination):
+    """准备新的候选文件名，提交进度前保留旧名称可供完整恢复。"""
+    destination = Path(destination)
+    temporary = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with Path(source).open("rb") as reader, temporary.open("xb") as writer:
+            shutil.copyfileobj(reader, writer)
+            writer.flush()
+            os.fsync(writer.fileno())
+        replace_file(temporary, destination)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
 def _weight_path(directory, filename):
     """校验权重池文件名和解析路径，禁止越过当前检查点目录。"""
     directory = Path(directory).resolve()
@@ -70,14 +86,21 @@ def _empty_rankings():
 class CheckpointManager:
     """管理每项指标前 K 名的共享权重及最新完整训练状态。"""
 
-    def __init__(self, experiment_dir, keep_top_k=5):
+    def __init__(self, experiment_dir, keep_top_k=5, checkpoint_dir=None):
+        """选择普通或阶段检查点目录，保持共享权重池与进度文件接口。"""
         self.experiment_dir = Path(experiment_dir).resolve()
-        self.directory = self.experiment_dir / "checkpoints"
-        if self.directory.is_symlink():
+        root = self.experiment_dir / "checkpoints"
+        selected = Path(checkpoint_dir).expanduser() if checkpoint_dir is not None else root
+        if not selected.is_absolute():
+            selected = self.experiment_dir / selected
+        if root.is_symlink() or selected.is_symlink():
             raise ValueError("checkpoints 不能为符号链接")
+        self.directory = selected.resolve()
+        if not self.directory.is_relative_to(root.resolve()):
+            raise ValueError("阶段检查点目录必须位于当前实验 checkpoints 内")
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.keep_top_k = int(keep_top_k)
-        if self.keep_top_k < 1:
+        self.keep_top_k = keep_top_k
+        if type(keep_top_k) is not int or keep_top_k < 1:
             raise ValueError("keep_top_k 必须为正整数")
         self.progress_path = self.directory / "progress.tar"
         self.rankings_path = self.directory / "rankings.json"
@@ -101,6 +124,11 @@ class CheckpointManager:
                 item["score"] if metric == "loss" else -item["score"], item["epoch"]
             ))
             rankings[metric] = entries[:self.keep_top_k]
+        best_epoch = rankings["loss"][0]["epoch"] if rankings["loss"] else None
+        for metric in METRICS:
+            for item in rankings[metric]:
+                prefix = "best_" if item["epoch"] == best_epoch else ""
+                item["file"] = f"{prefix}model_epoch_{item['epoch']:03d}.tar"
         rankings["best"] = (
             {"metric": "loss", **rankings["loss"][0]} if rankings["loss"] else None
         )
@@ -148,13 +176,21 @@ class CheckpointManager:
         if epoch <= self.last_epoch:
             raise ValueError(f"保存 epoch 必须晚于已确认进度 {self.last_epoch}：{epoch}")
         rankings = self._candidate_rankings(epoch, scores)
-        filename = f"model_epoch_{epoch:03d}.tar"
         metadata = copy.deepcopy(metadata or {})
-        if filename in self._referenced_files(rankings):
-            _atomic_torch_save(
-                {"model": model_state, "epoch": epoch, "metadata": metadata},
-                _weight_path(self.directory, filename),
-            )
+        previous_files = {item["epoch"]: item["file"]
+                          for metric in METRICS for item in self.rankings[metric]}
+        for filename in sorted(self._referenced_files(rankings)):
+            selected_epoch = int(WEIGHT_PATTERN.fullmatch(filename).group(1))
+            destination = _weight_path(self.directory, filename)
+            if selected_epoch == epoch:
+                _atomic_torch_save(
+                    {"model": model_state, "epoch": epoch, "metadata": metadata}, destination,
+                )
+            elif previous_files.get(selected_epoch) != filename:
+                source_name = previous_files.get(selected_epoch)
+                if source_name is None:
+                    raise ValueError(f"新排名引用了未提交的旧 epoch：{selected_epoch}")
+                _atomic_copy_weight(_weight_path(self.directory, source_name), destination)
         progress = {
             **training_state,
             "model": model_state,
@@ -198,7 +234,7 @@ class CheckpointManager:
         return progress
 
 
-def resolve_checkpoint(experiment_dir, metric="loss", rank=1):
+def resolve_checkpoint(experiment_dir, metric="loss", rank=1, checkpoint_dir=None):
     """按榜单及名次解析轻量模型权重，也接受具体权重文件。"""
     location = Path(experiment_dir).expanduser().resolve()
     if location.is_file():
@@ -208,7 +244,15 @@ def resolve_checkpoint(experiment_dir, metric="loss", rank=1):
     rank = int(rank)
     if rank < 1:
         raise ValueError("榜单名次从 1 开始")
-    directory = location if location.name == "checkpoints" else location / "checkpoints"
+    if checkpoint_dir is None:
+        directory = location if location.name == "checkpoints" else location / "checkpoints"
+    else:
+        directory = Path(checkpoint_dir).expanduser()
+        if not directory.is_absolute():
+            directory = location / directory
+    if directory.is_symlink():
+        raise ValueError("检查点目录不能为符号链接")
+    directory = directory.resolve()
     progress_path = directory / "progress.tar"
     # 未完成清单发布时仍可按完整进度选出正确权重，此读取不执行清理。
     if progress_path.is_file():

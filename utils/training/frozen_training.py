@@ -33,10 +33,11 @@ def run_frozen_training(worker, config):
         information = json.loads((directory / "codes" / "experiment_info.json").read_text(encoding="utf-8"))
         frozen_entry = directory / "codes" / information["entry"]
     else:
+        component_names = ("Model", "Dataset", "Loss", "Task", "Probe", "ProbeLoss", "ProbeTask") if config.get("workflow_kind") else ("Model", "Dataset", "Loss", "Task")
         freeze_experiment(
             directory, config, entry, worker.__globals__["Model"], code_root,
             {name: f"{worker.__globals__[name].__module__}.{worker.__globals__[name].__qualname__}"
-             for name in ("Model", "Dataset", "Loss", "Task")},
+             for name in component_names}, probe_class=worker.__globals__.get("Probe"),
         )
         frozen_entry = directory / "codes" / entry.name
     report_queue_experiment(directory)
@@ -49,7 +50,7 @@ def run_frozen_training(worker, config):
         specification = {
             "entry": str(frozen_entry), "config_path": str(config_path),
             "event_file": str(folder / "event.json"), "result_file": str(result_path),
-            "target_epochs": config["trainer"]["epochs"], "experiment_dir": str(directory),
+            "target_epochs": config["trainer"]["epochs"] + (config["probe"]["epochs"] if config.get("workflow_kind") and config["network_config"].get("doa_injection_depth", 6) == 6 else 0), "experiment_dir": str(directory),
         }
         spec_path = folder / "worker.json"
         spec_path.write_text(json.dumps(specification, ensure_ascii=False), encoding="utf-8")

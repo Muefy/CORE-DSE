@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import shutil
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -117,3 +118,53 @@ def read_predictions(path, samples=None):
             raise ValueError(f"原始预测表头不完整或包含重复字段：{path}")
         rows = list(reader)
     return validate_predictions(rows, samples, path.parent)
+
+
+def publish_output(staged, destination, rows, samples):
+    """完整回读临时波形后替换所选输出目录，不触及其他输出或测试集。"""
+    staged, destination = Path(staged).resolve(), Path(destination).resolve()
+    if staged == destination or not staged.is_dir() or destination.is_symlink():
+        raise ValueError("推理暂存或发布目录不合法")
+    indexed = validate_predictions(rows, samples)
+    ordered = [row for sample_id in sorted(indexed) for row in indexed[sample_id]]
+    for row in ordered:
+        path = Path(row["prediction_path"])
+        if not path.is_relative_to(staged / "audio"):
+            raise ValueError("暂存预测越过当前 output/audio 目录")
+    write_csv(staged / "outputs.csv", ordered, PREDICTION_FIELDS)
+    read_predictions(staged / "outputs.csv", samples)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        shutil.rmtree(destination)
+    os.replace(staged, destination)
+    for row in ordered:
+        row["prediction_path"] = str(destination / Path(row["prediction_path"]).relative_to(staged))
+    write_csv(destination / "outputs.csv", ordered, PREDICTION_FIELDS)
+    return read_predictions(destination / "outputs.csv", samples)
+
+
+def inspect_output_states(root, dataset_names=None, output_names=None):
+    """只读当前测试集与输出状态及清单SHA，供自动恢复选择推理或纯评估。"""
+    import hashlib
+
+    root = Path(root).expanduser().resolve()
+    names = list(dataset_names) if dataset_names is not None else (sorted(path.name for path in root.iterdir() if path.is_dir() and (path / "run.json").is_file()) if root.is_dir() else [])
+    outputs = ["model"] if output_names is None else list(output_names)
+    states, inferred, evaluated = {}, [], []
+    for name in names:
+        path = root / name / "run.json"
+        info = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        states[name] = {}
+        for output in outputs:
+            state = dict(info.get("outputs", {}).get(output, {}))
+            manifest = root / name / output / "outputs.csv"
+            ready = state.get("inference_status") == "completed" and manifest.is_file()
+            if ready:
+                ready = hashlib.sha256(manifest.read_bytes()).hexdigest() == state.get("manifest_sha256")
+            inferred.append(ready)
+            evaluated.append(ready and state.get("evaluation_status") == "completed")
+            states[name][output] = state
+    all_inferred, all_evaluated = bool(inferred) and all(inferred), bool(evaluated) and all(evaluated)
+    return {"all_inferred": all_inferred, "all_evaluated": all_evaluated,
+            "inference_status": "completed" if all_inferred else "pending",
+            "evaluation_status": "completed" if all_evaluated else "pending", "datasets": states}

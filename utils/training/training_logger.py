@@ -50,7 +50,7 @@ class TrainingLogger:
     """仅在主进程显示进度并保存同源日志和逐轮指标。"""
 
     def __init__(
-        self, experiment_dir, rank=0, tensorboard=False, log_interval=20, resume_epoch=None
+        self, experiment_dir, rank=0, tensorboard=False, log_interval=20, resume_epoch=None, log_dir=None
     ):
         """建立主进程日志和逐轮监督目标统计的写出状态。"""
         self.rank = int(rank)
@@ -66,7 +66,7 @@ class TrainingLogger:
         self.closed = False
         if self.rank != 0:
             return
-        self.directory = Path(experiment_dir).resolve() / "logs"
+        self.directory = Path(log_dir).resolve() if log_dir is not None else Path(experiment_dir).resolve() / "logs"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.history_path = self.directory / "history.csv"
         self.logger = logging.getLogger(f"core_dse.training.{uuid.uuid4().hex}")
@@ -236,9 +236,13 @@ class TrainingLogger:
             if key in record:
                 summary.append(f"{key}={_format_value(record[key])}")
         if rankings is not None:
-            for metric in ("loss", "pesq", "si_sdr"):
-                entries = rankings[metric]
-                summary.append(f"{metric}-best=epoch{entries[0]['epoch']}" if entries else f"{metric}-best=无")
+            if "heads" in rankings:
+                for name, item in rankings["heads"].items():
+                    summary.append(f"{name}-MSE-best=epoch{item['epoch']}")
+            else:
+                for metric in ("loss", "pesq", "si_sdr"):
+                    entries = rankings[metric]
+                    summary.append(f"{metric}-best=epoch{entries[0]['epoch']}" if entries else f"{metric}-best=无")
         self.log(" | ".join(summary))
         self._write_tensorboard(record)
 

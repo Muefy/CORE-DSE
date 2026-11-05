@@ -110,6 +110,15 @@ def run_worker(spec_path):
         import yaml
 
         saved_config = yaml.safe_load((directory / "config.yaml").read_text(encoding="utf-8"))
+        if saved_config.get("workflow_kind") in {"jnf_probe", "spatial_probe"}:
+            from utils.training.probe_workflow import inspect_probe_workflow
+            progress = inspect_probe_workflow(directory, repair=True)
+            if progress["status"] != "completed" or progress["target_epochs"] != int(spec["target_epochs"]):
+                raise ValueError("Probe workflow 尚未完成全部阶段")
+            result.update(ok=True, experiment_dir=str(directory), epoch=progress["epoch"],
+                          target_epochs=progress["target_epochs"], execution_device=progress["execution_device"])
+            _publish_result(spec["result_file"], result)
+            return 0
         target_epochs = int(saved_config["trainer"]["epochs"])
         if target_epochs != int(spec["target_epochs"]):
             raise ValueError("实验保存的目标 epochs 与调度任务不一致")

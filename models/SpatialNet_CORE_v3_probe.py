@@ -1,9 +1,9 @@
 """SpatialNet-CORE v3 Probe：逐层观测与固定六层的 DOA 注入深度对照。
 
 本文件独立实现 v3 默认模型，支持保留条件融合块 但将方向编码置零，或移除指定深度之后的条件融合块。
-观测点为 CE 融合输出及六个完整 SpatialNetLayer 输出；线性点卷积直接读出复频谱。
+观测点为 CE 融合输出及六个完整 SpatialNetLayer 输出；读出器由独立的 FeatureProbe 组件提供。
 原生 TF-GCA gate 仅在显式开启观测时留存，不缓存 logits，不预测或展示输出掩码。
-Probe 用于检验冻结表征的目标信息可解码性，其重建结果不等同于原生 gate。
+本文件仅保留底座特征和 gate 观测接口，不包含 Probe 参数或波形适配流程。
 """
 
 import copy
@@ -2210,121 +2210,6 @@ class CORE(nn.Module):
             f"ce_output_dim={self.ce_output_dim}, "
             f"fe_input_dim={self.fe_input_dim}"
         )
-
-
-class ProbeBank(nn.Module):
-    """使用相互独立的线性点卷积，将指定表征映射为复频谱实部和虚部。
-
-    参数:
-        feature_channels: 观测名称到输入通道数的映射，名称为 ce 或 layer_1～layer_6。
-            可以只包含已加载或需要训练的探针子集。
-    """
-
-    def __init__(self, feature_channels: dict[str, int]):
-        """创建无激活函数、无跨时频运算的独立 1×1 读出器。"""
-        super().__init__()
-        valid_names = {"ce", *(f"layer_{index}" for index in range(1, 7))}
-        if not isinstance(feature_channels, dict) or not feature_channels:
-            raise ValueError("feature_channels 必须是非空字典")
-        for name, channels in feature_channels.items():
-            if name not in valid_names:
-                raise ValueError(f"未知 Probe 名称：{name}")
-            if not isinstance(channels, int) or isinstance(channels, bool) or channels <= 0:
-                raise ValueError(f"Probe {name} 的输入通道数必须为正整数")
-        self.feature_channels = dict(feature_channels)
-        self.heads = nn.ModuleDict({
-            name: nn.Conv2d(channels, 2, kernel_size=1, bias=True)
-            for name, channels in feature_channels.items()
-        })
-
-    def forward(self, features: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """将每个输入 [B, C, F, T] 表征读出为 [B, 2, F, T] 的 RI 张量。"""
-        missing = self.heads.keys() - features.keys()
-        if missing:
-            raise KeyError(f"缺少 Probe 输入特征：{sorted(missing)}")
-        outputs = {}
-        for name, head in self.heads.items():
-            feature = features[name]
-            if feature.ndim != 4 or feature.shape[1] != self.feature_channels[name]:
-                raise ValueError(f"Probe {name} 的特征必须为 [B, {self.feature_channels[name]}, F, T]")
-            outputs[name] = head(feature)
-        return outputs
-
-
-class ProbeWaveformAdapter(nn.Module):
-    """为逐层 Probe 提供与完整模型一致的双输入波形接口。
-
-    参数:
-        model: 已加载权重的 CORE 底座。
-        probe_bank: 仅包含已加载探针的 ProbeBank；仅请求 full 时可为 None。
-        output_name: 默认波形输出，支持 full、ce、layer_1～layer_6。
-
-    输入:
-        noisy_td: [B, n_channels, samples] 多通道波形。
-        target_dirs: [B, 2] 方位角和俯仰角，单位为度；也兼容模型支持的 [B] 方位角。
-
-    输出:
-        [B, samples] 选定读出器直接复频谱重建的波形。
-    """
-
-    def __init__(
-        self,
-        model: CORE,
-        probe_bank: ProbeBank | None = None,
-        output_name: str = "full",
-    ):
-        """绑定已加载的底座与探针，并检查默认输出是否可用。"""
-        super().__init__()
-        self.model = model
-        self.probe_bank = probe_bank
-        self.output_name = output_name
-        self._validate_output_names([output_name])
-
-    def _validate_output_names(self, output_names: list[str]) -> None:
-        """拒绝未知输出、缺失探针及非完整注入配置上的 Probe 请求。"""
-        if not isinstance(output_names, (list, tuple)) or not output_names:
-            raise ValueError("output_names 必须是非空名称列表")
-        if len(output_names) != len(set(output_names)):
-            raise ValueError("output_names 不能包含重复名称")
-        valid_names = {"full", *self.model.probe_feature_channels}
-        for name in output_names:
-            if name not in valid_names:
-                raise ValueError(f"未知波形输出：{name}")
-            if name == "full":
-                continue
-            if self.model.doa_injection_depth != 6:
-                raise ValueError("仅 K=6 的完整注入模型支持逐层 Probe 输出")
-            if self.probe_bank is None or name not in self.probe_bank.heads:
-                raise ValueError(f"缺少 {name} 的 Probe 权重，请先加载对应探针")
-            if self.probe_bank.feature_channels[name] != self.model.probe_feature_channels[name]:
-                raise ValueError(f"Probe {name} 与底座的特征通道数不一致")
-
-    def forward_outputs(
-        self,
-        noisy_td: torch.Tensor,
-        target_dirs: torch.Tensor,
-        output_names: list[str] | None = None,
-    ) -> dict[str, torch.Tensor]:
-        """共享一次底座前向，返回所选完整模型或 Probe 的波形。"""
-        if output_names is None:
-            output_names = [self.output_name]
-        self._validate_output_names(output_names)
-        if output_names == ["full"]:
-            return {"full": self.model(noisy_td, target_dirs)}
-        enhanced, features = self.model.forward_with_features(noisy_td, target_dirs)
-        outputs = {}
-        for name in output_names:
-            if name == "full":
-                outputs[name] = enhanced
-                continue
-            real_imag = self.probe_bank.heads[name](features[name])
-            spectrum = torch.complex(real_imag[:, 0], real_imag[:, 1])
-            outputs[name] = self.model._get_istft(spectrum, noisy_td.shape[-1])
-        return outputs
-
-    def forward(self, noisy_td: torch.Tensor, target_dirs: torch.Tensor) -> torch.Tensor:
-        """按默认名称返回 [B, samples] 波形，供既有空间响应流程调用。"""
-        return self.forward_outputs(noisy_td, target_dirs, [self.output_name])[self.output_name]
 
 
 class COREComplexityProfiler:

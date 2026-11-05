@@ -68,14 +68,25 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         raise ValueError("推理配置 experiment_dir 与冻结实验目录不一致")
     loaded["experiment_dir"] = str(experiment)
     config = OmegaConf.to_container(loaded, resolve=True, throw_on_missing=True)
-    allowed = {"exp_info", "experiment_dir", "mode", "prediction_run", "checkpoint", "datasets", "runtime", "metrics", "resources"}
+    allowed = {"exp_info", "experiment_dir", "mode", "output_names", "prediction_run", "checkpoint", "datasets", "runtime", "metrics", "resources"}
     if set(config) != allowed:
         raise ValueError(f"推理配置大类不符，缺少={sorted(allowed-set(config))}，未知={sorted(set(config)-allowed)}")
     if not isinstance(config["exp_info"], str) or config["mode"] not in {"infer", "evaluate", "infer_evaluate"}:
         raise ValueError("exp_info 必须是字符串，mode 必须为 infer、evaluate 或 infer_evaluate")
+    outputs = config["output_names"]
+    kind = train.get("workflow_kind", "normal")
+    available = {"model"}
+    if kind == "jnf_probe":
+        available.add("probe_ce")
+    elif kind == "spatial_probe":
+        available.update({"probe_ce", *(f"probe_layer_{i}" for i in range(1, 7))})
+    if not isinstance(outputs, list) or not outputs or any(not isinstance(name, str) or name not in available for name in outputs) or len(outputs) != len(set(outputs)):
+        raise ValueError(f"output_names 必须为当前工作流可用输出的非空无重复列表：{sorted(available)}")
     if not isinstance(config["checkpoint"], dict) or set(config["checkpoint"]) != {"metric", "rank", "file"}:
         raise ValueError("checkpoint 必须配置 metric、rank、file")
     checkpoint = config["checkpoint"]
+    if kind in {"jnf_probe", "spatial_probe"} and checkpoint != {"metric": "loss", "rank": 1, "file": None}:
+        raise ValueError("Probe 工作流固定使用已完成阶段一的 LOSS-best，不允许手动替换底座或 Probe")
     if checkpoint["metric"] not in {"loss", "pesq", "si_sdr"} or type(checkpoint["rank"]) is not int or checkpoint["rank"] < 1:
         raise ValueError("checkpoint 榜单或 rank 不合法")
     if checkpoint["file"] is not None and (not isinstance(checkpoint["file"], str) or not checkpoint["file"].strip()):

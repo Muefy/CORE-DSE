@@ -124,10 +124,10 @@ def _device_options(options, context):
                     "inherited": context is not None, "training_context": context}
 
 
-def _frozen_entry(experiment):
+def _frozen_entry(experiment, kind="inference"):
     """只定位已记录且校验通过的冻结推理代码，不扫描或猜测模型。"""
     info = read_json(experiment / "codes" / "experiment_info.json")
-    inference = info.get("inference")
+    inference = info.get(kind)
     if not isinstance(inference, dict) or not inference.get("entry"):
         raise ValueError("实验没有冻结推理入口；本入口仅适用于已保存推理工具的新实验")
     code_root = (experiment / "codes").resolve()
@@ -139,6 +139,16 @@ def _frozen_entry(experiment):
     if any(training_checksums[key] != value for key, value in inference_checksums.items() if key in training_checksums):
         raise ValueError("训练与推理冻结校验表存在冲突")
     checksums = {**training_checksums, **inference_checksums}
+    for section in ("inference", "visualization"):
+        extra = info.get(section)
+        if not extra:
+            continue
+        declared = extra.get("code_sha256")
+        if not isinstance(declared, dict) or not declared or extra.get("entry") not in declared:
+            raise ValueError(f"冻结 {section} 缺少非空源码清单或入口")
+        if any(checksums[key] != value for key, value in declared.items() if key in checksums):
+            raise ValueError("冻结源码校验表存在冲突")
+        checksums.update(declared)
     for relative, checksum in checksums.items():
         if (not isinstance(relative, str) or Path(relative).is_absolute() or ".." in Path(relative).parts
                 or not isinstance(checksum, str) or len(checksum) != 64
@@ -218,16 +228,20 @@ def _only_control_processes(identities):
     return bool(identities)
 
 
-def launch_frozen_inference(experiment_dir, config_path=None, overrides=None, replace_sections=None,
-                            on_started=None, on_event=None, device_context=None):
+def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replace_sections=None,
+                        on_started=None, on_event=None, device_context=None, tool="inference", reuse_completed_predictions=False):
     """独立执行冻结推理并返回状态；中断时清理整棵子进程树后重新抛出。"""
     result = {"status": "failed", "run_dir": None, "error": None}
     process, known, identity = None, {}, None
     try:
         experiment = Path(experiment_dir).expanduser().resolve()
-        entry, inference = _frozen_entry(experiment)
+        entry, inference = _frozen_entry(experiment, kind=tool)
         path = Path(config_path).expanduser().resolve() if config_path is not None else experiment / "codes" / inference["config"]
         options = read_inference_options(path, overrides, replace_sections)
+        if type(reuse_completed_predictions) is not bool:
+            raise ValueError("reuse_completed_predictions 必须为布尔值")
+        if reuse_completed_predictions and (tool != "inference" or options.get("mode") != "infer_evaluate" or list(options.get("output_names", [])) != ["model"]):
+            raise ValueError("自动原始输出复用只适用于 infer_evaluate 且 output_names=[model]")
         options["experiment_dir"] = str(experiment)
         tokens, execution = _device_options(options, device_context)
         with tempfile.TemporaryDirectory(prefix="core_dse_inference_") as temporary:
@@ -236,7 +250,7 @@ def launch_frozen_inference(experiment_dir, config_path=None, overrides=None, re
             write_yaml(effective, OmegaConf.to_container(options, resolve=False))
             spec = {"experiment_dir": str(experiment), "config_path": str(effective),
                     "event_file": str(folder / "event.json"), "result_file": str(folder / "result.json"),
-                    "execution_device": execution}
+                    "execution_device": execution, "reuse_completed_predictions": reuse_completed_predictions}
             spec_path = folder / "job.json"
             spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
             environment = os.environ.copy()
@@ -281,7 +295,19 @@ def launch_frozen_inference(experiment_dir, config_path=None, overrides=None, re
     return result
 
 
-def inference_entry_main(entry_path, model_class, expected_task, config_path, overrides=None, replace_sections=None):
+def launch_frozen_inference(experiment_dir, config_path=None, overrides=None, replace_sections=None,
+                            on_started=None, on_event=None, device_context=None, reuse_completed_predictions=False):
+    """独立执行冻结推理，保留自动评估和队列使用的进程与事件协议。"""
+    return _launch_frozen_tool(experiment_dir, config_path, overrides, replace_sections,
+                              on_started, on_event, device_context, tool="inference", reuse_completed_predictions=reuse_completed_predictions)
+
+
+def launch_frozen_visualization(experiment_dir, config_path=None, overrides=None, replace_sections=None):
+    """仅按用户手动调用执行冻结可视化，与训练自动流程分离。"""
+    return _launch_frozen_tool(experiment_dir, config_path, overrides, replace_sections, tool="visualization")
+
+
+def inference_entry_main(entry_path, model_class, expected_task, config_path, overrides=None, replace_sections=None, probe_class=None):
     """项目入口只负责定位实验；冻结入口直接执行对应的推理或评估引擎。"""
     entry = Path(entry_path).resolve()
     frozen = entry.parent.name == "codes" and (entry.parent / "experiment_info.json").is_file()
@@ -294,7 +320,7 @@ def inference_entry_main(entry_path, model_class, expected_task, config_path, ov
         job_file = os.environ.get("CORE_DSE_INFERENCE_JOB")
         job = read_json(job_file) if job_file else {}
         return execute_frozen_inference(entry, model_class, expected_task, job.get("config_path", config_path),
-                                        overrides=overrides, replace_sections=replace_sections, job=job)
+                                        overrides=overrides, replace_sections=replace_sections, job=job, probe_class=probe_class)
     try:
         options = read_inference_options(config_path, overrides, replace_sections)
         experiment = OmegaConf.select(options, "experiment_dir")

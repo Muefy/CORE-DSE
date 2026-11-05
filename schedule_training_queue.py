@@ -1,4 +1,4 @@
-"""在固定 GPU 组中按顺序训练多项任务，默认只校验任务定义与资源配置。"""
+"""在固定 GPU 组内顺序执行普通或两阶段训练，默认预览一个 SpatialNet K6 Probe 任务。"""
 
 from utils.training.training_queue import run_training_queue
 
@@ -9,18 +9,17 @@ args = {
     "dry_run": True,  # True 只校验和显示，False 才启动训练。
     "jobs": [  # 每项任务复用完整 YAML，只填写该任务的参数差异。
         {
-            "name": "jnf_baseline",  # 当前调度目录内稳定且唯一的任务名。
-            "entry": "train_2D.py",  # 显式组装训练组件的入口脚本。
-            "config_path": "configs/cfg_train_2D.yaml",  # 可由多项任务共同使用的完整配置。
-            "overrides": {},  # 深度合并的任务参数，如 {"runtime": {"seed": 11}}。
-            "replace_sections": {},  # 整节替换的参数，如 {"loss": {}}。
-        },
-        {
-            "name": "jnf_seed11",  # 复用同一配置的第二项实验。
-            "entry": "train_2D.py",  # 也可换成另一份具有相同 main 接口的入口。
-            "config_path": "configs/cfg_train_2D.yaml",  # 无需复制一份 YAML。
-            "overrides": {"network": "JNF_CORE_seed11", "runtime": {"seed": 11}},  # 只写实验差异。
-            "replace_sections": {},  # 更换模型或损失类型时可整节替换参数。
+            "name": "spatialnet_probe_k6",  # 当前调度目录内稳定且唯一的任务名。
+            "entry": "train_3D_probe.py",  # 同一入口可复用完整配置执行其他K深度。
+            "config_path": "configs/cfg_train_3D_probe.yaml",  # SpatialNet两阶段完整配置。
+            "overrides": {
+                "network": "SpatialNet_CORE_v3_probe_K6",  # 自定义实验名前缀，不参与模型选择。
+                "network_config": {
+                    "doa_injection_depth": 6,  # 仅K6在主模型完成后训练七个Probe。
+                    "layer_condition_fusion_mode": "zero_condition",  # 其他K可选择条件置零或remove。
+                },
+            },  # 添加其他对照时复制此项，修改name、network及K或处理方式。
+            "replace_sections": {},  # 需要时整体替换损失或优化参数节。
         },
     ],
 }

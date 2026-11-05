@@ -55,12 +55,17 @@ def audio_identity(path, channel=None):
             "waveform_sha256": waveform_sha256(audio)}
 
 
-def build_samples(dataset, task, for_evaluation=False):
+def build_samples(dataset, task, for_evaluation=False, sample_ids=None):
     """按显式格式解析元数据，完整读取不裁剪，纯推理不访问目标音频。"""
     samples = read_metadata(
         dataset["csv_path"], task, require_targets=False, target_count=dataset.get("target_count"),
         format=dataset["format"], data_path=dataset.get("data_path"), clean_path=dataset.get("clean_path"),
     )
+    if sample_ids is not None:
+        selected = set(sample_ids)
+        if selected - {sample["sample_id"] for sample in samples}:
+            raise ValueError("测试集缺少指定 sample_id")
+        samples = [sample for sample in samples if sample["sample_id"] in selected]
     output_names = set()
     for sample in samples:
         sample_id = sample["sample_id"]

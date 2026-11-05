@@ -11,6 +11,8 @@
 | `train_doa_separation.py` | SpatialNet_CORE，共享参数逐 DOA 查询 | 新 Harder，八麦 |
 | `train_enhancement.py` | 无 DOA 增强，真实模型待接入 | 新统一 CSV |
 | `train_separation.py` | 盲分离，真实模型待接入 | 新统一 CSV |
+| `train_2D_probe.py` | JNF v1/v5，冻结 CE 的 CRM Probe | 新 Normal，六麦 |
+| `train_3D_probe.py` | SpatialNet v3，逐层复频谱 Probe | 新 Harder，八麦 |
 
 在脚本顶部 `args["config_path"]` 选择 `configs/cfg_train_*.yaml`，修改数据及输出路径后可直接在 VS Code 运行。增强和盲分离入口未导入真实模型时明确报错，不使用测试模型充当默认模型。
 
@@ -69,7 +71,7 @@ Normal/Hard 和 Harder v1 默认六麦；Harder v2/v2 dry 显式配置八麦，�
 
 启动器先保存最终配置和源码，再从冻结目录的独立进程实际训练。快照只包含选定模型和必要本地依赖；源码使用 `code_sha256` 校验，记录 `code_root`、依赖、系统、GPU及索引身份，不复制音频、CSV或 Git 信息。所有冻结执行路径都检查非空清单、入口、路径范围和 SHA256。推理 YAML 可编辑，源码和原始训练配置保持冻结。
 
-验证先在每条混合内平均监督目标，再按混合等权汇总。LOSS最低、PESQ最高、SI-SDR最高各保留前5，同分保留较早epoch；权重池保存三榜并集，最多15份。最终 best 指向 LOSS 第一名。PESQ参考资格固定，预测额外失败不进入该轮PESQ榜，不影响其他榜资格。
+验证先在每条mixture内平均监督目标，再按mixture等权汇总。LOSS最低、PESQ最高、SI-SDR最高各保留前5，同分保留较早epoch；权重池保存三榜并集，最多15份。当前LOSS第一名使用 `best_model_epoch_XXX.tar`，其余候选使用 `model_epoch_XXX.tar`；同epoch只保留一份权重。最佳轮次变化时同步切换文件名和全部排名引用。PESQ参考资格固定，预测额外失败不进入该轮PESQ榜，不影响其他榜资格。
 
 轻量权重保留 `model` 字段；优化器、调度、历史、排名、更新数及各 rank 随机/数据状态集中在 `progress.tar`。恢复以完整进度为准，修复排名、历史 CSV 和权重池，包括已经完成终轮的重启。只恢复完整 epoch，中途中断重跑未完成一轮。
 
@@ -81,7 +83,7 @@ Normal/Hard 和 Harder v1 默认六麦；Harder v2/v2 dry 显式配置八麦，�
 
 ## 全长推理与评估
 
-五个 `infer_*.py` 与训练任务一一对应，使用一份 `configs/cfg_infer.yaml`。项目入口填写 `experiment_dir`；实验 codes 内运行时自动定位实验。实际模型来自冻结绑定，构造参数取自训练配置，严格加载权重。
+普通及Probe的 `infer_*.py` 与训练入口对应，使用一份 `configs/cfg_infer.yaml`。项目入口填写 `experiment_dir`；实验 codes 内运行时自动定位实验。实际模型来自冻结绑定，构造参数取自训练配置，严格加载权重。`output_names` 默认只有 `model`，Probe实验可显式选择其他读出结果。
 
 每个测试集显式填写 `name`、`format` 和 `csv_path`。新数据使用 `format: unified`；真实旧数据选择 `legacy_normal`、`legacy_hard` 或 `legacy_harder`，可另外提供旧 `data_path/clean_path`。不自动猜格式或根据训练目录推测测试位置。
 
@@ -93,13 +95,52 @@ Normal/Hard 和 Harder v1 默认六麦；Harder v2/v2 dry 显式配置八麦，�
 | infer_evaluate | 发布完整预测后执行评估 |
 | evaluate | 指定 prediction_run 复用原始预测，不构造训练模型 |
 
-原始 `predictions.csv` 使用 `prediction_index/prediction_count`，不被PIT重写。评估另写 `target_mapping.csv`，记录 `target_index→prediction_index`、目标路径和对应DOA；盲分离每次重新匹配，逐DOA固定配对。输出数量、音频、身份及排列均严格校验。
+原始 `outputs.csv` 使用 `prediction_index/prediction_count`，每个样本每路预测一行，不被PIT重写。它记录音频路径、采样率、长度和内容校验值；评估另写 `target_mapping.csv`，记录 `target_index→prediction_index`、目标路径和对应DOA。盲分离每次重新匹配，逐DOA固定配对。输出数量、音频、身份及排列均严格校验。
 
-`run.json` 分别记录推理和评估状态。预测完整而后续指标或汇总失败时，自动恢复只重做评估。成功的自动评估继续跳过；训练完成后更换测试集，直接运行推理入口建立新run。复评核验预测输入身份，参考标注及顺序单独记录，允许同一盲分离预测补标签或更换参考顺序后重新匹配。
+结果位于 `inference/<底座权重名>_outputs/<测试集名称>/`，目录不附加时间戳。测试集层保存 `config.yaml`、`run.json`、`run.log`、`summary.csv`、`summary.txt`；各输出分支保存 `audio/`、`outputs.csv`、`target_mapping.csv` 和 `metrics.csv`。普通实验只有 `model/`；JNF增加 `probe_ce/`，SpatialNet K6还可选择 `probe_layer_1/` 到 `probe_layer_6/`。分支是同一目标的不同读出，不进入PIT或相互平均。
+
+同一底座、测试集和所选输出重跑时自动覆盖，其他测试集及未选择输出保留；同名结果的权重或输入身份不一致时明确失败。共享记录按输出保存当前配置和状态，汇总从所有保留分支重新生成。`prediction_run` 指向权重的 `_outputs` 根，`evaluate` 只更新所选分支的标注、映射和指标，保留原始音频与索引。
+
+`run.json` 分别记录推理和评估状态。预测先完整发布，再计算指标；后续指标或汇总失败时，自动恢复只重做评估。成功的自动评估继续跳过；训练完成后更换测试集，通过手动推理入口运行。复评核验预测输入身份，参考标注及顺序单独记录，允许同一盲分离预测补标签或更换参考顺序后重新匹配。
 
 默认指标包括SNR、SI-SNR、SDR、SI-SDR及改善量，PESQ、STOI、ESTOI、SIR/SAR，以及DNSMOS、NISQA、SRMR，均可单独关闭。定义保持现有实现。先逐目标、再逐混合平均；任一目标某项失败，该混合不进入该项均值。逐目标成功数不是最终均值分母。
 
 DNSMOS/NISQA等共享权重放在 `utils/evaluation/pretrained/`，来源、许可和SHA见其README；运行不下载，快照不复制资源，可显式设置 `resources.root`。自动评估只在训练树退出后启动，沿用实际训练设备；评估失败保留训练成功。`utils/evaluation/validation_metrics.py`仅用于每轮轻量验证，完整离线指标在独立评估阶段计算。
+
+## 两阶段Probe与现场观测
+
+`train_2D_probe.py` 默认显式导入JNF v1；使用v5时修改顶部Model导入，继续使用同一份完整二维YAML。v5的 `spectral_input_type` 默认magnitude，也可显式选择real_imag；v1不接受该专属参数。`network`只用于命名，实际模型、Probe、Task、Loss及源码分别记录。
+
+根 `trainer/optimizer/scheduler/loss` 描述主阶段，`probe` 节保存阶段二差异。主阶段默认250 epoch，Probe默认10 epoch，global batch和数据读取规则共用。主阶段完成后固定LOSS-best底座并冻结全部参数；Probe阶段保持底座eval，以真实有效长度的频谱计算MSE，padding不参与监督。
+
+公共文件 `models/FeatureProbe.py` 提供两个类：`CRMProbe`使用1×1 Conv和Tanh预测压缩CRM；`ComplexSpectrumProbe`使用具名独立1×1 Conv直接预测clean复频谱实虚部，无激活函数。通道数和特征名由接入方提供，不绑定CE位置或固定层数。特征输入为 `[B,D,F,N]`，输出为 `[B,2,F,N]`，N为STFT帧数。
+
+JNF保留原CRM目标、eps=1e-8和目标限制0.999；Probe推理解码前使用 `crm_decode_clip=0.999999`，完整模型的原生解码不增加裁剪。SpatialNet七头共享一次冻结底座前向，各自使用优化器、调度器和梯度裁剪，损失求和后反向；各头只保留自己的MSE-best。
+
+```text
+checkpoints/
+├── workflow.json
+├── stage1/
+│   ├── best_model_epoch_XXX.tar
+│   ├── model_epoch_XXX.tar
+│   ├── rankings.json
+│   └── progress.tar
+└── stage2/
+    ├── best_probe_ce_epoch_XXX.tar
+    ├── best_probe_layer_1_epoch_XXX.tar  # 以下逐层权重仅SpatialNet K6有
+    ├── ...
+    ├── best_probe_layer_6_epoch_XXX.tar
+    ├── rankings.json
+    └── progress.tar
+```
+
+两阶段日志分别保存在 `logs/stage1/`、`logs/stage2/`，轮次独立计数。阶段二best只保存读出器和底座引用，完整进度保存全部头的优化、随机及数据状态。阶段转换或终轮保存中断后先修复已提交进度，再跳过完成阶段。自动评估在整个工作流完成后只运行 `model`；Probe质量评估通过手动入口选择，严格核验底座绑定。
+
+SpatialNet的K只控制六层主干的DOA注入，CE前端始终使用正确DOA。K=0～6与zero_condition/remove由现有队列overrides指定；各配置从规范K6初始状态严格取得公共参数并记录身份。只有K6会继续训练七个Probe；其他K在主模型训练完成后结束。
+
+`visualize_2D_probe.py`、`visualize_3D_probe.py` 共用 `configs/cfg_visualize_probe.yaml`，按字符串sample_id手动选择有参考样本。入口现场前向并捕获原生gate、掩码或逐层重建，保存图片后释放张量，不保存中间PT或音频。绘图结果位于 `visualization/<底座权重名>_plots/<测试集名称>/`，不附加时间戳；配置、运行记录和日志位于测试集层，每个样本的图片及来源信息放在 `sample_<sample_id>/`。重画只覆盖选中样本。
+
+推理、绘图配置可编辑，源码在训练开始前一次冻结并严格校验；不按阶段追加Python文件。快照保存本次实际底座及公共Probe文件，不复制其他底座、原始数据或共享评估权重。
 
 ## 模型与官方行为
 
@@ -142,7 +183,13 @@ Normal保持二维同高，Hard保持旧三维，Harder保持全球面与分类�
 
 优先项目虚拟环境，否则Conda_AALab。验收代码和数据放在项目外，不保留测试文件或pyc。
 
-本轮在Windows、Conda_AALab、PyTorch 2.8.0+cu129和单张RTX 4080 Laptop上完成JNF二维与八麦SpatialNet三维两轮短程训练、验证和终轮恢复；20个未修改模型的同权重、同输入CPU前向逐值一致。CPU三轮Dropout与随机裁剪实验中，完整epoch恢复及未提交轮重跑的模型、Adam、调度器和各轮loss与不中断对照逐值一致。排名发布失败、进度提交失败、孤儿权重清理、终轮CSV自愈、独立快照运行及队列退出均已验证。
+本次Probe迁移在Windows、Conda_AALab、PyTorch 2.8.0+cu129和单张RTX 4080 Laptop上验收。普通JNF、JNF v1 Probe、JNF v5 Probe及八麦SpatialNet K6完成短程真实训练与自动评估；Probe实验均使用独立的两阶段进程。最终源码另跑一遍SpatialNet关键链路。每组23项指标中21项成功，SIR/SAR因单目标提取不适用而跳过。短程结果仅用于接口验收，不代表模型性能。
+
+21个既有模型中20个SHA256未变；SpatialNet Probe仅抽出公共读出与推理适配组件，其初始化、前向和梯度对照一致。真实SpatialNet八输出、JNF现场绘图、选中分支覆盖与其他结果保留、只评估时不构造模型、预测完成后资源失败再复评均已验证。完整进度提交和排名发布故障、阶段恢复、CSV/TensorBoard修复及队列取消清理通过定向检查。
+
+阶段二另用CPU确定性小模型对照连续2 epoch与epoch 1边界恢复，覆盖CRM单头、复频谱七头及两类调度器。Probe权重、Adam、调度计数、随机和数据状态、best权重及历史统计逐值一致，耗时字段除外；底座始终冻结。
+
+此前框架基线还完成了JNF二维与八麦SpatialNet三维两轮训练、验证和终轮恢复，以及CPU三轮Dropout与随机裁剪的逐值恢复对照。模型、Adam、调度器和各轮loss与不中断结果一致。
 
 新旧数据读取、1～5目标PIT、NOLA与短输入边界、HybridLoss数值/梯度、CSV/TensorBoard统计、冻结源码篡改和新增Python文件拒绝均通过。推理及自动评估验证了资源失败后连续复评、只复用原始预测、补标签及交换参考后的重新匹配。
 

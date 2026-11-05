@@ -63,7 +63,9 @@ def create_experiment(config, entry_path=None, model_class=None, resume=False):
         directory = Path(resume_path).expanduser().resolve()
         if not (directory / "config.yaml").is_file():
             raise FileNotFoundError(f"续训目录缺少 config.yaml：{directory}")
-        if not (directory / "checkpoints" / "progress.tar").is_file():
+        probe = config.get("workflow_kind") in {"jnf_probe", "spatial_probe"}
+        checkpoint_exists = any((directory / "checkpoints" / stage / "progress.tar").is_file() for stage in ("stage1", "stage2")) if probe else (directory / "checkpoints" / "progress.tar").is_file()
+        if not checkpoint_exists:
             raise FileNotFoundError(f"续训目录缺少完整 epoch 断点：{directory}")
         return directory
     base = Path(config["trainer"]["exp_path"]).expanduser()
@@ -221,7 +223,22 @@ def _inference_only_code(path, code_root):
     )
 
 
-def _prepare_inference_snapshot(config, code_root, model_class):
+def _bind_probe_template(entry, model_class, probe_class=None):
+    """只把显式组件绑定到冻结模板，不扫描 YAML 的 network 名称。"""
+    lines = entry.read_text(encoding="utf-8-sig").splitlines()
+    for marker, component, alias in (("FROZEN_MODEL_IMPORT", model_class, "Model"), ("FROZEN_PROBE_IMPORT", probe_class, "Probe")):
+        if component is None:
+            continue
+        indices = [index for index, line in enumerate(lines) if f"# {marker}" in line]
+        if len(indices) != 1:
+            raise ValueError(f"冻结入口缺少唯一 {marker} 标记：{entry}")
+        lines[indices[0]] = f"from {component.__module__} import {component.__name__} as {alias}  # {marker}"
+    generated = "\n".join(lines) + "\n"
+    ast.parse(generated, filename=str(entry))
+    return generated
+
+
+def _prepare_inference_snapshot(config, code_root, model_class, probe_class=None):
     """选择匹配任务的推理模板并将 Model 占位绑定为实际训练类。"""
     entries = {
         "extraction_2d": "infer_2D.py", "extraction_3d": "infer_3D.py",
@@ -230,21 +247,14 @@ def _prepare_inference_snapshot(config, code_root, model_class):
     }
     if config["task"] not in entries:
         raise ValueError(f"没有匹配任务的推理入口：{config['task']}")
-    entry = code_root / entries[config["task"]]
+    entry_name = ("infer_2D_probe.py" if config["task"] == "extraction_2d" else "infer_3D_probe.py") if probe_class is not None else entries[config["task"]]
+    entry = code_root / entry_name
     inference_config = code_root / "configs" / "cfg_infer.yaml"
     if not entry.is_file() or not inference_config.is_file():
         raise FileNotFoundError(f"项目缺少推理入口或完整推理配置：{entry}，{inference_config}")
     if not model_class.__name__.isidentifier() or model_class.__module__ == "__main__":
         raise ValueError("冻结推理需要从可导入的本地模型模块直接导入模型主类")
-    lines = entry.read_text(encoding="utf-8-sig").splitlines()
-    markers = [index for index, line in enumerate(lines) if "# FROZEN_MODEL_IMPORT" in line]
-    if len(markers) != 1:
-        raise ValueError(f"推理入口必须包含唯一的模型绑定标记：{entry}")
-    lines[markers[0]] = (
-        f"from {model_class.__module__} import {model_class.__name__} as Model  # FROZEN_MODEL_IMPORT"
-    )
-    generated = "\n".join(lines) + "\n"
-    ast.parse(generated, filename=str(entry))
+    generated = _bind_probe_template(entry, model_class, probe_class)
     return entry, inference_config, generated
 
 
@@ -257,7 +267,7 @@ def _origin_resource_location(code_root):
     return str(code_root), str(code_root / "utils" / "evaluation" / "pretrained")
 
 
-def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root, components):
+def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root, components, probe_class=None):
     """分别冻结训练与推理源码，保留可编辑推理配置但不复制外部评估权重。"""
     directory = Path(experiment_dir).resolve()
     code_root = Path(code_root).resolve()
@@ -278,20 +288,32 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
         code_path for code_path in training_code if not _inference_only_code(code_path, code_root)
     }
     inference_entry, inference_config, generated_entry = _prepare_inference_snapshot(
-        config, code_root, model_class
+        config, code_root, model_class, probe_class
     )
     inference_initial = [inference_entry, Path(inspect.getfile(model_class)).resolve()]
     for component in ("inference", "evaluation"):
         inference_initial.extend((utility_root / component).rglob("*.py"))
     inference_code, inference_packages = _code_dependencies(inference_initial, code_root, {inference_entry: generated_entry})
-    code_files = training_code | inference_code
-    manifest, inference_manifest = {}, {}
+    visual_entry, visual_config, generated_visual, visual_code = None, None, None, set()
+    if probe_class is not None:
+        visual_entry = code_root / ("visualize_2D_probe.py" if config["task"] == "extraction_2d" else "visualize_3D_probe.py")
+        visual_config = code_root / "configs" / "cfg_visualize_probe.yaml"
+        if not visual_entry.is_file() or not visual_config.is_file():
+            raise FileNotFoundError("Probe workflow 必须在启动时冻结共享绘图入口和 YAML")
+        generated_visual = _bind_probe_template(visual_entry, model_class, probe_class)
+        visual_code, _ = _code_dependencies([visual_entry], code_root, {visual_entry: generated_visual})
+        unselected = "plot_spatialnet_probe.py" if config["task"] == "extraction_2d" else "plot_jnf_probe.py"
+        visual_code = {path for path in visual_code if path.name != unselected}
+    code_files = training_code | inference_code | visual_code
+    manifest, inference_manifest, visual_manifest = {}, {}, {}
     for code_path in sorted(code_files):
         relative = code_path.relative_to(code_root)
         target = codes / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         if code_path == inference_entry:
             target.write_text(generated_entry, encoding="utf-8", newline="\n")
+        elif code_path == visual_entry:
+            target.write_text(generated_visual, encoding="utf-8", newline="\n")
         else:
             shutil.copy2(code_path, target)
         checksum = _sha256(target)
@@ -299,6 +321,8 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
             manifest[relative.as_posix()] = checksum
         if code_path in inference_code:
             inference_manifest[relative.as_posix()] = checksum
+        if code_path in visual_code:
+            visual_manifest[relative.as_posix()] = checksum
     requirements = code_root / "requirements.txt"
     if requirements.is_file():
         shutil.copy2(requirements, codes / "requirements.txt")
@@ -325,6 +349,11 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
         "data_indices": _data_index_info(config),
         "resumes": [],
     }
+    if probe_class is not None:
+        info["workflow_kind"] = config["workflow_kind"]
+        info["visualization"] = {"entry": visual_entry.name, "config": "configs/cfg_visualize_probe.yaml",
+                                 "code_root": str(codes), "code_sha256": visual_manifest}
+        shutil.copy2(visual_config, codes / "configs" / "cfg_visualize_probe.yaml")
     _write_json_atomic(codes / "experiment_info.json", info)
     # 完整配置可独立读取，不再依赖原项目内分散的 YAML 预设。
     with config_path.open("x", encoding="utf-8", newline="\n") as stream:
@@ -370,7 +399,11 @@ def validate_resume_code(experiment_dir, code_root):
     for filename, checksum in inference_manifest.items():
         if filename in manifest and manifest[filename] != checksum:
             raise ValueError(f"训练与推理源码校验清单冲突：{filename}")
-    manifest = {**manifest, **inference_manifest}
+    visual_manifest = information.get("visualization", {}).get("code_sha256", {})
+    for filename, checksum in visual_manifest.items():
+        if filename in manifest and manifest[filename] != checksum or filename in inference_manifest and inference_manifest[filename] != checksum:
+            raise ValueError(f"可视化与训练/推理清单冲突：{filename}")
+    manifest = {**manifest, **inference_manifest, **visual_manifest}
     expected_python = {filename for filename in manifest if Path(filename).suffix == ".py"}
     actual_python = {path.relative_to(code_root).as_posix() for path in code_root.rglob("*.py")}
     if actual_python != expected_python:

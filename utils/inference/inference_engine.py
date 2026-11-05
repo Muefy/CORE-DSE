@@ -1,6 +1,7 @@
 """隔离模型推理与指标评估，先完整发布原始预测，再执行可独立恢复的评估。"""
 
 import inspect
+import copy
 import json
 import os
 import random
@@ -10,6 +11,8 @@ import sys
 import tempfile
 import time
 import traceback
+
+import yaml
 from datetime import datetime
 from pathlib import Path
 
@@ -23,10 +26,10 @@ from utils.inference.inference_data import (audio_identity, build_samples, file_
                                              read_sample, waveform_sha256)
 from utils.inference.inference_launcher import (collect_processes, map_device_tokens, process_identity,
                                                  terminate_processes)
-from utils.evaluation.evaluation_engine import (create_metric_suite, finalize_evaluation,
-                                                 prepare_evaluation, resolve_prediction_run)
-from utils.inference.inference_output import (PREDICTION_FIELDS, validate_predictions, write_csv, write_json)
-from utils.training.checkpoint_manager import load_model_weights, resolve_checkpoint
+from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_output, prepare_evaluation
+from utils.evaluation.evaluation_output import rebuild_summary
+from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
+from utils.inference.inference_output import publish_output, write_json
 
 
 def _seed_runtime(runtime, seed):
@@ -60,29 +63,6 @@ def _devices(config):
     if runtime["metric_device"] == "cuda" and config["mode"] != "infer":
         raise ValueError("CPU 推理 worker 不能使用不可见的 CUDA 指标设备")
     return [{"device": "cpu", "token": ""}]
-
-
-def _checkpoint(experiment, config):
-    """复评只核对原权重内容身份，不构建模型或加载权重 Tensor。"""
-    if config["mode"] == "evaluate":
-        _, previous = resolve_prediction_run(config["prediction_run"])
-        if previous.get("experiment_dir") != str(experiment):
-            raise ValueError("prediction_run 不属于当前实验")
-        selected = Path(previous["checkpoint"])
-        if not selected.is_file() or file_sha256(selected) != previous.get("checkpoint_sha256"):
-            raise ValueError("原始推理权重缺失或内容已改变")
-        if config["checkpoint"]["file"] is not None:
-            requested = absolute_path(config["checkpoint"]["file"], experiment / "checkpoints")
-            if requested != selected:
-                raise ValueError("复评不得指定另一份模型权重")
-        return selected
-    selected = config["checkpoint"]["file"]
-    if selected:
-        checkpoint = absolute_path(selected, experiment / "checkpoints")
-        if not checkpoint.is_file():
-            raise FileNotFoundError(f"推理权重不存在：{checkpoint}")
-        return checkpoint
-    return resolve_checkpoint(experiment, config["checkpoint"]["metric"], config["checkpoint"]["rank"])
 
 
 def _count_parameter(model_class):
@@ -135,80 +115,84 @@ def _forward(model, mixture, sample, task, device):
     return prediction.detach().cpu().float().numpy()
 
 
-def _run_worker(entry, model_class, expected_task, spec):
-    """只运行模型并写原始输出，所有参考读取、PIT 和指标留给评估阶段。"""
+def _run_worker(entry, model_class, probe_class, expected_task, spec):
+    """隔离恢复一个底座，多个 Probe 输出共享本条混合的特征前向。"""
     result = {"status": "failed", "run_dir": spec["run_dir"], "error": None}
     try:
-        config, train = spec["config"], spec["train"]
+        config, train, artifacts = spec["config"], spec["train"], spec["artifacts"]
         if config["mode"] == "evaluate" or model_class is None:
-            raise ValueError("推理 worker 必须绑定实际模型，不能执行纯评估")
+            raise ValueError("纯评估不能启动模型 worker")
         runtime = config["runtime"]
         torch.set_num_threads(runtime["cpu_threads"])
         _seed_runtime(runtime, runtime["seed"] + 1000 * spec["rank"])
         device = torch.device(spec["device"] + (":0" if spec["device"] == "cuda" else ""))
-        required = getattr(model_class, "required_device", None)
-        if required is not None and required != device.type:
-            raise RuntimeError(f"模型 {model_class.__name__} 要求 {required}，当前推理设备为 {device.type}")
-        module = sys.modules.get(model_class.__module__)
-        dependency_check = getattr(module, "validate_official_dependencies", None)
-        if dependency_check is not None:
-            dependency_check()
+        if getattr(model_class, "required_device", device.type) != device.type:
+            raise RuntimeError("模型要求的设备与实际 worker 不符")
+        check = getattr(sys.modules.get(model_class.__module__), "validate_official_dependencies", None)
+        if check is not None:
+            check()
         if device.type == "cuda":
             if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
-                raise RuntimeError("推理 worker 必须只看到被指派的一张 GPU")
+                raise RuntimeError("推理 worker 必须恰好看到被指派的一张 GPU")
             torch.cuda.set_device(0)
-            torch.cuda.manual_seed_all(runtime["seed"] + 1000 * spec["rank"])
-        checkpoint = torch.load(spec["checkpoint"], map_location="cpu", weights_only=False)
-        metadata = checkpoint.get("metadata", {}) if isinstance(checkpoint, dict) else {}
-        actual_class = f"{model_class.__module__}.{model_class.__qualname__}"
-        if metadata.get("task", expected_task) != expected_task or metadata.get("model_class", actual_class) != actual_class:
-            raise ValueError("权重的任务或模型身份与冻结入口不符")
-        model = model_class(**train["network_config"]).to(device)
-        weights = checkpoint["model"] if isinstance(checkpoint, dict) and "model" in checkpoint else load_model_weights(spec["checkpoint"])
-        model.load_state_dict(weights, strict=True)
-        model.eval()
-        del checkpoint, weights
+        if artifacts["workflow_kind"] in {"jnf_probe", "spatial_probe"}:
+            adapter = load_probe_adapter(model_class, probe_class, train, artifacts, config["output_names"], device)
+            model = adapter.model
+        else:
+            model = model_class(**train["network_config"]).to(device)
+            checkpoint = torch.load(artifacts["base"]["file"], map_location="cpu", weights_only=False)
+            metadata = checkpoint.get("metadata", {})
+            actual = f"{model_class.__module__}.{model_class.__qualname__}"
+            if metadata.get("task", expected_task) != expected_task or metadata.get("model_class", actual) != actual:
+                raise ValueError("权重任务或模型与冻结入口不一致")
+            model.load_state_dict(checkpoint["model"], strict=True)
+            model.eval()
+            del checkpoint
+            adapter = None
         write_json(spec["ready_file"], {"status": "ready"})
         while not Path(spec["start_file"]).is_file():
             time.sleep(0.05)
         records = {}
         for dataset, samples in spec["datasets"]:
-            predictions = []
-            output_dir = Path(spec["run_dir"]) / dataset["name"] / "predictions"
+            records[dataset["name"]] = {name: [] for name in config["output_names"]}
             for sample in samples:
                 mixture, _ = read_sample(sample, dataset, load_targets=False)
-                prediction = _forward(model, mixture, sample, expected_task, device)
-                count = len(prediction)
-                for prediction_index, waveform in enumerate(prediction):
-                    suffix = "_enhanced.wav" if count == 1 else f"_target_{prediction_index+1:02d}.wav"
-                    path = output_dir / (sample["sample_id"] + suffix)
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    if path.exists():
-                        raise FileExistsError(f"拒绝覆盖原始预测：{path}")
-                    temporary = path.with_name("." + path.name + ".tmp")
-                    sf.write(temporary, waveform, sample["sample_rate"], subtype="PCM_16", format="WAV")
-                    decoded, rate = sf.read(temporary, dtype="float32", always_2d=True)
-                    if decoded.shape != (sample["num_samples"], 1) or rate != sample["sample_rate"] or not np.isfinite(decoded).all():
-                        raise ValueError("PCM16 输出回读失败")
-                    os.replace(temporary, path)
-                    predictions.append({"sample_id": sample["sample_id"], "prediction_index": prediction_index,
-                                        "prediction_count": count, "mixture_path": sample["mixture_path"],
-                                        "prediction_path": str(path.resolve()), "sample_rate": sample["sample_rate"],
-                                        "num_samples": sample["num_samples"], "waveform_sha256": waveform_sha256(decoded[:, 0]),
-                                        "output_peak": float(np.max(np.abs(waveform))),
-                                        "clipped_samples": int(np.count_nonzero((waveform > 32767 / 32768) | (waveform < -1.0)))})
-                print(f"worker={spec['rank']} dataset={dataset['name']} sample_id={sample['sample_id']}", flush=True)
-            records[dataset["name"]] = predictions
+                if adapter is None:
+                    outputs = {"model": _forward(model, mixture, sample, expected_task, device)}
+                else:
+                    if len(sample["query_doas_deg"]) != 1:
+                        raise ValueError("Probe 输出必须针对一个显式目标方向查询")
+                    direction = sample["query_doas_deg"][0]
+                    query = torch.tensor([direction[0]] if len(direction) == 1 else [direction], dtype=torch.float32, device=device)
+                    with torch.inference_mode():
+                        values = adapter.forward_outputs(torch.from_numpy(mixture).unsqueeze(0).to(device), query, config["output_names"])
+                    outputs = {name: value.detach().cpu().float().numpy() for name, value in values.items()}
+                for name, prediction in outputs.items():
+                    for index, waveform in enumerate(prediction):
+                        suffix = "_enhanced.wav" if len(prediction) == 1 else f"_target_{index+1:02d}.wav"
+                        path = Path(spec["run_dir"]) / dataset["name"] / name / "audio" / (sample["sample_id"] + suffix)
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        temporary = path.with_name("." + path.name + ".tmp")
+                        sf.write(temporary, waveform, sample["sample_rate"], subtype="PCM_16", format="WAV")
+                        decoded, rate = sf.read(temporary, dtype="float32", always_2d=True)
+                        if decoded.shape != (sample["num_samples"], 1) or rate != sample["sample_rate"] or not np.isfinite(decoded).all():
+                            raise ValueError("PCM16 输出回读失败")
+                        os.replace(temporary, path)
+                        records[dataset["name"]][name].append({"sample_id": sample["sample_id"], "prediction_index": index,
+                            "prediction_count": len(prediction), "mixture_path": sample["mixture_path"], "prediction_path": str(path.resolve()),
+                            "sample_rate": sample["sample_rate"], "num_samples": sample["num_samples"],
+                            "waveform_sha256": waveform_sha256(decoded[:, 0]), "output_peak": float(np.max(np.abs(waveform))),
+                            "clipped_samples": int(np.count_nonzero((waveform > 32767/32768) | (waveform < -1.0)))})
+                print(f"worker={spec['rank']} dataset={dataset['name']} sample_id={sample['sample_id']} outputs={list(outputs)}", flush=True)
         result.update(status="completed", records=records)
     except BaseException as error:
-        result.update(status="cancelled" if isinstance(error, KeyboardInterrupt) else "failed",
-                      error=f"{type(error).__name__}: {error}")
+        result.update(status="cancelled" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "failed", error=f"{type(error).__name__}: {error}")
         traceback.print_exc()
     write_json(spec["result_file"], result)
     return {key: result[key] for key in ("status", "run_dir", "error")}
 
 
-def _run_workers(entry, model_class, task, datasets, config, train, checkpoint, devices, run):
+def _run_workers(entry, model_class, probe_class, task, datasets, config, train, artifacts, devices, run):
     """隔离并监控整组 worker，任何启动或前向异常都会结束已启动进程。"""
     processes, known = [], {}
     with tempfile.TemporaryDirectory(prefix="core_dse_workers_") as temporary, (run / "run.log").open("a", encoding="utf-8") as log:
@@ -216,7 +200,7 @@ def _run_workers(entry, model_class, task, datasets, config, train, checkpoint, 
         try:
             for rank, device in enumerate(devices):
                 spec = {"run_dir": str(run), "rank": rank, "device": device["device"], "config": config,
-                        "train": train, "checkpoint": str(checkpoint),
+                        "train": train, "artifacts": artifacts,
                         "datasets": [(dataset, samples[rank::len(devices)]) for dataset, samples in datasets],
                         "ready_file": str(folder / f"ready_{rank}.json"), "start_file": str(folder / "start.json"),
                         "result_file": str(folder / f"result_{rank}.json")}
@@ -276,126 +260,163 @@ def _prepare_labels(datasets):
             sample["target_identities"] = identities
 
 
-def _coordinate(entry, model_class, task, config_path, overrides, replacements, job):
-    """先提交可复用的原始预测，再独立提交评估状态和目标映射。"""
+def _coordinate(entry, model_class, probe_class, task, config_path, overrides, replacements, job):
+    """按底座固定结果根目录，更新所选分支的当前状态，完整发布后再评估。"""
     experiment = entry.parent.parent
     config, train, information = load_inference_config(experiment, config_path, task, overrides, replacements)
+    artifacts = resolve_artifacts(experiment, train, config)
+    base = artifacts["base"]
+    run = experiment / "inference" / (Path(base["file"]).stem + "_outputs")
+    run.mkdir(parents=True, exist_ok=True)
     if config["mode"] != "evaluate" and model_class is None:
-        raise ValueError("推理入口尚未绑定实际模型")
+        raise ValueError("推理入口没有绑定实际模型")
     parameter = _count_parameter(model_class) if task == "separation" and config["mode"] != "evaluate" else None
-    count_conditioned = parameter is not None
+    conditioned = parameter is not None
     if config["mode"] == "evaluate":
-        _, raw_information = resolve_prediction_run(config["prediction_run"])
-        count_conditioned = raw_information.get("prediction_definition", {}).get("count_conditioned")
-        if type(count_conditioned) is not bool:
-            raise ValueError("原始预测缺少明确的模型数量调用定义")
+        prior = read_json(run / config["datasets"][0]["name"] / "run.json")
+        conditioned = prior["outputs"][config["output_names"][0]]["prediction_definition"]["count_conditioned"]
     datasets = [(dataset, build_samples(dataset, task)) for dataset in config["datasets"]]
-    if config["mode"] != "evaluate" and parameter is not None and parameter.default is inspect.Parameter.empty:
-        if any(sample["target_count"] is None for _, samples in datasets for sample in samples):
-            raise ValueError("模型要求 target_count，无标签分离必须显式提供")
-    checkpoint = _checkpoint(experiment, config)
-    definition = {"task": task, "model_class": information["model_class"], "network_config": train["network_config"],
-                  "checkpoint_sha256": file_sha256(checkpoint), "count_conditioned": count_conditioned,
-                  "runtime": {key: config["runtime"][key] for key in ("seed", "deterministic")}}
-    identities = {dataset["name"]: input_identity(dataset, samples, task, count_conditioned)
-                  for dataset, samples in datasets}
-    previous, prediction_run = prepare_evaluation(config, datasets, definition, identities)
+    if parameter is not None and parameter.default is inspect.Parameter.empty and any(sample["target_count"] is None for _, samples in datasets for sample in samples):
+        raise ValueError("当前模型要求 target_count，无标签数据必须显式提供")
+    definitions = {name: {"task": task, "model_class": information["model_class"], "network_config": train["network_config"],
+        "artifacts": branch_artifacts(artifacts, name), "count_conditioned": conditioned,
+        "runtime": {key: config["runtime"][key] for key in ("seed", "deterministic")}} for name in config["output_names"]}
+    identities = {dataset["name"]: input_identity(dataset, samples, task, conditioned) for dataset, samples in datasets}
+    previous = prepare_evaluation(config, datasets, definitions, identities, run)
+    reused = set()
+    if job.get("reuse_completed_predictions"):
+        if config["mode"] != "infer_evaluate" or config["output_names"] != ["model"]:
+            raise ValueError("自动复用只允许 infer_evaluate 的 model 输出")
+        for dataset, samples in datasets:
+            try:
+                confirmed = prepare_evaluation({**config, "mode": "evaluate", "prediction_run": str(run)},
+                    [(dataset, samples)], definitions, identities, run)
+            except (ValueError, OSError, KeyError):
+                continue
+            previous.update(confirmed)
+            reused.add(dataset["name"])
     devices = _devices(config)
-    required = getattr(model_class, "required_device", None)
-    if config["mode"] != "evaluate" and required is not None and any(device["device"] != required for device in devices):
-        raise RuntimeError(f"模型 {model_class.__name__} 要求 {required}，当前推理设备不满足")
-    run = experiment / "inference" / f"{checkpoint.stem}_{datetime.now():%Y-%m-%d-%Hh%Mm%Ss}"
-    run.parent.mkdir(parents=True, exist_ok=True)
-    run.mkdir(exist_ok=False)
-    info = {"schema": 1, "status": "running", "run_dir": str(run),
-            "experiment_dir": str(experiment), "checkpoint": str(checkpoint),
-            "checkpoint_sha256": definition["checkpoint_sha256"], "task": task, "mode": config["mode"],
-            "prediction_run": prediction_run, "prediction_definition": definition,
-            "execution_runtime": config["runtime"], "execution_device": job.get("execution_device"),
-            "inference_status": "completed" if prediction_run else "running",
-            "evaluation_status": "disabled" if config["mode"] == "infer" else "pending",
-            "started_at": datetime.now().astimezone().isoformat(timespec="seconds"), "error": None,
-            "datasets": {dataset["name"]: {"input_identity": identities[dataset["name"]], "mixtures": len(samples)}
-                         for dataset, samples in datasets}, "metric_metadata": []}
-    write_yaml(run / "config.yaml", config)
-    (run / "run.log").write_text(f"task={task} mode={config['mode']}\nexp_info:\n{config['exp_info']}\n", encoding="utf-8")
+    states = {}
+    for dataset, samples in datasets:
+        folder = run / dataset["name"]
+        folder.mkdir(exist_ok=True)
+        json_path = folder / "run.json"
+        info = read_json(json_path) if json_path.is_file() else {"schema": 1, "experiment_dir": str(experiment),
+            "checkpoint": base["file"], "checkpoint_sha256": base["sha256"], "dataset": dataset["name"], "outputs": {}}
+        if info["experiment_dir"] != str(experiment) or info["checkpoint_sha256"] != base["sha256"]:
+            raise ValueError("同名底座目录的实验或权重内容身份不同")
+        yaml_path = folder / "config.yaml"
+        saved = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) if yaml_path.is_file() else {"experiment_dir": str(experiment), "dataset": dataset["name"], "outputs": {}}
+        for name in config["output_names"]:
+            info["outputs"][name] = {**info["outputs"].get(name, {}), "status": "running", "error": None,
+                "inference_status": "completed" if config["mode"] == "evaluate" or dataset["name"] in reused else "running",
+                "evaluation_status": "disabled" if config["mode"] == "infer" else "pending",
+                "prediction_definition": definitions[name], "artifacts": branch_artifacts(artifacts, name),
+                "input_identity": identities[dataset["name"]], "execution_runtime": config["runtime"],
+                "execution_device": job.get("execution_device"),
+                "started_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+            saved["outputs"][name] = copy.deepcopy({**config, "datasets": [dataset], "output_names": [name], "prediction_run": None})
+        write_yaml(yaml_path, saved)
+        with (folder / "run.log").open("a", encoding="utf-8") as log:
+            log.write(f"mode={config['mode']} outputs={config['output_names']}\nexp_info:\n{config['exp_info']}\n")
+        states[dataset["name"]] = info
 
     def publish(stage=None):
-        """完整发布阶段状态，再通知父进程选择正确的失败恢复路径。"""
-        write_json(run / "run.json", info)
-        event = {key: info[key] for key in ("status", "run_dir", "error", "inference_status", "evaluation_status", "prediction_run")}
+        """发布测试集层当前状态，所选分支聚合结果用于自动恢复与父进程事件。"""
+        selected = []
+        for dataset, _ in datasets:
+            info = states[dataset["name"]]
+            write_json(run / dataset["name"] / "run.json", info)
+            rebuild_summary(run / dataset["name"], dataset["name"], info["outputs"])
+            selected.extend(info["outputs"][name] for name in config["output_names"])
+        status = "completed" if all(item["status"] == "completed" for item in selected) else "running"
+        for candidate in ("failed", "cancelled"):
+            if any(item["status"] == candidate for item in selected):
+                status = candidate
+        inference_status = "completed" if all(item["inference_status"] == "completed" for item in selected) else status
+        evaluation_status = "disabled" if config["mode"] == "infer" else ("completed" if all(item["evaluation_status"] == "completed" for item in selected) else status)
+        event = {"status": status, "run_dir": str(run),
+            "prediction_run": str(run) if inference_status == "completed" else None,
+            "inference_status": inference_status, "evaluation_status": evaluation_status,
+            "error": next((item["error"] for item in selected if item.get("error")), None)}
         if stage is not None:
             event["stage"] = stage
         _emit(job, event)
+        return event
 
-    publish("evaluate" if prediction_run else "infer")
+    publish("evaluate" if config["mode"] == "evaluate" else "infer")
     try:
         torch.set_num_threads(config["runtime"]["cpu_threads"])
         _seed_runtime(config["runtime"], config["runtime"]["seed"])
-        if not prediction_run:
-            outcomes = _run_workers(entry, model_class, task, datasets, config, train, checkpoint, devices, run)
-            indexed = {}
-            for dataset, samples in datasets:
-                name = dataset["name"]
-                rows = [row for outcome in outcomes for row in outcome["records"][name]]
-                grouped = validate_predictions(rows, samples)
-                rows = [row for sample_id in sorted(grouped) for row in grouped[sample_id]]
-                folder = run / name
-                folder.mkdir(parents=True, exist_ok=True)
-                manifest = folder / "predictions.csv"
-                write_csv(manifest, rows, PREDICTION_FIELDS)
-                indexed[name] = grouped
-                info["datasets"][name]["manifest_sha256"] = file_sha256(manifest)
-                info["datasets"][name]["prediction_counts"] = {sample_id: entries[0]["prediction_count"] for sample_id, entries in grouped.items()}
-                for sample in samples:
-                    sample["prediction_count"] = grouped[sample["sample_id"]][0]["prediction_count"]
-                    if sample["target_count"] is None:
-                        sample["target_count"] = sample["prediction_count"]
-            previous = indexed
-            info["inference_status"] = "completed"
-            publish("prediction_complete")
+        pending_datasets = [(dataset, samples) for dataset, samples in datasets if dataset["name"] not in reused]
+        if config["mode"] != "evaluate" and pending_datasets:
+            with tempfile.TemporaryDirectory(prefix=".staging_", dir=run) as temporary:
+                staging = Path(temporary)
+                try:
+                    outcomes = _run_workers(entry, model_class, probe_class, task, pending_datasets, config, train, artifacts, devices, staging)
+                finally:
+                    worker_log = staging / "run.log"
+                    if worker_log.is_file():
+                        for dataset, _ in datasets:
+                            with (run / dataset["name"] / "run.log").open("a", encoding="utf-8") as log:
+                                log.write(worker_log.read_text(encoding="utf-8", errors="replace"))
+                for dataset, samples in pending_datasets:
+                    name = dataset["name"]
+                    previous[name] = {}
+                    for output in config["output_names"]:
+                        rows = [row for outcome in outcomes for row in outcome["records"][name][output]]
+                        indexed = publish_output(staging / name / output, run / name / output, rows, samples)
+                        previous[name][output] = indexed
+                        states[name]["outputs"][output].update(inference_status="completed",
+                            manifest_sha256=file_sha256(run / name / output / "outputs.csv"),
+                            prediction_counts={sample_id: entries[0]["prediction_count"] for sample_id, entries in indexed.items()})
+                publish("prediction_complete")
         if config["mode"] != "infer":
-            info["evaluation_status"] = "running"
-            publish("evaluate")
             _prepare_labels(datasets)
             suite = create_metric_suite(config, datasets)
-            info["metric_metadata"] = [suite.metadata()]
-            records = [(dataset, samples, previous[dataset["name"]]) for dataset, samples in datasets]
-            info["annotations"] = finalize_evaluation(run, task, records, suite)
-            info["evaluation_status"] = "completed"
-        info["status"] = "completed"
+            for dataset, samples in datasets:
+                for output in config["output_names"]:
+                    state = states[dataset["name"]]["outputs"][output]
+                    state["evaluation_status"] = "running"
+                    publish("evaluate")
+                    annotations = evaluate_output(run / dataset["name"], output, task, dataset, samples, previous[dataset["name"]][output], suite)
+                    state.update(evaluation_status="completed", annotations=annotations, metric_metadata=suite.metadata(),
+                        evaluation_samples=[{"sample_id": sample["sample_id"], "target_count": sample["target_count"], "num_speakers": sample["num_speakers"]} for sample in samples])
+        for info in states.values():
+            for output in config["output_names"]:
+                info["outputs"][output].update(status="completed", finished_at=datetime.now().astimezone().isoformat(timespec="seconds"))
     except BaseException as error:
         cancelled = isinstance(error, (KeyboardInterrupt, SystemExit))
-        info["status"] = "cancelled" if cancelled else "failed"
-        if info["inference_status"] != "completed":
-            info["inference_status"] = info["status"]
-        elif config["mode"] != "infer":
-            info["evaluation_status"] = info["status"]
-        info["error"] = f"{type(error).__name__}: {error}"
-        with (run / "run.log").open("a", encoding="utf-8") as log:
-            traceback.print_exc(file=log)
+        for dataset, _ in datasets:
+            with (run / dataset["name"] / "run.log").open("a", encoding="utf-8") as log:
+                traceback.print_exc(file=log)
+            for output in config["output_names"]:
+                state = states[dataset["name"]]["outputs"][output]
+                state.update(status="cancelled" if cancelled else "failed", error=f"{type(error).__name__}: {error}",
+                             finished_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+                if state["inference_status"] != "completed":
+                    state["inference_status"] = state["status"]
+                elif config["mode"] != "infer" and state["evaluation_status"] != "completed":
+                    state["evaluation_status"] = state["status"]
+        publish()
         if cancelled:
-            info["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-            publish()
             raise
-    info["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-    publish()
-    return {key: info[key] for key in ("status", "run_dir", "error", "inference_status", "evaluation_status", "prediction_run")}
+    return publish()
 
 
-def execute_frozen_inference(entry_path, model_class, expected_task, config_path, overrides=None, replace_sections=None, job=None):
+def execute_frozen_inference(entry_path, model_class, expected_task, config_path, overrides=None, replace_sections=None, job=None, probe_class=None):
     """冻结入口直接调用的公共流程，worker 分片通过内部环境协议传递。"""
     entry, job = Path(entry_path).resolve(), job or {}
     partition = os.environ.get("CORE_DSE_INFERENCE_PARTITION")
     if partition:
-        return _run_worker(entry, model_class, expected_task, read_json(partition))
+        return _run_worker(entry, model_class, probe_class, expected_task, read_json(partition))
     old_term = signal.getsignal(signal.SIGTERM)
     def interrupted(signum, frame):
         """将终止信号转换为能够清理 worker 的用户中断。"""
         raise KeyboardInterrupt("推理收到终止信号")
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        result = _coordinate(entry, model_class, expected_task, config_path, overrides, replace_sections, job)
+        result = _coordinate(entry, model_class, probe_class, expected_task, config_path, overrides, replace_sections, job)
     except KeyboardInterrupt:
         raise
     except Exception as error:

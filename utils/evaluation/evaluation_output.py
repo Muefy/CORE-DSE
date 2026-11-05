@@ -9,7 +9,7 @@ from utils.inference.inference_output import write_csv
 
 
 METRIC_FIELDS = ("sample_id", "target_index", "prediction_index", "metric", "value", "status", "reason")
-SUMMARY_FIELDS = ("dataset", "target_count", "num_speakers", "metric", "mean", "total_mixtures", "successful_mixtures", "failed_mixtures", "not_applicable_mixtures", "valid_targets", "failed_targets", "not_applicable_targets")
+SUMMARY_FIELDS = ("dataset", "output_name", "target_count", "num_speakers", "metric", "mean", "total_mixtures", "successful_mixtures", "failed_mixtures", "not_applicable_mixtures", "valid_targets", "failed_targets", "not_applicable_targets")
 
 
 def _summarize_group(dataset_name, samples, rows, target_count="all", num_speakers="all"):
@@ -72,5 +72,27 @@ def write_summary(run_dir, rows):
     lines = []
     for row in rows:
         value = "N/A" if row["mean"] is None else f"{row['mean']:.6f}"
-        lines.append(f"{row['dataset']} | targets={row['target_count']} speakers={row['num_speakers']} | {row['metric']}: {value} | mixture ok={row['successful_mixtures']}/{row['total_mixtures']} failed={row['failed_mixtures']} not_applicable={row['not_applicable_mixtures']}")
+        lines.append(f"{row['dataset']} | output={row['output_name']} targets={row['target_count']} speakers={row['num_speakers']} | {row['metric']}: {value} | mixture ok={row['successful_mixtures']}/{row['total_mixtures']} failed={row['failed_mixtures']} not_applicable={row['not_applicable_mixtures']}")
     (directory / "summary.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
+def rebuild_summary(dataset_dir, dataset_name, output_states):
+    """按所有保留分支的当前已完成评估重建摘要，不把输出变体当作目标 S。"""
+    import csv
+
+    directory, summaries = Path(dataset_dir), []
+    for name, state in output_states.items():
+        if state.get("evaluation_status") != "completed":
+            continue
+        samples = state.get("evaluation_samples", [])
+        path = directory / name / "metrics.csv"
+        if not path.is_file() or not samples:
+            raise ValueError(f"已完成分支 {name} 缺少指标或样本声明")
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        for row in rows:
+            row["target_index"] = int(row["target_index"])
+            row["prediction_index"] = int(row["prediction_index"])
+            row["value"] = None if row["value"] == "" else float(row["value"])
+        summaries.extend({"output_name": name, **row} for row in summarize_metrics(dataset_name, samples, rows))
+    write_summary(directory, summaries)

@@ -1,4 +1,4 @@
-"""记录实际训练设备，在训练进程退出后启动冻结推理，并单独保存自动评估状态。"""
+"""记录实际训练设备，完成全部训练阶段后评估 model，并从测试集状态恢复自动评估。"""
 
 import copy
 import hashlib
@@ -112,9 +112,19 @@ def load_completed_training(experiment_dir, target_epochs=None):
     """只读核验终轮完整断点，未完成时返回 None，不初始化模型或 Dataset。"""
     directory = Path(experiment_dir).expanduser().resolve()
     config_path, progress_path = directory / "config.yaml", directory / "checkpoints" / "progress.tar"
-    if not config_path.is_file() or not progress_path.is_file():
+    if not config_path.is_file():
         return None
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if config.get("workflow_kind") in {"jnf_probe", "spatial_probe"}:
+        from utils.training.probe_workflow import inspect_probe_workflow
+        result = inspect_probe_workflow(directory)
+        if target_epochs is not None and int(target_epochs) != result["target_epochs"]:
+            raise ValueError("Probe workflow 目标长度与任务不一致")
+        if result["status"] != "completed":
+            return None
+        return {**result, "experiment_dir": str(directory)}
+    if not progress_path.is_file():
+        return None
     epochs = int(config["trainer"]["epochs"])
     if target_epochs is not None and int(target_epochs) != epochs:
         raise ValueError("已记录实验的目标 epochs 与当前任务不一致")
@@ -132,6 +142,10 @@ def load_completed_training(experiment_dir, target_epochs=None):
 
 def validate_completed_resume(completed, config, code_root, model_class=None, loss_class=None, dataset_class=None, task_class=None, entry_name=None):
     """不实例化 Dataset，核对终轮断点的训练身份、索引内容和源码后跳过训练。"""
+    if config.get("workflow_kind") in {"jnf_probe", "spatial_probe"}:
+        from utils.training.probe_workflow import validate_probe_resume
+        validate_probe_resume(completed["experiment_dir"], config)
+        return
     identity = completed.get("identity")
     if not isinstance(identity, dict) or identity.get("schema") != 2:
         raise ValueError("终轮断点缺少有效训练身份，不能直接跳过训练校验")
@@ -172,11 +186,15 @@ def validate_completed_resume(completed, config, code_root, model_class=None, lo
 
 def reconcile_completed_training(experiment_dir):
     """以完整进度修复终轮排名、历史CSV与权重池，避免完成态绕过修复。"""
+    config = yaml.safe_load((Path(experiment_dir) / "config.yaml").read_text(encoding="utf-8"))
+    if config.get("workflow_kind") in {"jnf_probe", "spatial_probe"}:
+        from utils.training.probe_workflow import inspect_probe_workflow
+        return inspect_probe_workflow(experiment_dir, repair=True)
     from utils.training.checkpoint_manager import CheckpointManager
     from utils.training.training_logger import TrainingLogger
     manager = CheckpointManager(experiment_dir)
     progress = manager.load_progress()
-    logger = TrainingLogger(experiment_dir, tensorboard=False, resume_epoch=progress["epoch"])
+    logger = TrainingLogger(experiment_dir, tensorboard=config["runtime"]["tensorboard"], resume_epoch=progress["epoch"])
     try:
         logger.restore_history(progress["history"])
     finally:
@@ -218,8 +236,25 @@ def stop_owned_processes(state):
     state["processes"] = [{"pid": item.pid, "create_time": item.create_time()} for item in alive]
 
 
+def _automatic_dataset_names(directory, information):
+    """只展开冻结推理配置中的测试集名称，避免将缺失测试集误判为全部完成。"""
+    from omegaconf import OmegaConf
+    from utils.inference.inference_config import read_inference_options
+
+    codes = Path(directory) / "codes"
+    path = (codes / information["inference"]["config"]).resolve()
+    if not path.is_relative_to(codes.resolve()) or not path.is_file():
+        raise ValueError("冻结推理配置不存在或越界")
+    options = read_inference_options(path, overrides={"experiment_dir": str(directory)})
+    datasets = OmegaConf.to_container(options.datasets, resolve=True, throw_on_missing=True)
+    names = [item["name"] for item in datasets]
+    if not names or len(names) != len(set(names)):
+        raise ValueError("自动评估需要非空且名称唯一的测试集列表")
+    return names
+
+
 def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
-    """按本次可选运行开关独立评估；失败不改训练成功，取消可只恢复评估。"""
+    """独立评估 model，复用已完成预测；失败不改训练成功，取消保留恢复状态。"""
     directory = Path(experiment_dir).expanduser().resolve()
     config = yaml.safe_load((directory / "config.yaml").read_text(encoding="utf-8"))
     if enabled is not None and not isinstance(enabled, bool):
@@ -238,7 +273,7 @@ def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
                 on_state(copy.deepcopy(previous))
             return previous
         state = {"status": "running", "attempts": int(previous.get("attempts", 0)) + 1,
-                 "started_at": _timestamp(), "finished_at": None, "run_dir": None,
+                 "started_at": _timestamp(), "finished_at": None, "run_dir": previous.get("run_dir"),
                  "error": None, "pid": None, "create_time": None, "processes": []}
 
         def publish():
@@ -282,20 +317,28 @@ def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
             print(f"训练进程已退出，开始自动推理评估：{directory}；设备={context['device']} "
                   f"GPU组={context.get('device_tokens', [])}", flush=True)
             from utils.inference.inference_launcher import launch_frozen_inference
+            from utils.inference.inference_output import inspect_output_states
 
             tokens = context.get("device_tokens", [])
             overrides = {"mode": "infer_evaluate", "experiment_dir": str(directory),
+                         "output_names": ["model"],
                          "runtime": {"device": context["device"], "gpu_ids": list(range(len(tokens))) if tokens else []}}
             previous_run = previous.get("run_dir")
+            output_state = None
             if previous_run:
-                run_file = Path(previous_run) / "run.json"
-                if run_file.is_file() and _read_json(run_file).get("inference_status") == "completed":
+                output_state = inspect_output_states(previous_run, _automatic_dataset_names(directory, info), ["model"])
+                state["run_dir"] = str(Path(previous_run).resolve())
+                if output_state["all_inferred"]:
                     overrides.update(mode="evaluate", prediction_run=previous_run)
-            result = launch_frozen_inference(
-                directory,
-                overrides=overrides,
-                on_started=started, on_event=event, device_context=context,
-            )
+            if output_state is not None and output_state["all_evaluated"]:
+                result = {"status": "completed", "run_dir": state["run_dir"], "error": None}
+            else:
+                result = launch_frozen_inference(
+                    directory,
+                    overrides=overrides,
+                    on_started=started, on_event=event, device_context=context,
+                    reuse_completed_predictions=overrides["mode"] == "infer_evaluate",
+                )
             state["status"] = "completed" if result.get("status") == "completed" else "eval_failed"
             state["run_dir"] = result.get("run_dir") or state["run_dir"]
             state["error"] = result.get("error")

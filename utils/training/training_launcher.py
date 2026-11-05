@@ -102,6 +102,9 @@ def _launch_training(worker, config):
     world_size = len(gpu_ids) if use_cuda else runtime["cpu_processes"]
     if trainer["global_batch_size"] % (world_size * trainer["micro_batch_size"]):
         raise ValueError("global batch size 必须能被进程数与每卡微批量的乘积整除")
+    if config.get("workflow_kind") in {"jnf_probe", "spatial_probe"}:
+        from utils.training.probe_workflow import launch_probe_workflow
+        return launch_probe_workflow(worker, config)
     completed = load_completed_training(runtime["resume_path"], trainer["epochs"]) if runtime["resume_path"] else None
     if completed is None:
         model_class = worker.__globals__["Model"]
