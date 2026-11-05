@@ -101,7 +101,7 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     if resource is None:
         resource = information.get("inference", {}).get("resource_root")
         if not resource and information.get("origin_project_root"):
-            resource = str(Path(information["origin_project_root"]) / "utils" / "metrics" / "pretrained")
+            resource = str(Path(information["origin_project_root"]) / "utils" / "evaluation" / "pretrained")
     if not resource:
         raise ValueError("快照缺少原始资源目录，请显式填写 resources.root")
     config["resources"]["root"] = str(absolute_path(resource, experiment))

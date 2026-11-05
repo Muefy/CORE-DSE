@@ -1,4 +1,4 @@
-"""按固定源配对精确计算 BSS 指标，显式处理 NumPy 2 的 batched-vector 求解语义。"""
+"""为 evaluation 按固定源配对精确计算 BSS 指标，显式处理 NumPy 2 的 batched-vector 求解语义。"""
 
 # Adapted from fast_bss_eval 0.1.3, numpy/metrics.py.
 # Copyright 2021 Robin Scheibler

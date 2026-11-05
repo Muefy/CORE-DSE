@@ -1,4 +1,4 @@
-"""统一离线评估指标、固定源配对和失败记录，所有模型权重只从显式共享目录加载。"""
+"""在 evaluation 目录统一离线评估指标、固定源配对和失败记录，只读取显式共享权重。"""
 
 import copy
 import hashlib
@@ -115,19 +115,19 @@ class MetricSuite:
             self.functions["stoi"] = short_time_objective_intelligibility
             self.dependencies["pystoi"] = _version("pystoi")
         if any(self.metrics["separation"].values()):
-            from utils.metrics.evaluation_bss import fixed_bss_metrics
+            from utils.evaluation.bss_metrics import fixed_bss_metrics
 
             self.functions["bss"] = fixed_bss_metrics
             self.dependencies["fast_bss_eval"] = _version("fast-bss-eval")
         if self.metrics["non_intrusive"]["dnsmos"]:
-            from utils.metrics.evaluation_dnsmos import LocalDNSMOS
+            from utils.evaluation.dnsmos import LocalDNSMOS
 
             primary = self._resource("dnsmos/sig_bak_ovr.onnx")
             p808 = self._resource("dnsmos/model_v8.onnx")
             self.dnsmos = LocalDNSMOS(primary, p808, str(self.device))
             self.dependencies["onnxruntime"] = _version("onnxruntime-gpu", "onnxruntime")
         if self.metrics["non_intrusive"]["nisqa"]:
-            from utils.metrics.evaluation_nisqa import LocalNISQA
+            from utils.evaluation.nisqa import LocalNISQA
 
             self.nisqa = LocalNISQA(self._resource("nisqa/nisqa.tar"), str(self.device))
         if self.metrics["non_intrusive"]["srmr"]:

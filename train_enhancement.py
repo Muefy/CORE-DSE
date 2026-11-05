@@ -10,7 +10,7 @@ from utils.losses.loss_hybrid_legacy import HybridLoss as Loss
 from utils.tasks.task_enhancement import EnhancementTask as Task
 from utils.data.batch_adapter import collate_batch
 from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler
-from utils.metrics.speech_metrics import SpeechMetrics
+from utils.evaluation.validation_metrics import SpeechMetrics
 from utils.training.checkpoint_manager import load_model_weights
 from utils.training.optimizer_scheduler import OptimizerScheduler, create_optimizer
 from utils.training.random_seed import seed_worker

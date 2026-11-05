@@ -1,4 +1,4 @@
-"""严格读取显式共享权重并计算 NISQA 五维分数，运行时不请求网络或用户缓存。"""
+"""从 evaluation 的显式共享资源读取权重并计算 NISQA 五维分数，不请求网络或用户缓存。"""
 
 import copy
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from utils.metrics.evaluation_nisqa_model import _NISQADIM, _get_librosa_melspec, _segment_specs
+from utils.evaluation.nisqa_model import _NISQADIM, _get_librosa_melspec, _segment_specs
 
 
 class LocalNISQA:

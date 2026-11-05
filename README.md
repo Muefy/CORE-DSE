@@ -45,7 +45,7 @@ Adam 默认峰值学习率为1e-3，最低1e-6，按实际更新总数预热10%�
 
 ## 数据、任务与损失
 
-目录职责为 `configs/`、`models/`、`utils/{training,data,tasks,losses,metrics}/` 及独立的 `data_synthesis/`。文件名中的 dataloader、task、loss 分别表示数据读取、任务适配和损失。
+目录职责为 `configs/`、`models/`、`utils/{training,data,tasks,losses,inference,evaluation}/` 及独立的 `data_synthesis/`。文件名中的 dataloader、task、loss 分别表示数据读取、任务适配和损失。
 
 旧格式提取 CSV 沿用 `filename` 和 `target_doa_deg`（二维）或 `target_doa_sph_deg`（三维）。默认读取 noisy 同级 clean 的同名参考；可配置 `clean_path`，多通道参考默认取0号通道。mixture与全部参考必须采样率、时长匹配，共用裁剪起点；短音频补零，但损失与指标只使用有效长度。
 
@@ -148,7 +148,9 @@ LOSS最低、PESQ最高、SI-SDR最高各保留前5，三个榜单共享最多15
 
 指标逐源计算后平均到 mixture，再按 mixture 汇总，并报告源数分组。某源的某项失败时，该 mixture 不进入该项均值；其他指标继续，CSV保留失败原因及适用状态。输入损坏、缺少必要标注、资源缺失和结构错误终止该次评估。Libri/3D原指标定义保留，训练验证指标接口不变。本轮不包含识别评估或运行效率指标。
 
-共享评估权重位于 `utils/metrics/pretrained/`，来源、许可和SHA256见其中README。Git不包含权重；部署服务器时需复制该资源目录或显式配置共享位置。评估只读取本地文件，运行时不下载。依赖默认使用同时提供CPU provider的 `onnxruntime-gpu`；仅需CPU时可替换为同版本 `onnxruntime`，两者择一安装，`torchaudio`应与`torch`版本配套。
+共享评估权重位于 `utils/evaluation/pretrained/`，来源、许可和SHA256见其中README。Git不包含权重；部署服务器时需复制该资源目录或显式配置共享位置。评估只读取本地文件，运行时不下载。依赖默认使用同时提供CPU provider的 `onnxruntime-gpu`；仅需CPU时可替换为同版本 `onnxruntime`，两者择一安装，`torchaudio`应与`torch`版本配套。
+
+`utils/inference/` 负责配置、数据读取、模型前向、多卡进程及预测清单；`utils/evaluation/` 负责读取已保存的预测、源匹配、离线指标和结果汇总。训练每轮验证只使用 `validation_metrics.py` 中的轻量指标，完整离线指标由 `metric_suite.py` 调用；`evaluation_engine.py` 执行评估，`evaluation_output.py` 定义指标 CSV 字段并生成汇总。训练完成后的启动、设备继承和评估状态管理仍由 `utils/training/automatic_evaluation.py` 负责。
 
 ## 验证范围
 

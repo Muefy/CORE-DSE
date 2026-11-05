@@ -68,4 +68,4 @@ metrics:
     srmr: true  # SRMR
 
 resources:
-  root: null  # null 读取原项目 utils/metrics/pretrained；仅资源模型从该目录读取
+  root: null  # null 读取原项目 utils/evaluation/pretrained；仅资源模型从该目录读取

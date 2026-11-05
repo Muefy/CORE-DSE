@@ -1,4 +1,4 @@
-"""保留 TorchMetrics 1.8.2 的 NISQA 模型与特征计算，并支持显式设备上的掩码。"""
+"""为 evaluation 保留 TorchMetrics 1.8.2 的 NISQA 模型与特征计算，支持显式设备上的掩码。"""
 
 # Copyright The Lightning team.
 #
@@ -38,7 +38,7 @@
 # SOFTWARE.
 
 # Source: torchmetrics 1.8.2, functional/audio/nisqa.py.
-# Local changes: no downloader; model loading belongs to evaluation_nisqa.py.
+# Local changes: no downloader; model loading belongs to nisqa.py.
 # CPU lengths for packed sequences; masks follow the chosen model device.
 
 import copy

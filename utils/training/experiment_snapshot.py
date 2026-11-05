@@ -207,7 +207,7 @@ def _inference_only_source(path, source_root):
     relative = Path(path).relative_to(source_root)
     parts = relative.parts
     return parts[:2] == ("utils", "inference") or (
-        parts[:2] == ("utils", "metrics") and relative.name != "speech_metrics.py"
+        parts[:2] == ("utils", "evaluation") and relative.name != "validation_metrics.py"
     )
 
 
@@ -247,7 +247,7 @@ def _origin_resource_location(source_root):
         resources = previous.get("inference", {}).get("resource_root")
         if origin and resources:
             return str(origin), str(resources)
-    return str(source_root), str(source_root / "utils" / "metrics" / "pretrained")
+    return str(source_root), str(source_root / "utils" / "evaluation" / "pretrained")
 
 
 def freeze_experiment(experiment_dir, config, entry_path, model_class, source_root):
@@ -265,7 +265,7 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, source_ro
         initial_paths.append(utility_root / "__init__.py")
     for component in ("training", "data", "tasks", "losses"):
         initial_paths.extend((utility_root / component).rglob("*.py"))
-    initial_paths.append(utility_root / "metrics" / "speech_metrics.py")
+    initial_paths.append(utility_root / "evaluation" / "validation_metrics.py")
     training_sources, training_packages = _source_dependencies(initial_paths, source_root)
     training_sources = {
         source for source in training_sources if not _inference_only_source(source, source_root)
@@ -274,7 +274,7 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, source_ro
         config, source_root, model_class
     )
     inference_initial = [inference_entry, Path(inspect.getfile(model_class)).resolve()]
-    for component in ("inference", "metrics"):
+    for component in ("inference", "evaluation"):
         inference_initial.extend((utility_root / component).rglob("*.py"))
     inference_sources, inference_packages = _source_dependencies(inference_initial, source_root)
     sources = training_sources | inference_sources

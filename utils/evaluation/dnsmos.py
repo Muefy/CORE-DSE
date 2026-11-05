@@ -1,4 +1,4 @@
-"""从显式本地 ONNX 权重计算 DNSMOS，保留原 ESPnet 实现的分帧与校准定义。"""
+"""在 evaluation 中读取本地 ONNX 权重计算 DNSMOS，保留原 ESPnet 的分帧与校准定义。"""
 
 # Adapted from espnet2.enh.layers.dnsmos.DNSMOS_local (ESPnet 202509),
 # licensed under Apache-2.0; original algorithm:

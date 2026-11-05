@@ -1,4 +1,4 @@
-"""执行全长 batch=1 推理与独立评估，按 GPU 分派独立 worker 并保存逐源结果。"""
+"""管理全长 batch=1 推理 worker、预测归并和独立评估流程调度。"""
 
 import inspect
 import json
@@ -21,10 +21,8 @@ import torch
 from utils.inference.inference_config import absolute_path, load_inference_config, read_json, write_yaml
 from utils.inference.inference_data import build_samples, read_sample
 from utils.inference.inference_launcher import collect_processes, map_device_tokens, process_identity, terminate_processes
-from utils.inference.inference_output import (
-    METRIC_FIELDS, PREDICTION_FIELDS, read_predictions, summarize_metrics,
-    write_csv, write_json, write_summary,
-)
+from utils.evaluation.evaluation_engine import create_metric_suite, finalize_evaluation, prepare_evaluation
+from utils.inference.inference_output import write_json
 from utils.training.checkpoint_manager import load_model_weights, resolve_checkpoint
 
 
@@ -79,34 +77,6 @@ def _checkpoint(experiment, config):
             raise FileNotFoundError(f"推理权重不存在：{result}")
         return result
     return resolve_checkpoint(experiment, config["checkpoint"]["metric"], config["checkpoint"]["rank"])
-
-
-def _prepare_evaluation(config, datasets):
-    """逐项确认已有 PCM16 预测与本轮测试清单完全对应，不跳过缺失样本。"""
-    if config["mode"] != "evaluate":
-        return {}
-    run = Path(config["prediction_run"])
-    predictions = {}
-    for dataset, samples in datasets:
-        indexed = read_predictions(run / dataset["name"] / "predictions.csv")
-        if set(indexed) != {sample["uid"] for sample in samples}:
-            raise ValueError(f"已有预测与 dataset={dataset['name']} 的 mixture 清单不一致")
-        for sample in samples:
-            rows = indexed[sample["uid"]]
-            if sample["source_count"] is None:
-                sample["source_count"] = len(rows)
-            if len(rows) != sample["source_count"]:
-                raise ValueError(f"已有预测源数不一致：{sample['uid']}")
-            for row in rows:
-                path = absolute_path(row["prediction_path"], run)
-                if not path.is_file():
-                    raise FileNotFoundError(f"已有预测不存在：{path}")
-                info = sf.info(path)
-                if info.samplerate != sample["sample_rate"] or info.frames != sample["num_samples"] or info.channels != 1 or info.subtype != "PCM_16":
-                    raise ValueError(f"已有预测采样率、长度、通道或 PCM16 格式不符：{path}")
-                row["prediction_path"] = str(path)
-        predictions[dataset["name"]] = indexed
-    return predictions
 
 
 def _waveforms(output, count, length):
@@ -224,9 +194,8 @@ def _run_worker(entry, model_class, expected_task, spec):
     return {key: result[key] for key in ("status", "run_dir", "error")}
 
 
-def _finalize_predictions(run, config, task, datasets, outcomes, previous, suite):
-    """全部推理 worker 退出后，统一读取 PCM16、匹配源顺序并执行公共指标。"""
-    summaries = []
+def _prediction_records(config, datasets, outcomes, previous):
+    """按测试集依次归并 worker 或已有预测，保留原始清单检查与样本顺序。"""
     for dataset, samples in datasets:
         predictions = []
         if config["mode"] == "evaluate":
@@ -240,44 +209,7 @@ def _finalize_predictions(run, config, task, datasets, outcomes, previous, suite
             indexed.setdefault(row["uid"], []).append(row)
         if set(indexed) != {sample["uid"] for sample in samples}:
             raise ValueError(f"worker 的 mixture 清单不完整：{dataset['name']}")
-        predictions, metrics = [], []
-        for position, sample in enumerate(samples, 1):
-            rows = sorted(indexed[sample["uid"]], key=lambda row: int(row["source_index"]))
-            count = len(rows)
-            if sample["source_count"] is None:
-                sample["source_count"] = count
-            if count != sample["source_count"] or [int(row["source_index"]) for row in rows] != list(range(count)):
-                raise ValueError(f"worker 的预测源数不完整：{sample['uid']}")
-            mixture, references = read_sample(sample, dataset)
-            prediction = np.stack([sf.read(row["prediction_path"], dtype="float32")[0] for row in rows])
-            if prediction.shape != (count, sample["num_samples"]) or not np.isfinite(prediction).all():
-                raise ValueError(f"PCM16 预测形状或数值错误：{sample['uid']}")
-            if task == "separation" and references is not None and not all(row.get("matching") == "si_sdr" for row in rows):
-                from utils.metrics.evaluation_metrics import match_predictions
-
-                prediction, permutation = match_predictions(prediction, references)
-                rows = [rows[int(index)] for index in permutation]
-                original_order = [int(row["prediction_source_index"]) for row in rows]
-                for source, row in enumerate(rows):
-                    row.update(source_index=source, permutation=json.dumps(original_order), matching="si_sdr")
-            for source, row in enumerate(rows):
-                row.update(source_index=source, source_count=count,
-                           reference_path=sample["reference_paths"][source] if references is not None else "")
-            predictions.extend(rows)
-            if suite is not None:
-                for row in suite.evaluate(prediction, references, mixture, sample["sample_rate"], task,
-                                          reference_channel=dataset["reference_channel"]):
-                    metrics.append({"uid": sample["uid"], **row})
-                    if row["status"] == "failed":
-                        with (run / "run.log").open("a", encoding="utf-8") as log:
-                            log.write(f"metric_failed dataset={dataset['name']} uid={sample['uid']} source={row['source_index']} metric={row['metric']} reason={row['reason']}\n")
-            print(f"stage={'evaluate' if suite else 'index'} dataset={dataset['name']} mixture={position}/{len(samples)} uid={sample['uid']}", flush=True)
-        predictions.sort(key=lambda row: (row["uid"], int(row["source_index"])))
-        metrics.sort(key=lambda row: (row["uid"], row["source_index"], row["metric"]))
-        write_csv(run / dataset["name"] / "predictions.csv", predictions, PREDICTION_FIELDS)
-        write_csv(run / dataset["name"] / "metrics.csv", metrics, METRIC_FIELDS)
-        summaries.extend(summarize_metrics(dataset["name"], samples, metrics))
-    write_summary(run, summaries)
+        yield dataset, samples, indexed
 
 
 def _coordinate(entry, model_class, task, config_path, overrides, replacements, job):
@@ -289,7 +221,7 @@ def _coordinate(entry, model_class, task, config_path, overrides, replacements, 
         parameter = inspect.signature(model_class.forward).parameters.get("source_count") if model_class else None
         if parameter is not None and parameter.default is inspect.Parameter.empty:
             raise ValueError("盲分离模型要求 source_count，请在无参考测试集显式提供")
-    previous = _prepare_evaluation(config, datasets)
+    previous = prepare_evaluation(config, datasets)
     checkpoint = _checkpoint(experiment, config)
     devices = _devices(config)
     run = experiment / "inference" / f"{checkpoint.stem}_{datetime.now():%Y-%m-%d-%Hh%Mm%Ss}"
@@ -310,17 +242,14 @@ def _coordinate(entry, model_class, task, config_path, overrides, replacements, 
     try:
         torch.set_num_threads(config["runtime"]["cpu_threads"])
         _seed_runtime(config["runtime"], config["runtime"]["seed"])
-        suite = None
-        if config["mode"] != "infer":
-            from utils.metrics.evaluation_metrics import MetricSuite
-
-            suite = MetricSuite(config["metrics"], config["resources"]["root"], device=config["runtime"]["metric_device"])
+        suite = create_metric_suite(config)
+        if suite is not None:
             info["metric_metadata"] = [suite.metadata()]
         for dataset, _ in datasets:
             (run / dataset["name"] / "enhanced").mkdir(parents=True)
         if config["mode"] == "evaluate":
             _emit(job, {**result, "stage": "evaluate"})
-            _finalize_predictions(run, config, task, datasets, [], previous, suite)
+            finalize_evaluation(run, task, _prediction_records(config, datasets, [], previous), suite)
             info["datasets"] = {dataset["name"]: {"mixtures": len(samples), "target_queries": sum(sample["source_count"] for sample in samples)} for dataset, samples in datasets}
             result["status"] = "completed"
             info.update(result, finished_at=datetime.now().astimezone().isoformat(timespec="seconds"))
@@ -375,7 +304,7 @@ def _coordinate(entry, model_class, task, config_path, overrides, replacements, 
                 terminate_processes(list(known.values()))
                 raise
         _emit(job, {**result, "stage": "evaluate" if suite else "index"})
-        _finalize_predictions(run, config, task, datasets, outcomes, previous, suite)
+        finalize_evaluation(run, task, _prediction_records(config, datasets, outcomes, previous), suite)
         info["datasets"] = {dataset["name"]: {"mixtures": len(samples), "target_queries": sum(sample["source_count"] for sample in samples)} for dataset, samples in datasets}
         result["status"] = "completed"
     except BaseException as error:

@@ -1,4 +1,4 @@
-"""逐mixture计算 PESQ 与 SI-SDR，固定参考资格并记录指标失败上下文。"""
+"""计算训练验证使用的逐 mixture PESQ 与 SI-SDR，固定参考资格并记录指标失败上下文。"""
 
 import hashlib
 
