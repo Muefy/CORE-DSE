@@ -1,7 +1,7 @@
 paths:
   librispeech_root: /data/ssd1/wentao.hua/DataSet/LibriSpeech
   noise_root: /data/ssd1/wentao.hua/DataSet/DNS3_Noise
-  save_root: /data/ssd1/yifei.yang/DataSets/SimMC/Easy  # 运行时追加 _2D_ArrayA
+  save_root: /data/ssd1/yifei.yang/DataSets/SimMC/${scene.name}  # 运行时追加 _2D_ArrayA
 
 dataset:
   splits: [train, valid, test]  # 仅生成测试集时改为 [test]
@@ -12,9 +12,10 @@ dataset:
 array:
   array_id: A  # A 六麦圆阵、B 八麦矩形阵或 custom
   microphone_positions_m: null  # custom 时填写按通道顺序排列的 [x, y, z] 坐标
-  array_height: [0.8, 2.0]
+  array_height: [0.5, 2.0]  # 阵列中心高度范围，单位米
 
 scene:
+  name: Easy  # 输出目录的场景名
   dimension: 2D  # 说话人与阵列中心同高
   room_dimensions: [[3.0, 10.0], [3.0, 10.0], [2.5, 3.0]]  # 长、宽、高的范围，单位米
   rt60: [0.10, 0.40]  # 请求混响时间范围，单位秒
@@ -61,7 +62,7 @@ train:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-100.csv
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-360.csv
-    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/alignment/train.words.jsonl
+    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/word_align_index/train.words.jsonl
   dataset:
     sample_count: 100000
     duration: 4.0  # 混合与监督波形时长，单位秒
@@ -72,7 +73,7 @@ valid:
   paths:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/dev-clean.csv
-    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/alignment/valid.words.jsonl
+    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/word_align_index/valid.words.jsonl
   dataset:
     sample_count: 1000
     duration: 4.0
@@ -83,7 +84,7 @@ test:
   paths:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/test-clean.csv
-    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/alignment/test.words.jsonl
+    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/word_align_index/test.words.jsonl
   dataset:
     sample_count: 1000
     duration: 10.0

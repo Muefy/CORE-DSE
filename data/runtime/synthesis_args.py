@@ -23,7 +23,7 @@ CONFIG_SECTIONS = {
     "paths": {"librispeech_root", "noise_root", "save_root"},
     "dataset": {"splits", "sample_rate", "wav_subtype", "noise_split_ratios"},
     "array": {"array_id", "microphone_positions_m", "array_height"},
-    "scene": {"dimension", "room_dimensions", "rt60", "room_profiles", "min_wall_distance",
+    "scene": {"name", "dimension", "room_dimensions", "rt60", "room_profiles", "min_wall_distance",
               "speaker_count", "speaker_probabilities", "speaker_distance", "noise_distance",
               "min_speaker_angle_deg", "elevation_deg", "diffuse_probability"},
     "acoustics": {"rir_mode", "target_type", "early_ms", "significant_threshold", "sound_speed", "hybrid_max_order"},
@@ -36,6 +36,7 @@ CONFIG_SECTIONS = {
 SPLIT_SECTIONS = {name: fields - GLOBAL_FIELDS for name, fields in CONFIG_SECTIONS.items()}
 SPLIT_SECTIONS["paths"] = {"speech_csvs", "alignment_index"}
 SPLIT_SECTIONS["dataset"].update({"sample_count", "duration"})
+SPLIT_SECTIONS["scene"].remove("name")
 REQUIRED_SPLIT_FIELDS = {"speech_csvs", "alignment_index", "sample_count", "duration"}
 
 
@@ -82,7 +83,7 @@ def _defaults():
         "room_dimensions": [[5.0, 10.0], [4.0, 8.0], [2.5, 4.0]],
         "rt60": [0.25, 0.65], "room_profiles": None, "min_wall_distance": 0.5,
         "speaker_distance": [0.5, 5.0], "noise_distance": [0.5, 5.0],
-        "array_height": [0.8, 2.0],
+        "array_height": [0.5, 2.0],
         "min_speaker_angle_deg": 5.0, "elevation_deg": None, "diffuse_probability": 0.1,
         "rir_mode": "ism", "sound_speed": 343.0, "hybrid_max_order": 3,
         "scene_max_trials": 25, "direction_max_trials": 2000, "sample_max_retries": 10,
@@ -428,10 +429,27 @@ def _flatten_sections(document, label, allowed):
     return result
 
 
+def _expand_save_root(value, scene_name):
+    """将输出路径末级的场景名引用替换为单个目录名。"""
+    if not isinstance(value, str) or "${" not in value:
+        return value
+    path = Path(value)
+    if path.name != "${scene.name}" or "${" in str(path.parent):
+        raise ValueError("save_root 仅支持在末级目录引用 ${scene.name}")
+    if (not isinstance(scene_name, str) or not scene_name or scene_name != scene_name.strip()
+            or scene_name.endswith(".") or "${" in scene_name
+            or any(char in '/\\:*?"<>|' or ord(char) < 32 for char in scene_name)):
+        raise ValueError("scene.name 必须是有效的单级目录名")
+    return str(path.with_name(scene_name))
+
+
 def _flatten_grouped_config(document):
     """将公共配置和独立划分展开为运行器使用的扁平配置。"""
     common = {name: value for name, value in document.items() if name not in SPLITS}
     supplied = _flatten_sections(common, "合成配置", CONFIG_SECTIONS)
+    scene_name = supplied.pop("name", None)
+    if "save_root" in supplied:
+        supplied["save_root"] = _expand_save_root(supplied["save_root"], scene_name)
     selected = supplied.get("splits", list(SPLITS))
     _validate_splits(selected)
     counts, alignments, overrides = {}, {}, {}
