@@ -78,7 +78,7 @@ train:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-100.csv
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-360.csv
-    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/train.words.jsonl
+    word_timestamps: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/train.words.jsonl
   dataset:
     sample_count: 100000
     duration: 4.0  # 混合与监督波形时长，单位秒
@@ -89,7 +89,7 @@ valid:
   paths:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/dev-clean.csv
-    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/valid.words.jsonl
+    word_timestamps: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/valid.words.jsonl
   dataset:
     sample_count: 1000
     duration: 4.0
@@ -100,7 +100,7 @@ test:
   paths:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/test-clean.csv
-    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/test.words.jsonl
+    word_timestamps: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/test.words.jsonl
   dataset:
     sample_count: 1000
     duration: 10.0

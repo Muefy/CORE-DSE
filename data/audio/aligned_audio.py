@@ -3,7 +3,7 @@
 from bisect import bisect_right
 from pathlib import PurePosixPath, PureWindowsPath
 
-from data.audio.word_alignment import read_indexed_words
+from data.audio.word_timestamps import read_word_timestamps
 from data.runtime.random_seed import make_rng, stage_seed
 
 
@@ -63,7 +63,7 @@ def _safe_speaker_id(speaker_id):
         raise ValueError(f"说话人 ID 不能用于注册文件名：{speaker_id!r}")
 
 
-def build_enrollment_pool(speech_index, alignment, config, segment_record, *, progress=None):
+def build_enrollment_pool(speech_index, word_timestamps, config, segment_record, *, progress=None):
     """为每位说话人预制独立注册，保留可拼接的混合候选和筛查统计。"""
     split, sample_rate = config["split"], config["sample_rate"]
     enrollment_frames = round(config["enrollment_duration"] * sample_rate)
@@ -81,12 +81,12 @@ def build_enrollment_pool(speech_index, alignment, config, segment_record, *, pr
             raise ValueError(f"说话人 ID 在大小写不敏感的注册目录冲突：{speaker_id!r}")
         safe_speaker_ids.add(speaker_id.casefold())
         rng = make_rng(config["seed"], split, 0, f"enrollment_pool:{speaker_id}")
-        files = [record for record in speech_index["files"][speaker_id] if "alignment_offset" in record]
+        files = [record for record in speech_index["files"][speaker_id] if "word_timestamp_offset" in record]
         # 仅在处理当前说话人时保留这几条录音的候选窗口。
         options = []
         for position in rng.permutation(len(files)):
             record = files[int(position)]
-            words = read_indexed_words(record, alignment)
+            words = read_word_timestamps(record, word_timestamps)
             windows = list(_windows(record, words, enrollment_frames, guard))
             options.append((record, windows))
         required = config["enrollment_count"]
@@ -98,7 +98,7 @@ def build_enrollment_pool(speech_index, alignment, config, segment_record, *, pr
         mix_records = []
         for record in files:
             if record["relative_path"] not in excluded:
-                words = read_indexed_words(record, alignment)
+                words = read_word_timestamps(record, word_timestamps)
                 if next(_windows(record, words, mix_frames - tail_guard, guard, final=False), None):
                     mix_records.append(record)
         if not mix_records:
@@ -107,7 +107,7 @@ def build_enrollment_pool(speech_index, alignment, config, segment_record, *, pr
         enrollment_ids = [f"{speaker_id}_{slot:02d}" for slot in range(required)]
         try:
             plan_aligned_speech(
-                mix_records, alignment, speaker_id, 0, enrollment_ids, config, 0, mix_frames, segment_record,
+                mix_records, word_timestamps, speaker_id, 0, enrollment_ids, config, 0, mix_frames, segment_record,
             )
         except ValueError as error:
             problems.append(f"{speaker_id}: 保留 {len(mix_records)} 个混合文件，{error}")
@@ -119,7 +119,7 @@ def build_enrollment_pool(speech_index, alignment, config, segment_record, *, pr
         for enrollment_id, (record, windows) in zip(enrollment_ids, selected_options):
             start, end, first, stop = windows[int(rng.randint(len(windows)))]
             words = []
-            _attach_words(words, read_indexed_words(record, alignment), first, stop, start, 0)
+            _attach_words(words, read_word_timestamps(record, word_timestamps), first, stop, start, 0)
             entries.append({
                 "speaker_id": speaker_id, "enrollment_id": enrollment_id,
                 "utterance_id": PurePosixPath(record["relative_path"]).stem, "start_sample": start,
@@ -131,11 +131,11 @@ def build_enrollment_pool(speech_index, alignment, config, segment_record, *, pr
     if problems:
         raise ValueError(f"{split} 词级与注册预检失败，涉及 {len(problems)} 名说话人："
                          + "；".join(problems[:10])
-                         + f"。对齐候选统计：{alignment['statuses']}")
+                         + f"。词级时间戳候选统计：{word_timestamps['statuses']}")
     return mix_files, ids_by_speaker, entries, mix_file_count
 
 
-def plan_aligned_speech(records, alignment, speaker_id, slot, ids, config, index, frames, segment_record):
+def plan_aligned_speech(records, word_timestamps, speaker_id, slot, ids, config, index, frames, segment_record):
     """同说话人内有界重抽完整词窗口，并保留最后一个词的保护区。"""
     split = config["split"]
     guard = _samples(config, "word_guard_ms")
@@ -148,7 +148,7 @@ def plan_aligned_speech(records, alignment, speaker_id, slot, ids, config, index
         offset = 0
         while offset < frames:
             record = records[int(rng.randint(len(records)))]
-            original_words = read_indexed_words(record, alignment)
+            original_words = read_word_timestamps(record, word_timestamps)
             remaining = frames - offset
             final = list(_windows(record, original_words, remaining, guard, tail_guard, max_padding))
             if final:

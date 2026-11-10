@@ -1,4 +1,4 @@
-"""读取语料并记录索引身份，可选建立词级对齐与互斥注册池。"""
+"""读取语料索引与词级时间戳，建立与混合素材互斥的注册池。"""
 
 import csv
 import hashlib
@@ -12,7 +12,7 @@ import soundfile as sf
 
 from data.audio.aligned_audio import build_enrollment_pool
 from data.audio.audio_plan import _segment
-from data.audio.word_alignment import scan_alignment_index
+from data.audio.word_timestamps import scan_word_timestamps
 from data.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
 from data.runtime.synthesis_args import SPLITS, max_sampled_speaker_count, resolve_split
 
@@ -233,24 +233,24 @@ def prepare_indexes(config, *, progress=None):
             "file_count": len(ordered), "index_sha256": _json_sha256(ordered),
         }
         all_records = [record for records in index["files"].values() for record in records]
-        alignment = scan_alignment_index(
-            effective["alignment_indexes"][split], all_records, effective["sample_rate"], split,
-            progress=lambda count: report(f"{split} 词级对齐索引", count),
+        word_timestamps = scan_word_timestamps(
+            effective["word_timestamp_paths"][split], all_records, effective["sample_rate"], split,
+            progress=lambda count: report(f"{split} 词级时间戳", count),
         )
         try:
             mix_files, ids_by_speaker, entries, mix_file_count = build_enrollment_pool(
-                index, alignment, effective, _segment,
+                index, word_timestamps, effective, _segment,
                 progress=lambda count: report(f"{split} 注册池预检", count, len(index["speaker_ids"])),
             )
         except ValueError as error:
-            raise ValueError(f"{error}；{split} 对齐预检统计：{alignment['statuses']}，"
-                             f"异常示例：{alignment['unusable_examples']}") from error
+            raise ValueError(f"{error}；{split} 词级时间戳预检统计：{word_timestamps['statuses']}，"
+                             f"异常示例：{word_timestamps['unusable_examples']}") from error
         index["files"] = mix_files
-        index["alignment"] = alignment
+        index["word_timestamps"] = word_timestamps
         index["enrollment_ids"] = ids_by_speaker
         enrollment[split] = entries
         speech_identity[split].update({
-            "alignment": alignment,
+            "word_timestamps": word_timestamps,
             "mix_file_count": mix_file_count,
             "mix_index_sha256": _json_sha256([
                 {"speaker_id": speaker_id, **_record_identity(record)}
@@ -273,7 +273,7 @@ def prepare_indexes(config, *, progress=None):
     return {
         "speech": speech, "noise": noise, "enrollment": enrollment,
         "identity": {
-            "version": 1, "random_rule_version": RANDOM_RULE_VERSION,
+            "version": 2, "random_rule_version": RANDOM_RULE_VERSION,
             "speech": speech_identity, "noise": noise_identity,
             "audio_identity_scope": "relative_path_header_size_mtime_not_full_content",
             "speech_disjointness_checked_splits": list(config["splits"]),

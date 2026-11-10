@@ -303,7 +303,7 @@ def _run_prepared_generation(config, scene_sampler, root, information, expected_
             if index_progress is not None:
                 index_progress.close()
         if expected_identity is not None and indexes["identity"] != expected_identity:
-            raise ValueError("复现输入与快照记录的语料、对齐索引或注册池身份不一致")
+            raise ValueError("复现输入与快照记录的语料、词级时间戳或注册池身份不一致")
         information["input_identity"] = indexes["identity"]
         information["status"] = "running"
         atomic_json(info_path, information)
@@ -474,7 +474,7 @@ def run_generation(config, *, entry_path):
         raise ValueError("输出目录不能位于递归扫描的原始噪声库内")
     root.mkdir(parents=True, exist_ok=False)
     information = {
-        "schema_version": 4, "random_rule_version": RANDOM_RULE_VERSION,
+        "schema_version": 5, "random_rule_version": RANDOM_RULE_VERSION,
         "status": "preparing", "started_utc": datetime.now(timezone.utc).isoformat(),
         "args": copy.deepcopy(config), "dimension": config["dimension"], "arrays": arrays,
         "audio_rule": "word_safe_enrollment_v1",

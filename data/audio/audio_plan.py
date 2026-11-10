@@ -78,7 +78,7 @@ def plan_audio(indexes, split_config, index):
     selected = [str(speaker_ids[int(position)]) for position in order[:speaker_count]]
     speech = [
         plan_aligned_speech(
-            speech_index["files"][speaker_id], speech_index["alignment"], speaker_id, slot,
+            speech_index["files"][speaker_id], speech_index["word_timestamps"], speaker_id, slot,
             speech_index["enrollment_ids"][speaker_id], split_config, index, frames, _segment,
         )
         for slot, speaker_id in enumerate(selected)

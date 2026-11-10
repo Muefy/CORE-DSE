@@ -16,7 +16,7 @@ DIMENSIONS = ("2D", "3D")
 GLOBAL_FIELDS = {
     "librispeech_root", "train_csvs", "valid_csv", "test_csv", "noise_root",
     "noise_split_ratios", "sample_rate", "seed", "save_root", "splits",
-    "sample_counts", "split_overrides", "dimension", "alignment_indexes",
+    "sample_counts", "split_overrides", "dimension", "word_timestamp_paths",
     "array_id", "microphone_positions_m",
 }
 CONFIG_SECTIONS = {
@@ -34,10 +34,10 @@ CONFIG_SECTIONS = {
                 "direction_max_trials", "sample_max_retries"},
 }
 SPLIT_SECTIONS = {name: fields - GLOBAL_FIELDS for name, fields in CONFIG_SECTIONS.items()}
-SPLIT_SECTIONS["paths"] = {"speech_csvs", "alignment_index"}
+SPLIT_SECTIONS["paths"] = {"speech_csvs", "word_timestamps"}
 SPLIT_SECTIONS["dataset"].update({"sample_count", "duration"})
 SPLIT_SECTIONS["scene"].remove("name")
-REQUIRED_SPLIT_FIELDS = {"speech_csvs", "alignment_index", "sample_count", "duration"}
+REQUIRED_SPLIT_FIELDS = {"speech_csvs", "word_timestamps", "sample_count", "duration"}
 
 
 class _SynthesisYamlLoader(yaml.SafeLoader):
@@ -87,7 +87,7 @@ def _defaults():
         "min_speaker_angle_deg": 5.0, "elevation_deg": None, "diffuse_probability": 0.1,
         "rir_mode": "ism", "sound_speed": 343.0, "hybrid_max_order": 3,
         "scene_max_trials": 25, "direction_max_trials": 2000, "sample_max_retries": 10,
-        "split_overrides": {}, "alignment_indexes": {},
+        "split_overrides": {}, "word_timestamp_paths": {},
         "enrollment_count": 3, "enrollment_duration": 5.0, "word_guard_ms": 10.0,
         "target_tail_guard_ms": 50.0, "max_tail_padding_ms": 250.0, "speech_max_retries": 32,
     }
@@ -378,13 +378,13 @@ def _validate_config(document, path_base):
     if not isinstance(config["train_csvs"], list) or ("train" in config["splits"] and not config["train_csvs"]):
         raise ValueError("train_csvs 必须为 CSV 路径列表，生成训练集时不能为空")
     config["train_csvs"] = [_path(value, "train_csvs", path_base) for value in config["train_csvs"]]
-    alignment = config["alignment_indexes"]
-    if not isinstance(alignment, dict) or set(alignment) - set(SPLITS):
-        raise ValueError("alignment_indexes 只允许 train、valid、test 三个划分的 JSONL 路径")
-    if set(splits) - set(alignment):
-        raise ValueError(f"选中划分缺少对齐索引：{sorted(set(splits) - set(alignment))}")
-    config["alignment_indexes"] = {
-        split: _path(value, f"alignment_indexes.{split}", path_base) for split, value in alignment.items()
+    timestamp_paths = config["word_timestamp_paths"]
+    if not isinstance(timestamp_paths, dict) or set(timestamp_paths) - set(SPLITS):
+        raise ValueError("word_timestamp_paths 只允许 train、valid、test 三个划分的 JSONL 路径")
+    if set(splits) - set(timestamp_paths):
+        raise ValueError(f"选中划分缺少词级时间戳文件：{sorted(set(splits) - set(timestamp_paths))}")
+    config["word_timestamp_paths"] = {
+        split: _path(value, f"word_timestamp_paths.{split}", path_base) for split, value in timestamp_paths.items()
     }
     overrides = config["split_overrides"]
     if not isinstance(overrides, dict) or any(split not in SPLITS for split in overrides):
@@ -452,7 +452,7 @@ def _flatten_grouped_config(document):
         supplied["save_root"] = _expand_save_root(supplied["save_root"], scene_name)
     selected = supplied.get("splits", list(SPLITS))
     _validate_splits(selected)
-    counts, alignments, overrides = {}, {}, {}
+    counts, timestamp_paths, overrides = {}, {}, {}
     for split in SPLITS:
         values = _flatten_sections(document.get(split, {}), split, SPLIT_SECTIONS)
         missing = REQUIRED_SPLIT_FIELDS - set(values)
@@ -467,15 +467,15 @@ def _flatten_grouped_config(document):
                 supplied["train_csvs"] = speech_csvs
             else:
                 supplied[f"{split}_csv"] = speech_csvs[0]
-        if "alignment_index" in values:
-            alignments[split] = values.pop("alignment_index")
+        if "word_timestamps" in values:
+            timestamp_paths[split] = values.pop("word_timestamps")
         if "sample_count" in values:
             counts[split] = values.pop("sample_count")
         if split != "train" and "rms_dbfs" not in supplied:
             values.setdefault("rms_dbfs", -25.0)
         if values:
             overrides[split] = values
-    supplied.update(sample_counts=counts, alignment_indexes=alignments, split_overrides=overrides)
+    supplied.update(sample_counts=counts, word_timestamp_paths=timestamp_paths, split_overrides=overrides)
     return supplied
 
 

@@ -1,4 +1,4 @@
-"""用 MFA 强制对齐或导入已有 TextGrid，生成单个划分的词级索引。"""
+"""用 MFA 强制对齐或导入已有 TextGrid，生成单个划分的词级时间戳文件。"""
 
 import csv
 import hashlib
@@ -29,7 +29,7 @@ if (getattr(_data_spec, "origin", None) is not None
 
 import soundfile as sf
 
-from data.audio.word_alignment import INDEX_VERSION
+from data.audio.word_timestamps import WORD_TIMESTAMPS_VERSION
 
 args = {
     "librispeech_root": "/data/ssd1/wentao.hua/DataSet/LibriSpeech",  # 原始 LibriSpeech 根目录
@@ -265,8 +265,8 @@ def _run_mfa(work, recordings, config, identity):
     return output, version
 
 
-def _write_index(destination, root, recordings, textgrid_root, config, identity):
-    """逐条转换对齐结果并记录不可用原因，完整写出后才发布索引。"""
+def _write_word_timestamps(destination, root, recordings, textgrid_root, config, identity):
+    """逐条转换对齐结果并记录不可用原因，完整写出后才发布时间戳文件。"""
     textgrids = {}
     if not textgrid_root.is_dir():
         raise FileNotFoundError(f"TextGrid 目录不存在：{textgrid_root}")
@@ -276,7 +276,7 @@ def _write_index(destination, root, recordings, textgrid_root, config, identity)
                 raise ValueError(f"同一原始句对应多个 TextGrid：{path.stem}")
             textgrids[path.stem] = path
     sample_rate = config["sample_rate"]
-    header = {"type": "header", "version": INDEX_VERSION, "split": config["split"],
+    header = {"type": "header", "version": WORD_TIMESTAMPS_VERSION, "split": config["split"],
               "sample_rate": sample_rate, "alignment": identity}
     counts = {"aligned": 0, "unavailable": 0}
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -306,7 +306,7 @@ def _write_index(destination, root, recordings, textgrid_root, config, identity)
                 counts[row["status"]] += 1
                 stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
             if not counts["aligned"]:
-                raise ValueError("索引中没有可用的词级对齐")
+                raise ValueError("没有可用的词级时间戳")
             stream.flush()
             os.fsync(stream.fileno())
             stream.close()
@@ -314,7 +314,7 @@ def _write_index(destination, root, recordings, textgrid_root, config, identity)
                 # 临时文件与目标同目录，硬链接发布可原子拒绝覆盖其他进程的结果。
                 os.link(pending, destination)
             except FileExistsError as error:
-                raise FileExistsError(f"拒绝覆盖词级索引：{destination}") from error
+                raise FileExistsError(f"拒绝覆盖词级时间戳文件：{destination}") from error
         finally:
             stream.close()
             pending.unlink(missing_ok=True)
@@ -322,7 +322,7 @@ def _write_index(destination, root, recordings, textgrid_root, config, identity)
 
 
 def main(run_args=None):
-    """准备一个划分的词级索引，可直接从 VS Code 运行。"""
+    """准备一个划分的词级时间戳文件，可直接从 VS Code 运行。"""
     config = {**args, **(run_args or {})}
     if config["split"] not in _SUBSETS:
         raise ValueError("split 必须为 train、valid 或 test")
@@ -332,7 +332,7 @@ def main(run_args=None):
     root = Path(config["librispeech_root"]).expanduser().resolve()
     destination = Path(config["output_path"]).expanduser().resolve()
     if destination.exists():
-        raise FileExistsError(f"拒绝覆盖词级索引：{destination}")
+        raise FileExistsError(f"拒绝覆盖词级时间戳文件：{destination}")
     recordings = list(_transcripts(_collect_audio(root, config["split"], config["speech_csvs"])))
     identity = {
         "engine": "Montreal Forced Aligner",
@@ -345,13 +345,13 @@ def main(run_args=None):
         if not isinstance(version, str) or not version.strip():
             raise ValueError("导入已有 TextGrid 时必须填写实际生成所用的 mfa_version")
         identity.update(mode="import_textgrid", version=version.strip())
-        counts = _write_index(destination, root, recordings, Path(config["textgrid_root"]).resolve(), config, identity)
+        counts = _write_word_timestamps(destination, root, recordings, Path(config["textgrid_root"]).resolve(), config, identity)
     else:
         with tempfile.TemporaryDirectory(prefix="core_dse_mfa_", dir=config["work_root"]) as work:
             textgrids, version = _run_mfa(Path(work), recordings, config, identity)
             identity.update(mode="run_mfa", version=version)
-            counts = _write_index(destination, root, recordings, textgrids, config, identity)
-    print(f"词级索引已保存至 {destination}，有效 {counts['aligned']} 条，不可用 {counts['unavailable']} 条。")
+            counts = _write_word_timestamps(destination, root, recordings, textgrids, config, identity)
+    print(f"词级时间戳文件已保存至 {destination}，有效 {counts['aligned']} 条，不可用 {counts['unavailable']} 条。")
     return counts
 
 
