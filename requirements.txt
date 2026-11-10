@@ -1,32 +1,34 @@
-# Python 3.10及以上；PyTorch按设备选择相应发行包。
-torch>=2.8
-numpy>=1.24
-soundfile>=0.12
-omegaconf>=2.3
-PyYAML>=6
-einops>=0.8
-scipy>=1.10
-pesq>=0.0.4
-rich>=13
-tensorboard>=2.14
-psutil>=5.9
-# 离线推理评估；torchaudio 须与已安装的 torch 版本配套。
-torchaudio>=2.8
+# 新环境推荐 Python 3.11；按目标机器先安装配套的 torch 和 torchaudio 构建。
+# 训练与公共依赖。
+torch==2.8.0
+numpy==2.1.2
+scipy==1.15.3
+soundfile==0.13.1
+omegaconf==2.3.0
+PyYAML==6.0.2
+einops==0.8.1
+pesq==0.0.4
+rich==15.0.0
+tensorboard==2.20.0
+psutil==7.1.3
+
+# 离线评估。
+torchaudio==2.8.0
 torchmetrics==1.8.2
-pystoi>=0.4.1
+pystoi==0.4.1
 fast-bss-eval==0.1.3
 librosa==0.11.0
 gammatone==1.0.3
-# GPU 发行包也提供 CPU provider；仅需 CPU 时可换成同版本 onnxruntime，二者择一。
-onnxruntime-gpu==1.23.0
+# 默认在 CPU 上算指标。用 CUDA 跑 DNSMOS 时改用 onnxruntime-gpu==1.23.0，二者择一。
+onnxruntime==1.23.0
 
-# 离线数据合成；声学后端固定为本轮验收版本。
+# 离线数据合成。
 pyroomacoustics==0.8.6
-tqdm>=4.66
-threadpoolctl>=3.1
+tqdm==4.67.1
+threadpoolctl==3.6.0
 
-# Probe现场绘图；只在可视化入口按需加载。
-matplotlib>=3.8
+# Probe 现场绘图，按需加载。
+matplotlib==3.10.7
 
 # SoundCompass-DSE 单独需要官方 CUDA 扩展：mamba-ssm、causal-conv1d、flash-attn。
 # 依照 README 的官方来源在匹配 PyTorch/CUDA 的环境安装；其他模型不需要这些扩展。
