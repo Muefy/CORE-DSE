@@ -1,7 +1,8 @@
-"""冻结各说话人原始音频及循环噪声区间，保持人数和时长变化时的音频前缀。"""
+"""冻结原始语音和噪声区间，并可选规划完整词及注册语音。"""
 
 import math
 
+from data_synthesis.audio.aligned_audio import plan_aligned_speech
 from data_synthesis.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
 
 
@@ -103,12 +104,22 @@ def plan_audio(indexes, split_config, index):
     # 固定全池排列再取前缀，增加人数时不会替换已有说话人或改变源的顺序。
     order = make_rng(split_config["seed"], split, index, "speaker_order").permutation(len(speaker_ids))
     selected = [str(speaker_ids[int(position)]) for position in order[:speaker_count]]
-    speech = [
-        _plan_speaker_audio(speech_index["files"][speaker_id], speaker_id, slot, split_config, index, frames)
-        for slot, speaker_id in enumerate(selected)
-    ]
+    annotated = bool(split_config.get("annotated", False))
+    if annotated:
+        speech = [
+            plan_aligned_speech(
+                speech_index["files"][speaker_id], speech_index["alignment"], speaker_id, slot,
+                speech_index["enrollment_ids"][speaker_id], split_config, index, frames, _segment,
+            )
+            for slot, speaker_id in enumerate(selected)
+        ]
+    else:
+        speech = [
+            _plan_speaker_audio(speech_index["files"][speaker_id], speaker_id, slot, split_config, index, frames)
+            for slot, speaker_id in enumerate(selected)
+        ]
     return {
-        "version": 2, "random_rule_version": RANDOM_RULE_VERSION,
+        "version": 3 if annotated else 2, "random_rule_version": RANDOM_RULE_VERSION,
         "split": split, "index": int(index), "sample_id": f"{index + 1:06d}",
         "sample_rate": int(split_config["sample_rate"]), "frames": frames,
         "num_speakers": int(speaker_count), "speaker_ids": selected, "target_index": 0,

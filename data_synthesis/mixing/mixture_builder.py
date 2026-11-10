@@ -12,7 +12,7 @@ from data_synthesis.mixing.level_control import (
     rms_dbfs,
     sample_value,
 )
-from data_synthesis.mixing.target_signal import convolve_audio, finite_array, make_target
+from data_synthesis.mixing.target_signal import convolve_audio, finite_array, make_targets, selected_target_types
 
 
 def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions, noise_type="point"):
@@ -45,19 +45,21 @@ def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions
         raise ValueError("scene.num_speakers 与源波形数量不一致")
     energy(noise, "原始外部噪声")
     speech = []
-    target_signals = []
+    kinds = selected_target_types(config["target_type"])
+    target_signals = {kind: [] for kind in kinds}
     delays = []
     for index, audio in enumerate(speaker_audio):
         energy(audio, f"第 {index} 个原始源")
         full = convolve_audio(audio, rir[:, index])
         energy(full[0], f"第 {index} 个完整混响 Mic_0")
-        target, delay = make_target(audio, rir[0, index], config)
-        energy(target, f"第 {index} 个有效参考")
+        speaker_targets, delay = make_targets(audio, rir[0, index], config)
+        for kind in kinds:
+            target = speaker_targets[kind]
+            energy(target, f"第 {index} 个 {kind} 参考")
+            target_signals[kind].append(target)
         speech.append(full)
-        target_signals.append(target)
         delays.append(int(delay))
     speech = np.stack(speech)
-    targets = np.stack(target_signals)
     if noise_type == "point":
         external_noise = convolve_audio(noise, rir[:, speaker_count])
     else:
@@ -80,7 +82,7 @@ def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions
     speaker_gains = np.asarray(speaker_gains, dtype=np.float64)
     speech = finite_array(speech * speaker_gains[:, None, None], "SIR 缩放后全部源", 3)
     external_noise = finite_array(external_noise * noise_gain, "SNR 缩放后噪声", 2)
-    targets = targets * speaker_gains[:, None]
+    targets = np.concatenate([np.stack(target_signals[kind]) * speaker_gains[:, None] for kind in kinds])
     mixture = np.sum(speech, axis=0, dtype=np.float64) + external_noise
     mixture, targets, metadata = apply_level_control(mixture, targets, config, rng)
     total_gain = metadata["total_gain"]
@@ -102,7 +104,8 @@ def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions
         energy(target, f"第 {index} 个 float32 参考")
     metadata.update({
         "reference_channel": 0,
-        "target_type": str(config.get("target_type", "early")),
+        "target_mode": config["target_type"],
+        "target_type": kinds[0],
         "scenario": str(config.get("scenario", "normal")),
         "noise_type": noise_type,
         "target_delays_samples": delays,
@@ -118,4 +121,6 @@ def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions
         "mixture_peak": float(np.max(np.abs(mixture))),
         "targets_peak": float(np.max(np.abs(targets))),
     })
-    return {"mixture": mixture, "targets": targets, "metadata": metadata}
+    targets_by_type = {kind: targets[index * speaker_count:(index + 1) * speaker_count]
+                       for index, kind in enumerate(kinds)}
+    return {"mixture": mixture, "targets": targets_by_type, "metadata": metadata}

@@ -1,12 +1,15 @@
-"""保存混合及全说话人目标，回读核验音频，并原子发布训练清单与详细元数据。"""
+"""保存并核验混合、目标及注册音频，原子发布各划分清单。"""
 
 import csv
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+
+from data_synthesis.mixing.target_signal import selected_target_types
 
 
 CSV_FIELDS = ("sample_id", "mixture_path", "target_paths", "speaker_doas_deg", "num_speakers", "target_index")
@@ -46,6 +49,36 @@ def append_metadata(stream, value):
     stream.write(json.dumps(json_value(value), ensure_ascii=False, allow_nan=False) + "\n")
 
 
+@contextmanager
+def write_jsonl_manifest(path):
+    """流式写入临时清单，完成后原子发布，异常时撤销临时文件。"""
+    path = Path(path)
+    temporary = path.with_name(path.name + ".tmp")
+    stream = temporary.open("x", encoding="utf-8", newline="\n")
+    try:
+        with stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def validate_words(words, transcript, length, label):
+    """校验非空逐词记录、转写及半开采样区间。"""
+    previous_end, tokens = 0, []
+    for record in words:
+        token, start, end = (record[key] for key in ("word", "start_sample", "end_sample"))
+        if (not isinstance(token, str) or not token.strip() or type(start) is not int or type(end) is not int
+                or not previous_end <= start < end <= length):
+            raise ValueError(f"{label} 的词或词级采样区间无效：{record}")
+        previous_end = end
+        tokens.append(token)
+    if not tokens or " ".join(tokens) != transcript:
+        raise ValueError(f"{label} 的转写与逐词记录不一致")
+
+
 def format_doas(directions):
     """将角度写为保留三位小数的 JSON 数组，仅舍入输出、不修改原始方向。"""
     pairs = []
@@ -80,53 +113,83 @@ def _write_wave(path, audio, config):
     if path.exists():
         raise FileExistsError(f"拒绝覆盖已有音频：{path}")
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    sf.write(str(temporary), audio, int(config["sample_rate"]), subtype=config["wav_subtype"], format="WAV")
-    decoded, sample_rate = sf.read(str(temporary), dtype="float64", always_2d=True)
-    expected = np.asarray(audio, dtype=np.float64)
-    expected = expected[:, None] if expected.ndim == 1 else expected
-    if sample_rate != config["sample_rate"] or decoded.shape != expected.shape:
-        raise ValueError(f"写入回读后的采样率或形状不一致：{path}")
-    stats = signal_statistics(decoded)
-    # 多通道混合统计与 RMS 电平基准统一使用第0麦克风。
-    stats["rms_dbfs"] = signal_statistics(decoded[:, 0])["rms_dbfs"]
-    error_power = float(np.mean((decoded - expected) ** 2))
-    original_power = float(np.mean(expected * expected))
-    stats["quantization_snr_db"] = None if error_power == 0 else float(10 * np.log10(original_power / error_power))
-    quantization_step = {"PCM_16": 2.0 ** -15, "PCM_24": 2.0 ** -23, "PCM_32": 2.0 ** -31}.get(config["wav_subtype"], 0.0)
-    tolerance = max(quantization_step, 4 * np.finfo(np.float32).eps)
-    if stats["peak"] > float(config["peak_limit"]) + tolerance:
-        raise ValueError(f"写入音频超过共同峰值上限：{path}")
-    os.replace(temporary, path)
-    return stats
+    try:
+        sf.write(str(temporary), audio, int(config["sample_rate"]), subtype=config["wav_subtype"], format="WAV")
+        decoded, sample_rate = sf.read(str(temporary), dtype="float64", always_2d=True)
+        expected = np.asarray(audio, dtype=np.float64)
+        expected = expected[:, None] if expected.ndim == 1 else expected
+        if sample_rate != config["sample_rate"] or decoded.shape != expected.shape:
+            raise ValueError(f"写入回读后的采样率或形状不一致：{path}")
+        stats = signal_statistics(decoded)
+        # 多通道混合统计与 RMS 电平基准统一使用第0麦克风。
+        stats["rms_dbfs"] = signal_statistics(decoded[:, 0])["rms_dbfs"]
+        error_power = float(np.mean((decoded - expected) ** 2))
+        original_power = float(np.mean(expected * expected))
+        stats["quantization_snr_db"] = None if error_power == 0 else float(10 * np.log10(original_power / error_power))
+        quantization_step = {"PCM_16": 2.0 ** -15, "PCM_24": 2.0 ** -23, "PCM_32": 2.0 ** -31}.get(config["wav_subtype"], 0.0)
+        tolerance = max(quantization_step, 4 * np.finfo(np.float32).eps)
+        if stats["peak"] > float(config["peak_limit"]) + tolerance:
+            raise ValueError(f"写入音频超过共同峰值上限：{path}")
+        os.replace(temporary, path)
+        return stats
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def write_enrollment_sample(split_root, record, audio, config):
+    """将一段注册干声写入唯一位置，返回以注册 WAV 为时间基准的清单记录。"""
+    speaker_id, enrollment_id = record["speaker_id"], record["enrollment_id"]
+    for value in (speaker_id, enrollment_id):
+        if (not isinstance(value, str) or not value or value in (".", "..")
+                or any(char in value for char in '/\\:*?"<>|')):
+            raise ValueError(f"注册标识不是安全路径名称：{value!r}")
+    fields = ("enrollment_id", "speaker_id", "utterance_id", "start_sample", "num_samples", "sample_rate",
+              "transcript", "words")
+    row = {key: record[key] for key in fields}
+    frames, rate = row["num_samples"], row["sample_rate"]
+    if (np.asarray(audio).shape != (frames,) or rate != config["sample_rate"]
+            or frames != round(rate * config["enrollment_duration"])):
+        raise ValueError(f"注册语音采样率或长度不符：{enrollment_id}")
+    validate_words(row["words"], row["transcript"], frames, enrollment_id)
+    relative = f"enrollment/{speaker_id}/{enrollment_id}.wav"
+    # 注册波形保留原始电平，混合与目标的共同限峰系数与其独立。
+    _write_wave(Path(split_root) / relative, audio, {**config, "peak_limit": 1.0})
+    row["enrollment_path"] = relative
+    return row
 
 
 def write_audio_sample(root, split, sample_id, mixture, targets, directions, config):
-    """写出一条混合与全部单通道 targets，返回训练行及回读统计。"""
+    """写出一条混合和所选参考类型，返回主清单、统计与各类路径。"""
     sample_id = str(sample_id)
     if not sample_id or Path(sample_id).name != sample_id or any(char in sample_id for char in ("/", "\\", ":")):
         raise ValueError("sample_id 必须为单个安全文件名")
-    mixture, targets = np.asarray(mixture), np.asarray(targets)
-    if mixture.ndim != 2 or targets.ndim != 2 or mixture.shape[1] != targets.shape[1]:
-        raise ValueError("mixture/targets 须为 [C,T]/[S,T] 且长度相同")
-    if len(directions) != targets.shape[0] or targets.shape[0] < 1:
-        raise ValueError("目标数量与 DOA 数量不一致")
+    mixture = np.asarray(mixture)
+    kinds = selected_target_types(config["target_type"])
+    if mixture.ndim != 2 or set(targets) != set(kinds) or not len(directions):
+        raise ValueError("混合形状、参考类型或 DOA 数量不符")
+    targets = {kind: np.asarray(targets[kind]) for kind in kinds}
     signal_statistics(mixture)
-    for target in targets:
-        signal_statistics(target)
+    for kind, waveforms in targets.items():
+        if waveforms.shape != (len(directions), mixture.shape[1]):
+            raise ValueError(f"{kind} 参考的数量或长度与混合及 DOA 不符")
+        for target in waveforms:
+            signal_statistics(target)
     split_root = Path(root) / split
     mixture_relative = f"mixture/{sample_id}.wav"
     mixture_stats = _write_wave(split_root / mixture_relative, mixture.T, config)
-    target_paths, target_stats = [], []
-    for index, target in enumerate(targets):
-        relative = f"targets/speaker_{index:02d}/{sample_id}.wav"
-        target_stats.append(_write_wave(split_root / relative, target, config))
-        target_paths.append(relative)
+    target_paths, target_stats = {}, {}
+    for kind, waveforms in targets.items():
+        target_paths[kind], target_stats[kind] = [], []
+        for index, target in enumerate(waveforms):
+            relative = f"targets/{kind}/speaker_{index:02d}/{sample_id}.wav"
+            target_stats[kind].append(_write_wave(split_root / relative, target, config))
+            target_paths[kind].append(relative)
     row = {
         "sample_id": sample_id, "mixture_path": mixture_relative,
-        "target_paths": json.dumps(target_paths, ensure_ascii=False),
-        "speaker_doas_deg": format_doas(directions), "num_speakers": len(target_paths), "target_index": 0,
+        "target_paths": json.dumps(target_paths[kinds[0]], ensure_ascii=False),
+        "speaker_doas_deg": format_doas(directions), "num_speakers": len(directions), "target_index": 0,
     }
-    return row, {"mixture": mixture_stats, "targets": target_stats}
+    return row, {"mixture": mixture_stats, "targets": target_stats}, target_paths
 
 
 def publish_manifest(root, split, rows, expected_count):

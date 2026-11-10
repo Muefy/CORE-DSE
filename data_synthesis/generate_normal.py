@@ -1,11 +1,11 @@
 """生成二维 Normal 场景数据，在水平面放置语音源并保存全部语音参考。
 
 实际生成由 codes 中的冻结快照子进程执行。
+默认保存干声和早期混响两套目标，主 CSV 使用早期混响目标。
 修改顶部 args 后可直接在 VS Code 运行；只生成测试集时将 splits 改为 ["test"]。
 来源、场景和整体电平使用独立随机流，原始语料保持不变。
 """
 
-import copy
 import sys
 from pathlib import Path
 
@@ -14,10 +14,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from data_synthesis.audio.corpus_index import prepare_indexes
 from data_synthesis.runtime.synthesis_args import validate_args
 from data_synthesis.runtime.synthesis_runner import run_generation, run_prepared
-from data_synthesis.scene.array_geometry import get_array_positions
 from data_synthesis.output.synthesis_snapshot import verify_entry_snapshot
 from data_synthesis.scene.scene_normal import sample_scene
 
@@ -39,12 +37,12 @@ args = {
     "num_workers": 32,  # 并行生成进程数
     "threads_per_worker": 1,  # 每个生成进程的计算线程数
 
-    "array_type": "circular_6ch",  # circular_6ch、rectangular_8ch 或 custom
+    "array_id": "A",  # A 六麦圆阵、B 八麦矩形阵或 custom
     "microphone_positions_m": None,  # 自定义阵列相对坐标，格式为每麦克风 [x,y,z]
     "speaker_count": 2,  # 固定人数填整数，随机人数填闭区间 [最少,最多]
     "speaker_probabilities": None,  # 随机人数概率；None 表示区间内均匀
 
-    "target_type": "early",  # 监督参考类型："early" 或 "dry"
+    "target_type": "both",  # dry 对齐干声、early_reb 早期混响，both 保存两套
     "early_ms": 50.0,  # 逐源早期混响窗口，单位毫秒
     "significant_threshold": 1e-4,  # 识别 RIR 首个有效到达点的相对阈值
 
@@ -57,7 +55,6 @@ args = {
 
     "room_dimensions": [[3.0, 10.0], [3.0, 10.0], [2.5, 3.0]],  # 长、宽、高采样区间，单位米
     "rt60": [0.1, 0.4],  # 房间混响时间采样区间，单位秒
-    "room_profiles": {},  # Harder 使用的房间类型预设，其他方案使用空字典
 
     "min_wall_distance": 0.5,  # 声源及所有麦克风距墙的最小距离
     "speaker_distance": [0.5, 3.0],  # 说话人相对阵列参考原点的距离区间，单位米
@@ -81,20 +78,14 @@ args = {
 
 
 def main(run_args=None):
-    """校验和准备原始音频，再冻结代码并启动本入口绑定的生成策略。"""
+    """校验参数后启动冻结代码，由冻结入口准备语料并生成数据。"""
     entry_path = str(Path(__file__).resolve())
     verify_entry_snapshot(entry_path)
-    prepared_result = run_prepared(entry_path, sample_scene)
+    prepared_result = run_prepared(entry_path, sample_scene, scenario="normal")
     if prepared_result is not None:
         return prepared_result
-    original_args = copy.deepcopy(args if run_args is None else run_args)
-    config = validate_args(original_args, "normal")
-    indexes = prepare_indexes(config)
-    array_positions = get_array_positions(config)
-    return run_generation(
-        config, indexes, sample_scene, array_positions,
-        entry_path=str(Path(__file__).resolve()), run_args=original_args,
-    )
+    config = validate_args(args if run_args is None else run_args, "normal")
+    return run_generation(config, entry_path=entry_path)
 
 
 if __name__ == "__main__":

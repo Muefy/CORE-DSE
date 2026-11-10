@@ -73,7 +73,10 @@ def render_rir(scene, config, rng):
 
     dimensions, microphones, emitters, speed, rt60, fs = _check_scene(scene, config)
     harder = config["scenario"] == "harder"
-    hybrid = harder and scene["room_type"] == "large"
+    mode = scene["rir_mode"]
+    if mode not in ("ism", "hybrid"):
+        raise ValueError(f"未知房间脉冲响应渲染方式：{mode!r}")
+    hybrid = mode == "hybrid"
     if hybrid:
         order = config["hybrid_max_order"]
         if isinstance(order, bool) or int(order) != order or order < 0:
@@ -143,7 +146,7 @@ def render_rir(scene, config, rng):
         for key, value in room.rt_args.items()
     } if hybrid else None
     metadata = {
-        "rir_mode": "hybrid" if hybrid else "ism",
+        "rir_mode": mode,
         "rir_max_order": order,
         "rir_length_samples": int(rir.shape[-1]),
         "rir_original_min_length_samples": int(min(lengths)),

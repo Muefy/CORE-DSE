@@ -1,4 +1,4 @@
-"""按冻结区间读取语音和循环噪声，检查有效性并记录实际波形 SHA256。"""
+"""按冻结区间读取混合来源与注册语音，并记录实际波形 SHA256。"""
 
 import hashlib
 from pathlib import Path
@@ -75,8 +75,11 @@ def prepare_waveforms(audio_plan, config):
     speaker_audio = []
     for slot, audio_record in enumerate(audio_plan["speaker_audio"]):
         audio = _read_segments(audio_record, sample_rate, cache)
-        if len(audio) != frames:
-            raise ValueError(f"第 {slot} 路语音长度为 {len(audio)}，预期 {frames}")
+        padding = audio_record.get("tail_padding", 0)
+        if type(padding) is not int or padding < 0 or len(audio) + padding != frames:
+            raise ValueError(f"第 {slot} 路语音长度为 {len(audio)}，尾补零 {padding}，预期总长 {frames}")
+        if padding:
+            audio = np.pad(audio, (0, padding))
         _require_energy(audio, f"样本 {audio_plan['sample_id']} 第 {slot} 路语音")
         audio_record["waveform_sha256"] = _waveform_sha256(audio)
         speaker_audio.append(audio)
@@ -91,3 +94,15 @@ def prepare_waveforms(audio_plan, config):
     noise = np.ascontiguousarray(np.tile(template, repetitions)[:frames], dtype=np.float32)
     noise_plan["waveform_sha256"] = _waveform_sha256(noise)
     return np.ascontiguousarray(np.stack(speaker_audio), dtype=np.float32), noise
+
+
+def read_enrollment_waveform(record, sample_rate):
+    """读取天然连续的单声道注册片段并补齐内容校验值。"""
+    if record["sample_rate"] != sample_rate or len(record.get("segments", ())) != 1:
+        raise ValueError(f"注册语音必须来自一个原始区间且采样率匹配：{record['enrollment_id']}")
+    audio = _read_segments(record, sample_rate, {})
+    if len(audio) != record["num_samples"]:
+        raise ValueError(f"注册语音长度不符：{record['enrollment_id']}")
+    _require_energy(audio, f"注册语音 {record['enrollment_id']}")
+    record["waveform_sha256"] = _waveform_sha256(audio)
+    return audio

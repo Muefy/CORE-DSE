@@ -13,7 +13,7 @@ def _sample_emitter(config, rng, room, center, existing, distance_range):
     """在已固定房间和阵列中抽取满足球面角间隔的合法方向及距离。"""
     minimum, maximum = checked_range(distance_range, "声源距离", positive=True)
     for _ in range(int(config["direction_max_trials"])):
-        direction = uniform_sphere_direction(config, rng)
+        direction = uniform_sphere_direction(rng, config["elevation_deg"])
         if any(spherical_angle_distance(direction, old) < config["min_speaker_angle_deg"] for old in existing):
             continue
         upper = min(maximum, legal_distance(room, center, direction_to_unit(*direction),
@@ -49,7 +49,8 @@ def sample_scene(config, rng, speaker_count, array_positions, include_point_nois
             if include_point_noise:
                 noise_direction, noise_distance = _sample_emitter(config, rng, room, center, [], config["noise_distance"])
             return build_scene(room, rt60, center, array_positions, directions, distances,
-                               noise_direction, noise_distance, room_type, config)
+                               noise_direction, noise_distance, room_type, config,
+                               rir_mode=profiles[room_type]["rir_mode"])
         except SceneSamplingError:
             continue
     raise SceneSamplingError("Harder房间与声源位置在限定次数内无法采样")

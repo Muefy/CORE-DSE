@@ -38,7 +38,7 @@ def sample_scene(config, rng, speaker_count, array_positions, include_point_nois
                     directions.append(direction)
                     distances.append(distance)
                 noise_distance = float(rng.uniform(*config["noise_distance"])) if include_point_noise else None
-                noise_direction = uniform_sphere_direction(config, rng) if include_point_noise else None
+                noise_direction = uniform_sphere_direction(rng) if include_point_noise else None
                 offsets = [direction_to_unit(*doa) * distance for doa, distance in zip(directions, distances)]
                 if include_point_noise:
                     offsets.append(direction_to_unit(*noise_direction) * noise_distance)

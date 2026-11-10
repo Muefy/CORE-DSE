@@ -13,10 +13,12 @@ import sys
 import tokenize
 from pathlib import Path
 
+import yaml
+
 from data_synthesis.output.dataset_writer import json_value
 
 
-PACKAGES = ("numpy", "scipy", "soundfile", "pyroomacoustics", "tqdm", "threadpoolctl")
+PACKAGES = ("numpy", "scipy", "soundfile", "pyroomacoustics", "tqdm", "threadpoolctl", "PyYAML")
 
 
 def file_sha256(path):
@@ -38,14 +40,19 @@ def verify_snapshot(code_root, expected_entry=None):
     if not isinstance(hashes, dict) or not hashes or not isinstance(entry, str):
         raise ValueError("快照缺少非空完整code_sha256或有效入口")
     entry_path = Path(entry)
+    yaml_entry = entry_path.name in ("generate_2D.py", "generate_3D.py")
     if (entry_path.is_absolute() or ".." in entry_path.parts
             or len(entry_path.parts) != 2 or entry_path.parts[0] != "data_synthesis"
-            or entry_path.name not in ("generate_normal.py", "generate_hard.py", "generate_harder.py")):
+            or not (yaml_entry or entry_path.name in ("generate_normal.py", "generate_hard.py", "generate_harder.py"))):
         raise ValueError("快照入口路径不在允许的合成入口范围")
     if expected_entry is not None and entry != str(expected_entry).replace("\\", "/"):
         raise ValueError("实际复现入口与快照记录不一致")
+    if any(code_root.rglob("*.pyc")):
+        raise ValueError("冻结代码目录包含未校验的 Python 字节码")
     actual = {path.relative_to(code_root).as_posix() for path in code_root.rglob("*.py")}
     required = actual | {"requirements.txt"}
+    if yaml_entry:
+        required.add("config.yaml")
     if set(hashes) != required or entry not in hashes or "reproduce.py" not in hashes:
         raise ValueError("快照代码清单不完整或含未登记的Python代码")
     for relative, expected in hashes.items():
@@ -152,8 +159,8 @@ def _render_args(values, comments, indentation=0):
     return "\n".join(lines)
 
 
-def create_snapshot(root, entry_path, run_args):
-    """复制精确源码并生成携带实际 args 的复现入口，保持原入口内容不变。"""
+def create_snapshot(root, entry_path, config):
+    """复制实际入口和依赖，并冻结有效参数及复现入口。"""
     root, entry_path = Path(root), Path(entry_path).resolve()
     project_root = entry_path.parents[1]
     code_root = root / "codes"
@@ -166,15 +173,33 @@ def create_snapshot(root, entry_path, run_args):
         shutil.copy2(code_file, target)
         hashes[relative.as_posix()] = file_sha256(target)
     module = ".".join(entry_path.relative_to(project_root).with_suffix("").parts)
-    # 完整参数留在 Python args 中，复现无需额外配置文件。
-    rendered = _render_args(json_value(run_args), _parameter_comments(entry_path))
+    if config.get("annotated"):
+        yaml_path = code_root / "config.yaml"
+        yaml_path.write_text(yaml.safe_dump(json_value(config), allow_unicode=True, sort_keys=False), encoding="utf-8")
+        hashes["config.yaml"] = file_sha256(yaml_path)
+        driver_signature = 'def main(output_root=None):\n'
+        parameter_source = ""
+        launch = (
+            '    destination = output_root if output_root is not None else str(code_root.parent) + "_reproduced"\n'
+            '    return generate(config_path=code_root / "config.yaml", output_root=destination)\n'
+        )
+    else:
+        run_args = {key: value for key, value in config.items() if key != "scenario"}
+        rendered = _render_args(json_value(run_args), _parameter_comments(entry_path))
+        driver_signature = 'def main(run_args=None):\n'
+        parameter_source = f"args = {rendered}  # 本次生成的完整参数。\n\n"
+        launch = (
+            '    effective = copy.deepcopy(args if run_args is None else run_args)\n'
+            '    if run_args is None and not os.environ.get("CORE_DSE_PREPARED_ROOT"):\n'
+            '        effective["save_root"] = str(code_root.parent) + "_reproduced"\n'
+            '    return generate(run_args=effective)\n'
+        )
     # 校验器只依赖标准库，在导入任何冻结模块前执行；驱动自身也纳入清单。
     driver = (
         '"""校验冻结代码并复现合成；直接运行输出到原数据集同级的_reproduced新目录。"""\n\n'
         'import copy\nimport hashlib\nimport json\nimport os\nimport sys\nfrom pathlib import Path\n\n\n'
         + inspect.getsource(file_sha256) + '\n\n' + inspect.getsource(verify_snapshot)
-        + f"\n\nargs = {rendered}  # 原始完整参数；冻结源码不可编辑，另设输出可在外部脚本传run_args。\n\n\n"
-        + 'def main(run_args=None):\n'
+        + '\n\n' + parameter_source + driver_signature
         + '    """先检查完整快照，再使用owned上下文或新目录启动实际合成。"""\n'
         + '    code_root = Path(__file__).resolve().parent\n'
         + f'    verify_snapshot(code_root, {entry_path.relative_to(project_root).as_posix()!r})\n'
@@ -184,10 +209,7 @@ def create_snapshot(root, entry_path, run_args):
         + '                raise RuntimeError("当前进程已导入其他合成代码，请在独立进程运行冻结入口")\n'
         + '    sys.path.insert(0, str(code_root))\n'
         + f'    from {module} import main as generate\n'
-        + '    effective = copy.deepcopy(args if run_args is None else run_args)\n'
-        + '    if run_args is None and not os.environ.get("CORE_DSE_PREPARED_ROOT"):\n'
-        + '        effective["save_root"] = str(code_root.parent) + "_reproduced"\n'
-        + '    return generate(run_args=effective)\n\n\n'
+        + launch + '\n\n'
         + 'if __name__ == "__main__":\n    main()\n'
     )
     (code_root / "reproduce.py").write_text(driver, encoding="utf-8")

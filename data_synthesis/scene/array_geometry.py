@@ -5,28 +5,22 @@ import math
 import numpy as np
 
 
+from data_synthesis.scene.array_presets import ARRAY_GEOMETRIES_MM, ARRAY_IDS
+
+
 class SceneSamplingError(RuntimeError):
     """表示当前随机场景在有限次尝试内无法满足几何条件。"""
 
 
 def get_array_positions(config):
     """返回相对阵列参考原点的麦克风坐标，形状为[C,3]，单位为米。"""
-    array_type = config["array_type"]
-    if array_type == "circular_6ch":
-        positions = np.array([
-            [31.177, 18.0, 0.0], [31.177, -18.0, 0.0], [0.0, -36.0, 0.0],
-            [-31.177, -18.0, 0.0], [-31.177, 18.0, 0.0], [0.0, 36.0, 0.0],
-        ], dtype=np.float64) / 1000.0
-    elif array_type == "rectangular_8ch":
-        positions = np.array([
-            [68.25, 22.75, 0.0], [22.75, 22.75, 0.0], [-22.75, 22.75, 0.0],
-            [-68.25, 22.75, 0.0], [-68.25, -22.75, 0.0], [-22.75, -22.75, 0.0],
-            [22.75, -22.75, 0.0], [68.25, -22.75, 0.0],
-        ], dtype=np.float64) / 1000.0
-    elif array_type == "custom":
+    array_id = config["array_id"]
+    if array_id not in ARRAY_IDS:
+        raise ValueError(f"未知阵列编号：{array_id}")
+    if array_id == "custom":
         positions = np.asarray(config["microphone_positions_m"], dtype=np.float64)
     else:
-        raise ValueError(f"未知阵列类型：{array_type}")
+        positions = np.asarray(ARRAY_GEOMETRIES_MM[array_id], dtype=np.float64) / 1000.0
     validate_array(positions)
     return positions.copy()
 
@@ -182,9 +176,9 @@ def spherical_angle_distance(first, second):
     return math.degrees(math.acos(float(np.clip(dot, -1.0, 1.0))))
 
 
-def uniform_sphere_direction(config, rng):
-    """在配置俯仰范围内按球面面积均匀采样方向。"""
-    low, high = checked_range(config["elevation_deg"], "elevation_deg")
+def uniform_sphere_direction(rng, elevation_deg=(-90.0, 90.0)):
+    """按球面面积均匀采样方向，可选限制俯仰角范围。"""
+    low, high = checked_range(elevation_deg, "elevation_deg")
     sine = rng.uniform(math.sin(math.radians(low)), math.sin(math.radians(high)))
     return [float(rng.uniform(0.0, 360.0)), math.degrees(math.asin(float(sine)))]
 
@@ -217,7 +211,7 @@ def legal_distance(room, center, unit, wall):
 
 
 def build_scene(room, rt60, center, array_positions, directions, distances,
-                noise_direction, noise_distance, room_type, config):
+                noise_direction, noise_distance, room_type, config, *, rir_mode="ism"):
     """生成统一场景记录，并复核所有实际麦克风和声源的墙距。"""
     speaker_offsets = [direction_to_unit(*doa) * distance for doa, distance in zip(directions, distances)]
     microphones = np.asarray(center)[None, :] + np.asarray(array_positions)
@@ -246,4 +240,5 @@ def build_scene(room, rt60, center, array_positions, directions, distances,
         "noise_doa_deg": None if noise_direction is None else [float(noise_direction[0]) % 360.0, float(noise_direction[1])],
         "noise_distance_m": None if noise_distance is None else float(noise_distance),
         "room_type": str(room_type),
+        "rir_mode": rir_mode,
     }

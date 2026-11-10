@@ -1,7 +1,8 @@
-"""读取语音索引、音频头和文件属性，建立互斥噪声池并记录来源身份。"""
+"""读取语料并记录索引身份，可选建立词级对齐与互斥注册池。"""
 
 import csv
 import hashlib
+import io
 import json
 import math
 import os
@@ -9,17 +10,11 @@ from pathlib import Path
 
 import soundfile as sf
 
+from data_synthesis.audio.aligned_audio import build_enrollment_pool
+from data_synthesis.audio.audio_plan import _segment
+from data_synthesis.audio.word_alignment import scan_alignment_index
 from data_synthesis.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
-from data_synthesis.runtime.synthesis_args import SPLITS, resolve_split
-
-
-def _file_sha256(path):
-    """流式计算原始索引的校验值，不复制索引文件。"""
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+from data_synthesis.runtime.synthesis_args import SPLITS, max_sampled_speaker_count, resolve_split
 
 
 def _json_sha256(value):
@@ -93,7 +88,8 @@ def _build_speech_index(config, split, cache):
         if not csv_path.is_file():
             raise FileNotFoundError(f"{split} 的语音 CSV 不存在：{csv_path}")
         row_count = 0
-        with csv_path.open("r", encoding="utf-8-sig", newline="") as stream:
+        csv_bytes = csv_path.read_bytes()
+        with io.StringIO(csv_bytes.decode("utf-8-sig"), newline="") as stream:
             reader = csv.DictReader(stream)
             required = {"speaker_ID", "subset", "origin_path"}
             if reader.fieldnames is None or required - set(reader.fieldnames):
@@ -114,6 +110,10 @@ def _build_speech_index(config, split, cache):
                     if key in known_paths:
                         raise ValueError(f"同一音频重复出现或关联多个说话人：{path}，已有说话人 {known_paths[key]!r}")
                     record = _audio_record(path, root, config["sample_rate"], cache)
+                    parts = Path(record["relative_path"]).parts
+                    if config["annotated"] and (len(parts) != 4 or parts[1] != speaker_id
+                                                or not path.stem.startswith(f"{speaker_id}-{parts[2]}-")):
+                        raise ValueError(f"说话人或原始语句 ID 与 LibriSpeech 路径不符：{path}")
                     record.update({"speaker_id": speaker_id, "subset": subset})
                     files.setdefault(speaker_id, []).append(record)
                     known_paths[key] = speaker_id
@@ -121,11 +121,11 @@ def _build_speech_index(config, split, cache):
                     raise type(error)(f"{csv_path} 第 {line} 行：{error}") from error
         if row_count == 0:
             raise ValueError(f"CSV 中没有语音记录：{csv_path}")
-        csv_records.append({"path": str(csv_path), "sha256": _file_sha256(csv_path), "rows": row_count})
+        csv_records.append({"path": str(csv_path), "sha256": hashlib.sha256(csv_bytes).hexdigest(), "rows": row_count})
     speaker_ids = sorted(files)
     if not speaker_ids:
         raise ValueError(f"{split} 没有可用说话人")
-    maximum = config["speaker_count"] if isinstance(config["speaker_count"], int) else config["speaker_count"][1]
+    maximum = max_sampled_speaker_count(config)
     if len(speaker_ids) < maximum:
         raise ValueError(f"{split} 只有 {len(speaker_ids)} 名说话人，少于配置的最大人数 {maximum}")
     for records in files.values():
@@ -194,6 +194,7 @@ def prepare_indexes(config):
     speaker_owners = {}
     file_owners = {}
     speech_identity = {}
+    enrollment = {}
     for split in config["splits"]:
         effective = resolve_split(config, split)
         index = _build_speech_index(effective, split, cache)
@@ -211,13 +212,44 @@ def prepare_indexes(config):
             "root": index["root"], "csvs": index["csvs"], "speaker_count": len(index["speaker_ids"]),
             "file_count": len(ordered), "index_sha256": _json_sha256(ordered),
         }
+        if effective.get("annotated", False):
+            all_records = [record for records in index["files"].values() for record in records]
+            alignment = scan_alignment_index(
+                effective["alignment_indexes"][split], all_records, effective["sample_rate"], split,
+            )
+            try:
+                mix_files, ids_by_speaker, entries, mix_file_count = build_enrollment_pool(
+                    index, alignment, effective, _segment,
+                )
+            except ValueError as error:
+                raise ValueError(f"{error}；{split} 对齐预检统计：{alignment['statuses']}，"
+                                 f"异常示例：{alignment['unusable_examples']}") from error
+            index["files"] = mix_files
+            index["alignment"] = alignment
+            index["enrollment_ids"] = ids_by_speaker
+            enrollment[split] = entries
+            speech_identity[split].update({
+                "alignment": alignment,
+                "mix_file_count": mix_file_count,
+                "mix_index_sha256": _json_sha256([
+                    {"speaker_id": speaker_id, **_record_identity(record)}
+                    for speaker_id, records in mix_files.items() for record in records
+                ]),
+                "enrollment_file_count": len(entries),
+                "enrollment_index_sha256": _json_sha256([
+                    {**{key: entry[key] for key in ("speaker_id", "enrollment_id", "utterance_id",
+                                                    "start_sample", "num_samples", "words")},
+                     "relative_path": entry["segments"][0]["relative_path"]}
+                    for entry in entries
+                ]),
+            })
         speech[split] = index
     noise, noise_identity = _partition_noise(config, cache)
     for pool in noise.values():
         for record in pool:
             if _path_key(record["path"]) in file_owners:
                 raise ValueError(f"同一文件不能同时作为语音和噪声：{record['path']}")
-    return {
+    result = {
         "speech": speech, "noise": noise,
         "identity": {
             "version": 1, "random_rule_version": RANDOM_RULE_VERSION,
@@ -226,3 +258,6 @@ def prepare_indexes(config):
             "speech_disjointness_checked_splits": list(config["splits"]),
         },
     }
+    if enrollment:
+        result["enrollment"] = enrollment
+    return result

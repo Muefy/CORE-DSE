@@ -1,4 +1,4 @@
-"""卷积各源波形，并按配方生成保留相对时延的 early 或 dry 参考。"""
+"""卷积各源波形，生成保留相对时延的早期混响参考和干声参考。"""
 
 import numpy as np
 from scipy import signal
@@ -36,19 +36,29 @@ def convolve_audio(audio, rir):
     return finite_array(result[:, : waveform.shape[0]], "卷积波形", 2)
 
 
-def make_target(audio, rir, config):
-    """根据目标类型及配方生成 Mic_0 参考，返回波形和相对到达时延。"""
+def selected_target_types(mode):
+    """返回需保存的参考类型，首项供六列主清单使用。"""
+    if mode == "both":
+        return ("early_reb", "dry")
+    if mode in ("early_reb", "dry"):
+        return (mode,)
+    raise ValueError(f"未知目标输出模式：{mode!r}")
+
+
+def make_targets(audio, rir, config):
+    """根据输出模式生成 Mic_0 参考，返回各类波形和共同相对时延。"""
     waveform = finite_array(audio, "源波形", 1)
     impulse = finite_array(rir, "参考麦 RIR", 1)
     delay = first_significant_index(impulse, config.get("significant_threshold", 1e-4))
-    target_type = str(config.get("target_type", "early"))
-    if target_type == "dry":
+    kinds = selected_target_types(config["target_type"])
+    targets = {}
+    if "dry" in kinds:
         target = np.zeros_like(waveform)
         if delay < waveform.size:
             target[delay:] = waveform[: waveform.size - delay]
-        return target, delay
-    if target_type != "early":
-        raise ValueError(f"未知 target_type：{target_type}")
+        targets["dry"] = target
+    if "early_reb" not in kinds:
+        return targets, delay
     sample_rate = float(config["sample_rate"])
     early_ms = float(config.get("early_ms", 50))
     if not np.isfinite(sample_rate) or sample_rate <= 0 or sample_rate != int(sample_rate):
@@ -66,4 +76,5 @@ def make_target(audio, rir, config):
     early_rir = np.zeros_like(impulse)
     end = min(impulse.size, start + early_length)
     early_rir[start:end] = impulse[start:end]
-    return convolve_audio(waveform, early_rir[None, :])[0], delay
+    targets["early_reb"] = convolve_audio(waveform, early_rir[None, :])[0]
+    return targets, delay

@@ -1,11 +1,11 @@
-"""生成三维 Harder 场景数据，支持小中大房间及大房间混合声学渲染。
+"""生成三维 Harder 场景数据，按房型配置选择声学渲染方式。
 
 实际生成由 codes 中的冻结快照子进程执行。
+默认保存干声和早期混响两套目标，主 CSV 使用早期混响目标。
 修改顶部 args 后可直接在 VS Code 运行；只生成测试集时将 splits 改为 ["test"]。
 来源、场景和整体电平使用独立随机流，原始语料保持不变。
 """
 
-import copy
 import sys
 from pathlib import Path
 
@@ -14,10 +14,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from data_synthesis.audio.corpus_index import prepare_indexes
 from data_synthesis.runtime.synthesis_args import validate_args
 from data_synthesis.runtime.synthesis_runner import run_generation, run_prepared
-from data_synthesis.scene.array_geometry import get_array_positions
 from data_synthesis.output.synthesis_snapshot import verify_entry_snapshot
 from data_synthesis.scene.scene_harder import sample_scene
 
@@ -39,12 +37,12 @@ args = {
     "num_workers": 32,  # 并行生成进程数
     "threads_per_worker": 1,  # 每个生成进程的计算线程数
 
-    "array_type": "rectangular_8ch",  # circular_6ch、rectangular_8ch 或 custom
+    "array_id": "B",  # A 六麦圆阵、B 八麦矩形阵或 custom
     "microphone_positions_m": None,  # 自定义阵列相对坐标，格式为每麦克风 [x,y,z]
     "speaker_count": [1, 5],  # 固定人数填整数，随机人数填闭区间 [最少,最多]
     "speaker_probabilities": [0.05, 0.25, 0.25, 0.25, 0.20],  # 随机人数概率；None 表示区间内均匀
 
-    "target_type": "early",  # 监督参考类型："early" 或 "dry"
+    "target_type": "both",  # dry 对齐干声、early_reb 早期混响，both 保存两套
     "early_ms": 50.0,  # 逐源早期混响窗口，单位毫秒
     "significant_threshold": 1e-4,  # 识别 RIR 首个有效到达点的相对阈值
 
@@ -55,23 +53,24 @@ args = {
     "peak_limit": 0.9,  # 全部混合通道及全部参考共同保护的峰值上限
     "wav_subtype": "PCM_16",  # WAV 编码：PCM_16、PCM_24、PCM_32、FLOAT 或 DOUBLE
 
-    "room_dimensions": [[3.0, 10.0], [3.0, 10.0], [2.5, 3.0]],  # 长、宽、高采样区间，单位米
-    "rt60": [0.1, 0.4],  # 房间混响时间采样区间，单位秒
     "room_profiles": {  # 小、中、大房间的完整预设
         "small": {  # 小房间
             "probability": 1.0 / 3.0,  # 小房间采样概率
             "dimensions": [[3.0, 6.0], [3.0, 5.0], [2.4, 3.5]],  # 长宽高区间
             "rt60": [0.10, 0.35],  # 小房间 RT60 区间
+            "rir_mode": "ism",  # 镜像源法
         },
         "medium": {  # 中房间
             "probability": 1.0 / 3.0,  # 中房间采样概率
             "dimensions": [[5.0, 10.0], [4.0, 8.0], [2.5, 4.0]],  # 长宽高区间
             "rt60": [0.25, 0.65],  # 中房间 RT60 区间
+            "rir_mode": "ism",  # 镜像源法
         },
         "large": {  # 大房间
             "probability": 1.0 / 3.0,  # 大房间采样概率
             "dimensions": [[8.0, 15.0], [6.0, 10.0], [3.0, 6.0]],  # 长宽高区间
             "rt60": [0.45, 1.00],  # 大房间 RT60 区间
+            "rir_mode": "hybrid",  # 镜像源法与射线追踪
         },
     },
 
@@ -80,7 +79,7 @@ args = {
     "noise_distance": [0.5, 5.0],  # 点噪声相对阵列参考原点的距离区间，单位米
     "array_height": [0.8, 2.0],  # 阵列中心高度区间，单位米
     "min_speaker_angle_deg": 5.0,  # 语音源之间的最小夹角，单位度
-    "elevation_deg": [-90.0, 90.0],  # 俯仰角范围；Normal 固定为水平面
+    "elevation_deg": [-90.0, 90.0],  # 球面方向采样的俯仰角范围
     "diffuse_probability": 0.1,  # 使用扩散噪声的概率，其余使用点噪声
 
     "sound_speed": 343.0,  # 声速，单位米每秒
@@ -97,20 +96,14 @@ args = {
 
 
 def main(run_args=None):
-    """校验和准备原始音频，再冻结代码并启动本入口绑定的生成策略。"""
+    """校验参数后启动冻结代码，由冻结入口准备语料并生成数据。"""
     entry_path = str(Path(__file__).resolve())
     verify_entry_snapshot(entry_path)
-    prepared_result = run_prepared(entry_path, sample_scene)
+    prepared_result = run_prepared(entry_path, sample_scene, scenario="harder")
     if prepared_result is not None:
         return prepared_result
-    original_args = copy.deepcopy(args if run_args is None else run_args)
-    config = validate_args(original_args, "harder")
-    indexes = prepare_indexes(config)
-    array_positions = get_array_positions(config)
-    return run_generation(
-        config, indexes, sample_scene, array_positions,
-        entry_path=str(Path(__file__).resolve()), run_args=original_args,
-    )
+    config = validate_args(args if run_args is None else run_args, "harder")
+    return run_generation(config, entry_path=entry_path)
 
 
 if __name__ == "__main__":
