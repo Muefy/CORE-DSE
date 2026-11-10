@@ -1,7 +1,7 @@
 paths:
   librispeech_root: /data/ssd1/wentao.hua/DataSet/LibriSpeech
   noise_root: /data/ssd1/wentao.hua/DataSet/DNS3_Noise
-  save_root: /data/ssd1/wentao.hua/DataSet/CORE_DSE_Synthesis/Synthesis  # 运行时追加 _3D_B 等后缀
+  save_root: /path/to/TalkerPosMix/Hard  # 改为可写路径，运行时追加 _3D_ArrayA
 
 dataset:
   splits: [train, valid, test]  # 仅生成测试集时改为 [test]
@@ -10,25 +10,41 @@ dataset:
   noise_split_ratios: [0.8, 0.1, 0.1]  # 按 train、valid、test 划分噪声文件
 
 array:
-  array_id: B  # A 六麦圆阵、B 八麦矩形阵或 custom
+  array_id: A  # A 六麦圆阵、B 八麦矩形阵或 custom
   microphone_positions_m: null  # custom 时填写按通道顺序排列的 [x, y, z] 坐标
   array_height: [0.8, 2.0]
 
 scene:
-  dimension: 3D  # 2D 为同高摆位，3D 在指定俯仰范围内采样
-  room_dimensions: [[5.0, 10.0], [4.0, 8.0], [2.5, 4.0]]  # 长、宽、高的范围，单位米
-  rt60: [0.25, 0.65]  # 请求混响时间范围，单位秒
+  dimension: 3D  # 在指定俯仰范围内按球面面积采样
+  room_dimensions: null  # 使用下方房型的长、宽、高范围
+  rt60: null  # 使用下方房型的请求混响时间范围
+  room_profiles:
+    small:
+      probability: 0.3333333333333333
+      dimensions: [[3.0, 6.0], [3.0, 5.0], [2.4, 3.5]]  # 长、宽、高的范围，单位米
+      rt60: [0.10, 0.35]  # 单位秒
+      rir_mode: ism
+    medium:
+      probability: 0.3333333333333333
+      dimensions: [[5.0, 10.0], [4.0, 8.0], [2.5, 4.0]]
+      rt60: [0.25, 0.65]
+      rir_mode: ism
+    large:
+      probability: 0.3333333333333333
+      dimensions: [[8.0, 15.0], [6.0, 10.0], [3.0, 6.0]]
+      rt60: [0.45, 1.00]
+      rir_mode: hybrid
   min_wall_distance: 0.5
   speaker_count: [1, 5]  # 固定整数或 [最少人数, 最多人数]
   speaker_probabilities: [0.05, 0.25, 0.25, 0.25, 0.20]
   speaker_distance: [0.5, 5.0]
   noise_distance: [0.5, 5.0]
-  min_speaker_angle_deg: 5.0  # 说话人最小球面夹角
-  elevation_deg: null  # 默认 2D 为 [0,0]，3D 为 [-90,90]
-  diffuse_probability: 0.1
+  min_speaker_angle_deg: 5.0  # 说话人最小球面夹角，单位度
+  elevation_deg: [-90.0, 90.0]
+  diffuse_probability: 0.1  # 弥散噪声概率，其余使用点噪声
 
 acoustics:
-  rir_mode: ism  # ism 为镜像源法，hybrid 额外使用射线追踪
+  rir_mode: null  # 使用房型指定的后端，hybrid 包含射线追踪
   target_type: both  # dry 对齐干声、early_reb 早期混响，both 保存两套
   early_ms: 50.0
   significant_threshold: 0.0001  # 首个显著 RIR 采样点的相对阈值
@@ -61,7 +77,7 @@ train:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-100.csv
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-360.csv
-    alignment_index: /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/train.words.jsonl
+    alignment_index: /path/to/TalkerPosMix/alignment/train.words.jsonl
   dataset:
     sample_count: 100000
     duration: 4.0  # 混合与监督波形时长，单位秒
@@ -72,7 +88,7 @@ valid:
   paths:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/dev-clean.csv
-    alignment_index: /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/valid.words.jsonl
+    alignment_index: /path/to/TalkerPosMix/alignment/valid.words.jsonl
   dataset:
     sample_count: 1000
     duration: 4.0
@@ -83,7 +99,7 @@ test:
   paths:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/test-clean.csv
-    alignment_index: /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/test.words.jsonl
+    alignment_index: /path/to/TalkerPosMix/alignment/test.words.jsonl
   dataset:
     sample_count: 1000
     duration: 10.0

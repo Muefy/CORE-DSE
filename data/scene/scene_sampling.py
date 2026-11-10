@@ -1,4 +1,4 @@
-"""在统一矩形房间内采样二维同高或三维球面摆位。"""
+"""按可选房型配置采样矩形房间，以及二维同高或三维球面摆位。"""
 
 import math
 
@@ -43,9 +43,18 @@ def _check_points(room, points, wall):
 
 
 def sample_scene(config, room_rng, geometry_rng, speaker_count, array_positions, include_point_noise):
-    """先确定房间，再使用独立随机流确定阵列中心和有序声源。"""
-    dimensions = np.asarray(config["room_dimensions"], dtype=np.float64)
-    rt60_min, rt60_max = config["rt60"]
+    """先固定房型，再采样尺寸、混响时间和有序声源。"""
+    profiles = config.get("room_profiles")
+    if profiles is None:
+        room_type = "rectangular"
+        bounds, rt60_range, rir_mode = config["room_dimensions"], config["rt60"], config["rir_mode"]
+    else:
+        probabilities = [profile["probability"] for profile in profiles.values()]
+        room_type = str(room_rng.choice(list(profiles), p=probabilities))
+        profile = profiles[room_type]
+        bounds, rt60_range, rir_mode = profile["dimensions"], profile["rt60"], profile["rir_mode"]
+    dimensions = np.asarray(bounds, dtype=np.float64)
+    rt60_min, rt60_max = rt60_range
     wall = config["min_wall_distance"]
     offsets = placement_offsets(config, array_positions)
     last_error = None
@@ -95,7 +104,7 @@ def sample_scene(config, room_rng, geometry_rng, speaker_count, array_positions,
             "speaker_distances_m": distances,
             "noise_doa_deg": noise_direction,
             "noise_distance_m": noise_distance,
-            "room_type": "rectangular",
-            "rir_mode": config["rir_mode"],
+            "room_type": room_type,
+            "rir_mode": rir_mode,
         }
-    raise SceneSamplingError(f"房间与摆位采样耗尽：{last_error}") from last_error
+    raise SceneSamplingError(f"房型 {room_type} 的房间与摆位采样耗尽：{last_error}") from last_error

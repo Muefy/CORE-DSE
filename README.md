@@ -32,9 +32,14 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 ### 数据合成
 
-准备 LibriSpeech、噪声库和各划分的语音索引 CSV。语音索引包含 `speaker_ID`、`subset` 和 `origin_path`。用 [prepare_word_alignment.py](data/audio/prepare_word_alignment.py) 调用 Montreal Forced Aligner（MFA）或导入 TextGrid，生成词级索引。
+准备 LibriSpeech、噪声库和各划分的语音索引 CSV。语音索引包含 `speaker_ID`、`subset` 和 `origin_path`。通过 [prepare_word_alignment.py](data/audio/prepare_word_alignment.py) 调用 Montreal Forced Aligner（MFA）或导入 TextGrid，将词级索引写入可写的 `TalkerPosMix/alignment/`。各场景共用这份索引。
 
-在 [cfg_synthesis.yaml](configs/data/cfg_synthesis.yaml) 填写素材、索引和输出路径，选择维度、阵列及数据划分，再运行 [generate.py](data/generate.py)。输出目录名带维度和阵列后缀，例如 `Synthesis_3D_B`。各划分的 CSV 使用相对路径指向混合和目标音频，注册语音与词级标注另有索引。
+| 合成配置 | 默认输出目录 | 摆位与房间 |
+|---|---|---|
+| [Easy](configs/data/cfg_synthesis_easy.yaml) | `Easy_2D_ArrayA` | 二维同高，2～5 人，矩形房间 |
+| [Hard](configs/data/cfg_synthesis_hard.yaml) | `Hard_3D_ArrayA` | 三维摆位，1～5 人，小、中、大房型等概率 |
+
+将 YAML 中的 `/path/to/TalkerPosMix` 换成实际的可写目录，核对素材路径，在 [generate.py](data/generate.py) 顶部用 `config_path` 选择 YAML 后运行。各划分的 CSV 通过相对路径指向混合和目标音频，注册语音与词级标注另有索引。
 
 ### 训练
 

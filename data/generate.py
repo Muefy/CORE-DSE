@@ -27,7 +27,7 @@ from data.scene.scene_sampling import sample_scene
 
 
 args = {
-    "config_path": PROJECT_ROOT / "configs" / "data" / "cfg_synthesis.yaml",  # VS Code 直接运行时使用的 YAML
+    "config_path": PROJECT_ROOT / "configs" / "data" / "cfg_synthesis_easy.yaml",  # 可改为 cfg_synthesis_hard.yaml
 }
 
 

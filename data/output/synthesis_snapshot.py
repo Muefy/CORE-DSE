@@ -14,6 +14,7 @@ from pathlib import Path
 import yaml
 
 from data.output.dataset_writer import json_value
+from data.runtime.synthesis_args import dataset_suffix
 
 
 PACKAGES = ("numpy", "scipy", "soundfile", "pyroomacoustics", "tqdm", "threadpoolctl", "PyYAML")
@@ -151,7 +152,7 @@ def create_snapshot(root, entry_path, config):
     yaml_path = code_root / "config.yaml"
     yaml_path.write_text(yaml.safe_dump(json_value(config), allow_unicode=True, sort_keys=False), encoding="utf-8")
     hashes["config.yaml"] = file_sha256(yaml_path)
-    suffix = f"_{config['dimension']}_{config['array_id']}"
+    suffix = dataset_suffix(config["dimension"], config["array_id"])
     # 校验器只依赖标准库，在导入任何冻结模块前执行；驱动自身也纳入清单。
     driver = (
         '"""校验冻结代码，并在原数据集旁新建目录复现合成。"""\n\n'

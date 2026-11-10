@@ -23,7 +23,7 @@ CONFIG_SECTIONS = {
     "paths": {"librispeech_root", "noise_root", "save_root"},
     "dataset": {"splits", "sample_rate", "wav_subtype", "noise_split_ratios"},
     "array": {"array_id", "microphone_positions_m", "array_height"},
-    "scene": {"dimension", "room_dimensions", "rt60", "min_wall_distance",
+    "scene": {"dimension", "room_dimensions", "rt60", "room_profiles", "min_wall_distance",
               "speaker_count", "speaker_probabilities", "speaker_distance", "noise_distance",
               "min_speaker_angle_deg", "elevation_deg", "diffuse_probability"},
     "acoustics": {"rir_mode", "target_type", "early_ms", "significant_threshold", "sound_speed", "hybrid_max_order"},
@@ -67,7 +67,7 @@ def _defaults():
         "valid_csv": f"{corpus}/metadata/LibriSpeech/dev-clean.csv",
         "test_csv": f"{corpus}/metadata/LibriSpeech/test-clean.csv",
         "noise_root": "/data/ssd1/wentao.hua/DataSet/DNS3_Noise",
-        "save_root": "/data/ssd1/wentao.hua/DataSet/CORE_DSE_Synthesis/Synthesis",
+        "save_root": "/path/to/TalkerPosMix/Synthesis",
         "splits": list(SPLITS),
         "sample_counts": {"train": 100000, "valid": 1000, "test": 1000},
         "sample_rate": 16000, "duration": 10.0, "seed": 0,
@@ -80,7 +80,7 @@ def _defaults():
         "snr_db": [-15.0, 5.0], "sir_db": [-10.0, 10.0],
         "rms_dbfs": [-35.0, -15.0], "peak_limit": 0.9, "wav_subtype": "PCM_16",
         "room_dimensions": [[5.0, 10.0], [4.0, 8.0], [2.5, 4.0]],
-        "rt60": [0.25, 0.65], "min_wall_distance": 0.5,
+        "rt60": [0.25, 0.65], "room_profiles": None, "min_wall_distance": 0.5,
         "speaker_distance": [0.5, 5.0], "noise_distance": [0.5, 5.0],
         "array_height": [0.8, 2.0],
         "min_speaker_angle_deg": 5.0, "elevation_deg": None, "diffuse_probability": 0.1,
@@ -184,12 +184,48 @@ def max_sampled_speaker_count(config):
     return lower + max(index for index, probability in enumerate(probabilities) if probability > 0)
 
 
+def _validate_rooms(config, speaker_count, positions):
+    """校验单房间设置或各房型的抽样权重、声学参数及几何可行性。"""
+    profiles = config["room_profiles"]
+    if profiles is None:
+        if config["rir_mode"] not in ("ism", "hybrid"):
+            raise ValueError("rir_mode 必须为 ism 或 hybrid")
+        config["room_dimensions"] = _dimensions(config["room_dimensions"], "room_dimensions")
+        config["rt60"] = _pair(config["rt60"], "rt60", minimum=0.0, positive=True)
+        validate_scene_feasibility(config, speaker_count, positions)
+        return
+    if not isinstance(profiles, dict) or not profiles:
+        raise ValueError("room_profiles 必须是非空房型映射或 null")
+    if any(config[key] is not None for key in ("room_dimensions", "rt60", "rir_mode")):
+        raise ValueError("启用 room_profiles 时，room_dimensions、rt60 和 rir_mode 必须为 null")
+    fields = {"probability", "dimensions", "rt60", "rir_mode"}
+    for name, profile in profiles.items():
+        label = f"room_profiles.{name}"
+        if not name.strip() or not isinstance(profile, dict) or set(profile) != fields:
+            raise ValueError(f"{label} 必须定义 probability、dimensions、rt60 和 rir_mode")
+        profile["dimensions"] = _dimensions(profile["dimensions"], f"{label}.dimensions")
+        profile["rt60"] = _pair(profile["rt60"], f"{label}.rt60", minimum=0.0, positive=True)
+        if profile["rir_mode"] not in ("ism", "hybrid"):
+            raise ValueError(f"{label}.rir_mode 必须为 ism 或 hybrid")
+    probabilities = _probabilities(
+        [profile["probability"] for profile in profiles.values()], len(profiles), "room_profiles",
+    )
+    for (name, profile), probability in zip(profiles.items(), probabilities):
+        profile["probability"] = probability
+        if probability > 0:
+            try:
+                validate_scene_feasibility(
+                    {**config, "room_dimensions": profile["dimensions"], "rt60": profile["rt60"]},
+                    speaker_count, positions,
+                )
+            except ValueError as error:
+                raise ValueError(f"room_profiles.{name} 不可用：{error}") from error
+
+
 def _validate_effective(config):
     """检查一个划分实际使用的声学、来源及输出参数。"""
     if config["dimension"] not in DIMENSIONS:
         raise ValueError("dimension 必须为 2D 或 3D")
-    if config["rir_mode"] not in ("ism", "hybrid"):
-        raise ValueError("rir_mode 必须为 ism 或 hybrid")
     for key in ("sample_rate", "num_workers", "threads_per_worker", "scene_max_trials", "direction_max_trials", "sample_max_retries"):
         config[key] = _integer(config[key], key)
     config["seed"] = _integer(config["seed"], "seed", minimum=0)
@@ -236,8 +272,6 @@ def _validate_effective(config):
     config["peak_limit"] = _number(config["peak_limit"], "peak_limit", minimum=0.0, maximum=1.0, strict_minimum=True)
     if config["wav_subtype"] not in ("PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE") or not sf.check_format("WAV", config["wav_subtype"]):
         raise ValueError(f"不支持的 WAV 编码：{config['wav_subtype']!r}")
-    config["room_dimensions"] = _dimensions(config["room_dimensions"], "room_dimensions")
-    config["rt60"] = _pair(config["rt60"], "rt60", minimum=0.0, positive=True)
     config["min_wall_distance"] = _number(config["min_wall_distance"], "min_wall_distance", minimum=0.0)
     for key in ("speaker_distance", "noise_distance"):
         config[key] = _pair(config[key], key, minimum=0.0, positive=True)
@@ -256,7 +290,7 @@ def _validate_effective(config):
     config["diffuse_probability"] = _number(config["diffuse_probability"], "diffuse_probability", minimum=0.0, maximum=1.0)
     config["sound_speed"] = _number(config["sound_speed"], "sound_speed", minimum=0.0, strict_minimum=True)
     _validate_annotation(config)
-    validate_scene_feasibility(config, max_sampled_count, get_array_positions(config))
+    _validate_rooms(config, max_sampled_count, get_array_positions(config))
 
 
 def _validate_annotation(config):
@@ -284,19 +318,25 @@ def _path(value, name, base):
     return str((base / Path(value).expanduser()).resolve())
 
 
+def dataset_suffix(dimension, array_id):
+    """生成数据集目录的维度和阵列后缀。"""
+    array_name = "Custom" if array_id == "custom" else array_id
+    return f"_{dimension}_Array{array_name}"
+
+
 def _output_directory(config, base):
     """把数据集级维度与阵列追加到输出名，避免重复或冲突后缀。"""
     value = config["save_root"]
     if not isinstance(value, str) or not value.strip():
         raise ValueError("save_root 必须为非空路径字符串")
     root = base / Path(value).expanduser()
-    suffix = f"_{config['dimension']}_{config['array_id']}"
+    suffix = dataset_suffix(config["dimension"], config["array_id"])
     if not root.name:
         raise ValueError("save_root 必须包含数据集基名")
     root = root.parent.resolve() / root.name
     if root.name.endswith(suffix):
         return str(root)
-    if any(root.name.endswith(f"_{dimension}_{array}") for dimension in DIMENSIONS for array in ARRAY_IDS):
+    if any(root.name.endswith(dataset_suffix(dimension, array)) for dimension in DIMENSIONS for array in ARRAY_IDS):
         raise ValueError(f"save_root 后缀与生效的维度或阵列冲突：{root.name}，应使用基名或 {suffix}")
     return str(root.with_name(root.name + suffix))
 
