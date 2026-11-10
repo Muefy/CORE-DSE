@@ -1,7 +1,7 @@
 paths:
   librispeech_root: /data/ssd1/wentao.hua/DataSet/LibriSpeech
   noise_root: /data/ssd1/wentao.hua/DataSet/DNS3_Noise
-  save_root: /path/to/TalkerPosMix/Hard  # 改为可写路径，运行时追加 _3D_ArrayA
+  save_root: /data/ssd1/yifei.yang/DataSets/SimMC/Hard  # 运行时追加 _3D_ArrayA
 
 dataset:
   splits: [train, valid, test]  # 仅生成测试集时改为 [test]
@@ -77,7 +77,7 @@ train:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-100.csv
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-360.csv
-    alignment_index: /path/to/TalkerPosMix/alignment/train.words.jsonl
+    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/alignment/train.words.jsonl
   dataset:
     sample_count: 100000
     duration: 4.0  # 混合与监督波形时长，单位秒
@@ -88,7 +88,7 @@ valid:
   paths:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/dev-clean.csv
-    alignment_index: /path/to/TalkerPosMix/alignment/valid.words.jsonl
+    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/alignment/valid.words.jsonl
   dataset:
     sample_count: 1000
     duration: 4.0
@@ -99,7 +99,7 @@ test:
   paths:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/test-clean.csv
-    alignment_index: /path/to/TalkerPosMix/alignment/test.words.jsonl
+    alignment_index: /data/ssd1/yifei.yang/DataSets/SimMC/alignment/test.words.jsonl
   dataset:
     sample_count: 1000
     duration: 10.0

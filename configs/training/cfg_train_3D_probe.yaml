@@ -8,7 +8,7 @@ network_config:
   stft_length: 512  # STFT窗长及FFT点数
   stft_shift: 256  # STFT帧移采样点数
   sample_rate: 16000  # 模型实际音频采样率Hz
-  n_channels: 8  # 输入麦克风通道数
+  n_channels: 6  # 输入麦克风通道数
   use_spectral_branch: true  # 启用频谱CE分支
   spectral_num_blocks: 1  # 频谱CE条件融合块数
   spectral_ce_hidden_dim: 64  # 频谱CE隐藏通道数
@@ -33,7 +33,7 @@ network_config:
   doa_injection_depth: 6  # 正确方向注入前缀层数K，仅K6训练Probe
   layer_condition_fusion_mode: zero_condition  # 前缀后方向方式：zero_condition或remove
 
-data_root: /path/to/Synthesis_3D_B  # 改为三维阵列 B 统一数据集的根目录
+data_root: /data/ssd1/yifei.yang/DataSets/SimMC/Hard_3D_ArrayA  # 三维阵列 A 数据集根目录
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径

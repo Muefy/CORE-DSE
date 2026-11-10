@@ -67,7 +67,7 @@ def _defaults():
         "valid_csv": f"{corpus}/metadata/LibriSpeech/dev-clean.csv",
         "test_csv": f"{corpus}/metadata/LibriSpeech/test-clean.csv",
         "noise_root": "/data/ssd1/wentao.hua/DataSet/DNS3_Noise",
-        "save_root": "/path/to/TalkerPosMix/Synthesis",
+        "save_root": "/data/ssd1/yifei.yang/DataSets/SimMC/Synthesis",
         "splits": list(SPLITS),
         "sample_counts": {"train": 100000, "valid": 1000, "test": 1000},
         "sample_rate": 16000, "duration": 10.0, "seed": 0,
