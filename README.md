@@ -32,7 +32,7 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 ### 数据合成
 
-准备 LibriSpeech、噪声库和各划分的语音索引 CSV。语音索引包含 `speaker_ID`、`subset` 和 `origin_path`。通过 [prepare_word_alignment.py](data/audio/prepare_word_alignment.py) 调用 Montreal Forced Aligner（MFA）或导入 TextGrid，将各划分的词级索引写入 `/data/ssd1/yifei.yang/DataSets/SimMC/word_align_index/`，供两个场景共用。
+准备 LibriSpeech、噪声库和各划分的语音索引 CSV。语音索引包含 `speaker_ID`、`subset` 和 `origin_path`。通过 [prepare_word_alignment.py](data/audio/prepare_word_alignment.py) 调用 Montreal Forced Aligner（MFA）或导入 TextGrid，将各划分的词级索引写入 `/data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/`，供两个场景共用。
 
 | 合成配置 | 默认输出目录 | 摆位与房间 |
 |---|---|---|
