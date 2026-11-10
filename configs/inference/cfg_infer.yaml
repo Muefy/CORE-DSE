@@ -14,7 +14,7 @@ checkpoint:
 datasets:
   - name: test  # 当前 run 中唯一的测试集名称
     root: null  # 相对 CSV 路径的基准，null 使用实验目录
-    csv_path: null  # 统一测试集 CSV
+    csv_path: auto  # auto 使用训练数据集的 test/test.csv；也可填写其他测试集 CSV
     dimension: null  # 2 或 3；null 沿用训练方向维度
     sample_rate: null  # null 沿用训练采样率，不隐式重采样
     num_channels: null  # null 沿用模型输入通道数

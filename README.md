@@ -47,7 +47,7 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 ### 推理与评估
 
-在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录和 `datasets` 中的测试集 `csv_path`，运行 [与训练任务对应的推理脚本](scripts/inference/)。`mode: infer` 只生成预测，可使用无参考清单。启用 DNSMOS 或 NISQA 时，按 [评估权重说明](utils/evaluation/pretrained/README.md) 准备权重。训练后自动评估也使用这份配置。
+在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。启用 DNSMOS 或 NISQA 时，按 [评估权重说明](utils/evaluation/pretrained/README.md) 准备权重。训练后自动评估也使用这份配置。
 
 ### Probe 可视化
 
