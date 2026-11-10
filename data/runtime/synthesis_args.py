@@ -1,4 +1,4 @@
-"""读取分组 YAML 或扁平入口参数，并校验各划分实际使用的合成配置。"""
+"""读取统一合成 YAML，展开并校验各划分的实际配置。"""
 
 import copy
 import math
@@ -12,21 +12,21 @@ from data.scene.array_geometry import ARRAY_IDS, get_array_positions, validate_s
 
 
 SPLITS = ("train", "valid", "test")
-SCENARIOS = ("normal", "hard", "harder")
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DIMENSIONS = ("2D", "3D")
 GLOBAL_FIELDS = {
     "librispeech_root", "train_csvs", "valid_csv", "test_csv", "noise_root",
     "noise_split_ratios", "sample_rate", "seed", "save_root", "splits",
-    "sample_counts", "split_overrides", "scenario", "annotated", "alignment_indexes",
+    "sample_counts", "split_overrides", "dimension", "alignment_indexes",
+    "array_id", "microphone_positions_m",
 }
 CONFIG_SECTIONS = {
     "paths": {"librispeech_root", "noise_root", "save_root"},
     "dataset": {"splits", "sample_rate", "wav_subtype", "noise_split_ratios"},
     "array": {"array_id", "microphone_positions_m", "array_height"},
-    "scene": {"room_dimensions", "rt60", "room_profiles", "min_wall_distance",
+    "scene": {"dimension", "room_dimensions", "rt60", "min_wall_distance",
               "speaker_count", "speaker_probabilities", "speaker_distance", "noise_distance",
               "min_speaker_angle_deg", "elevation_deg", "diffuse_probability"},
-    "acoustics": {"target_type", "early_ms", "significant_threshold", "sound_speed", "hybrid_max_order"},
+    "acoustics": {"rir_mode", "target_type", "early_ms", "significant_threshold", "sound_speed", "hybrid_max_order"},
     "mixing": {"snr_db", "sir_db", "rms_dbfs", "peak_limit"},
     "annotation": {"enrollment_count", "enrollment_duration", "word_guard_ms",
                    "target_tail_guard_ms", "max_tail_padding_ms", "speech_max_retries"},
@@ -58,63 +58,38 @@ class _SynthesisYamlLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def _defaults(scenario, annotated):
-    """按入口绑定的场景和标注方式提供完整默认值。"""
+def _defaults():
+    """提供统一场景和标注的默认值。"""
     corpus = "/data/ssd1/wentao.hua/DataSet/LibriSpeech"
-    output_name = ("General_2D" if scenario == "normal" else "General_3D") if annotated else scenario.capitalize()
-    config = {
+    return {
         "librispeech_root": corpus,
         "train_csvs": [f"{corpus}/metadata/LibriSpeech/train-clean-100.csv", f"{corpus}/metadata/LibriSpeech/train-clean-360.csv"],
         "valid_csv": f"{corpus}/metadata/LibriSpeech/dev-clean.csv",
         "test_csv": f"{corpus}/metadata/LibriSpeech/test-clean.csv",
         "noise_root": "/data/ssd1/wentao.hua/DataSet/DNS3_Noise",
-        "save_root": f"/data/ssd1/wentao.hua/DataSet/CORE_DSE_Synthesis/{output_name}",
+        "save_root": "/data/ssd1/wentao.hua/DataSet/CORE_DSE_Synthesis/Synthesis",
         "splits": list(SPLITS),
-        "sample_counts": {"train": 100000 if annotated or scenario == "harder" else 60000,
-                          "valid": 1000, "test": 1000},
+        "sample_counts": {"train": 100000, "valid": 1000, "test": 1000},
         "sample_rate": 16000, "duration": 10.0, "seed": 0,
         "num_workers": 32, "threads_per_worker": 1,
-        "array_id": "B" if scenario == "harder" else "A",
+        "dimension": "3D", "array_id": "B",
         "microphone_positions_m": None,
-        "speaker_count": 2 if scenario == "normal" else [1, 5 if scenario == "harder" else 4],
-        "speaker_probabilities": [0.05, 0.25, 0.25, 0.25, 0.20] if scenario == "harder" else None,
+        "speaker_count": [1, 5], "speaker_probabilities": None,
         "target_type": "both", "early_ms": 50.0, "significant_threshold": 1e-4,
         "noise_split_ratios": [0.8, 0.1, 0.1],
-        "snr_db": [-15.0, 5.0] if scenario == "harder" else [-10.0, 5.0],
-        "sir_db": [-10.0, 10.0] if scenario == "harder" else [-5.0, 5.0],
+        "snr_db": [-15.0, 5.0], "sir_db": [-10.0, 10.0],
         "rms_dbfs": [-35.0, -15.0], "peak_limit": 0.9, "wav_subtype": "PCM_16",
-        "room_dimensions": None if scenario == "harder" else [[3.0, 10.0], [3.0, 10.0], [2.5, 3.0]],
-        "rt60": None if scenario == "harder" else [0.1, 0.4],
-        "room_profiles": {}, "min_wall_distance": 0.5,
-        "speaker_distance": [0.5, 5.0] if scenario == "harder" else [0.5, 3.0],
-        "noise_distance": [0.5, 5.0] if scenario == "harder" else [0.5, 3.0],
+        "room_dimensions": [[5.0, 10.0], [4.0, 8.0], [2.5, 4.0]],
+        "rt60": [0.25, 0.65], "min_wall_distance": 0.5,
+        "speaker_distance": [0.5, 5.0], "noise_distance": [0.5, 5.0],
         "array_height": [0.8, 2.0],
-        "min_speaker_angle_deg": 30.0 if scenario == "normal" else (5.0 if scenario == "harder" else 10.0),
-        "elevation_deg": {"normal": [0.0, 0.0], "hard": [-45.0, 45.0], "harder": [-90.0, 90.0]}[scenario],
-        "diffuse_probability": 0.0 if scenario == "normal" else 0.1,
-        "sound_speed": 343.0, "hybrid_max_order": 3,
+        "min_speaker_angle_deg": 5.0, "elevation_deg": None, "diffuse_probability": 0.1,
+        "rir_mode": "ism", "sound_speed": 343.0, "hybrid_max_order": 3,
         "scene_max_trials": 25, "direction_max_trials": 2000, "sample_max_retries": 10,
-        "split_overrides": {} if annotated else {"valid": {"rms_dbfs": -25.0}, "test": {"rms_dbfs": -25.0}},
-        "scenario": scenario, "annotated": annotated, "alignment_indexes": {},
+        "split_overrides": {}, "alignment_indexes": {},
         "enrollment_count": 3, "enrollment_duration": 5.0, "word_guard_ms": 10.0,
         "target_tail_guard_ms": 50.0, "max_tail_padding_ms": 250.0, "speech_max_retries": 32,
     }
-    if scenario == "harder":
-        config["room_profiles"] = {
-            "small": {
-                "probability": 1.0 / 3.0, "dimensions": [[3.0, 6.0], [3.0, 5.0], [2.4, 3.5]],
-                "rt60": [0.1, 0.35], "rir_mode": "ism",
-            },
-            "medium": {
-                "probability": 1.0 / 3.0, "dimensions": [[5.0, 10.0], [4.0, 8.0], [2.5, 4.0]],
-                "rt60": [0.25, 0.65], "rir_mode": "ism",
-            },
-            "large": {
-                "probability": 1.0 / 3.0, "dimensions": [[8.0, 15.0], [6.0, 10.0], [3.0, 6.0]],
-                "rt60": [0.45, 1.0], "rir_mode": "hybrid",
-            },
-        }
-    return config
 
 
 def _plain(value, name="args"):
@@ -211,6 +186,10 @@ def max_sampled_speaker_count(config):
 
 def _validate_effective(config):
     """检查一个划分实际使用的声学、来源及输出参数。"""
+    if config["dimension"] not in DIMENSIONS:
+        raise ValueError("dimension 必须为 2D 或 3D")
+    if config["rir_mode"] not in ("ism", "hybrid"):
+        raise ValueError("rir_mode 必须为 ism 或 hybrid")
     for key in ("sample_rate", "num_workers", "threads_per_worker", "scene_max_trials", "direction_max_trials", "sample_max_retries"):
         config[key] = _integer(config[key], key)
     config["seed"] = _integer(config["seed"], "seed", minimum=0)
@@ -257,30 +236,8 @@ def _validate_effective(config):
     config["peak_limit"] = _number(config["peak_limit"], "peak_limit", minimum=0.0, maximum=1.0, strict_minimum=True)
     if config["wav_subtype"] not in ("PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE") or not sf.check_format("WAV", config["wav_subtype"]):
         raise ValueError(f"不支持的 WAV 编码：{config['wav_subtype']!r}")
-    profiles = config["room_profiles"]
-    if not isinstance(profiles, dict):
-        raise ValueError("room_profiles 必须为字典")
-    if config["scenario"] == "harder":
-        if not profiles or config["room_dimensions"] is not None or config["rt60"] is not None:
-            raise ValueError("Harder 场景使用 room_profiles，请将尺寸和 RT60 写在各房型中")
-        probabilities = []
-        for name, profile in profiles.items():
-            if not name.strip() or not isinstance(profile, dict) or set(profile) != {
-                "probability", "dimensions", "rt60", "rir_mode",
-            }:
-                raise ValueError("每个 room_profiles 项必须包含 probability、dimensions、rt60、rir_mode")
-            if profile["rir_mode"] not in ("ism", "hybrid"):
-                raise ValueError(f"room_profiles.{name}.rir_mode 必须为 ism 或 hybrid")
-            probabilities.append(profile["probability"])
-            profile["dimensions"] = _dimensions(profile["dimensions"], f"room_profiles.{name}.dimensions")
-            profile["rt60"] = _pair(profile["rt60"], f"room_profiles.{name}.rt60", minimum=0.0, positive=True)
-        for profile, probability in zip(profiles.values(), _probabilities(probabilities, len(profiles), "room_profiles")):
-            profile["probability"] = probability
-    else:
-        if profiles:
-            raise ValueError("Normal 和 Hard 场景只使用 room_dimensions 与 rt60")
-        config["room_dimensions"] = _dimensions(config["room_dimensions"], "room_dimensions")
-        config["rt60"] = _pair(config["rt60"], "rt60", minimum=0.0, positive=True)
+    config["room_dimensions"] = _dimensions(config["room_dimensions"], "room_dimensions")
+    config["rt60"] = _pair(config["rt60"], "rt60", minimum=0.0, positive=True)
     config["min_wall_distance"] = _number(config["min_wall_distance"], "min_wall_distance", minimum=0.0)
     for key in ("speaker_distance", "noise_distance"):
         config[key] = _pair(config[key], key, minimum=0.0, positive=True)
@@ -288,16 +245,17 @@ def _validate_effective(config):
     config["min_speaker_angle_deg"] = _number(config["min_speaker_angle_deg"], "min_speaker_angle_deg", minimum=0.0, maximum=180.0)
     if config["min_speaker_angle_deg"] >= 180:
         raise ValueError("min_speaker_angle_deg必须处于[0,180)")
+    if config["elevation_deg"] is None:
+        config["elevation_deg"] = [0.0, 0.0] if config["dimension"] == "2D" else [-90.0, 90.0]
     config["elevation_deg"] = _pair(config["elevation_deg"], "elevation_deg", minimum=-90.0, maximum=90.0)
-    if config["scenario"] == "normal" and config["elevation_deg"] != [0.0, 0.0]:
-        raise ValueError("normal 是二维场景，elevation_deg 必须为 [0,0]")
-    if (config["scenario"] == "harder" and max_sampled_count > 1 and config["min_speaker_angle_deg"] > 0
+    if config["dimension"] == "2D" and config["elevation_deg"] != [0.0, 0.0]:
+        raise ValueError("二维摆位的 elevation_deg 必须为 [0,0] 或 null")
+    if (max_sampled_count > 1 and config["min_speaker_angle_deg"] > 0
             and config["elevation_deg"] in ([-90.0, -90.0], [90.0, 90.0])):
         raise ValueError("俯仰角固定在球极时，多个说话人无法满足正的最小球面夹角")
     config["diffuse_probability"] = _number(config["diffuse_probability"], "diffuse_probability", minimum=0.0, maximum=1.0)
     config["sound_speed"] = _number(config["sound_speed"], "sound_speed", minimum=0.0, strict_minimum=True)
-    if config["annotated"]:
-        _validate_annotation(config)
+    _validate_annotation(config)
     validate_scene_feasibility(config, max_sampled_count, get_array_positions(config))
 
 
@@ -326,6 +284,23 @@ def _path(value, name, base):
     return str((base / Path(value).expanduser()).resolve())
 
 
+def _output_directory(config, base):
+    """把数据集级维度与阵列追加到输出名，避免重复或冲突后缀。"""
+    value = config["save_root"]
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("save_root 必须为非空路径字符串")
+    root = base / Path(value).expanduser()
+    suffix = f"_{config['dimension']}_{config['array_id']}"
+    if not root.name:
+        raise ValueError("save_root 必须包含数据集基名")
+    root = root.parent.resolve() / root.name
+    if root.name.endswith(suffix):
+        return str(root)
+    if any(root.name.endswith(f"_{dimension}_{array}") for dimension in DIMENSIONS for array in ARRAY_IDS):
+        raise ValueError(f"save_root 后缀与生效的维度或阵列冲突：{root.name}，应使用基名或 {suffix}")
+    return str(root.with_name(root.name + suffix))
+
+
 def _validate_splits(splits):
     """检查启用的划分名称及顺序表。"""
     if (not isinstance(splits, list) or not splits or any(split not in SPLITS for split in splits)
@@ -333,19 +308,13 @@ def _validate_splits(splits):
         raise ValueError("splits 必须为 train、valid、test 中不重复的非空划分列表")
 
 
-def validate_args(args, scenario, *, annotated=False, path_base=PROJECT_ROOT):
-    """合并默认值并检查覆盖规则，返回与输入互不共享对象的完整配置。"""
-    if scenario not in SCENARIOS:
-        raise ValueError(f"未知合成方案：{scenario!r}")
-    if not isinstance(args, dict):
-        raise TypeError("args 必须为字典")
-    supplied = _plain(args)
-    config = _defaults(scenario, annotated)
+def _validate_config(document, path_base):
+    """合并默认值，校验已选划分，并确定最终输出目录。"""
+    supplied = _plain(document)
+    config = _defaults()
     unknown = set(supplied) - set(config)
     if unknown:
         raise ValueError(f"未知合成参数：{sorted(unknown)}")
-    if supplied.get("scenario", scenario) != scenario or supplied.get("annotated", annotated) is not annotated:
-        raise ValueError("scenario 和 annotated 必须与合成入口一致")
     for name, value in supplied.items():
         if name == "sample_counts" and isinstance(value, dict):
             config[name].update(value)
@@ -363,7 +332,7 @@ def validate_args(args, scenario, *, annotated=False, path_base=PROJECT_ROOT):
     for split, count in config["sample_counts"].items():
         _integer(count, f"sample_counts.{split}", minimum=1 if split in config["splits"] else 0)
     path_base = Path(path_base)
-    for key in ("librispeech_root", "noise_root", "save_root", "valid_csv", "test_csv"):
+    for key in ("librispeech_root", "noise_root", "valid_csv", "test_csv"):
         config[key] = _path(config[key], key, path_base)
     if not isinstance(config["train_csvs"], list) or ("train" in config["splits"] and not config["train_csvs"]):
         raise ValueError("train_csvs 必须为 CSV 路径列表，生成训练集时不能为空")
@@ -371,10 +340,8 @@ def validate_args(args, scenario, *, annotated=False, path_base=PROJECT_ROOT):
     alignment = config["alignment_indexes"]
     if not isinstance(alignment, dict) or set(alignment) - set(SPLITS):
         raise ValueError("alignment_indexes 只允许 train、valid、test 三个划分的 JSONL 路径")
-    if annotated and set(splits) - set(alignment):
+    if set(splits) - set(alignment):
         raise ValueError(f"选中划分缺少对齐索引：{sorted(set(splits) - set(alignment))}")
-    if alignment and not annotated:
-        raise ValueError("无标注入口不接受 alignment_indexes")
     config["alignment_indexes"] = {
         split: _path(value, f"alignment_indexes.{split}", path_base) for split, value in alignment.items()
     }
@@ -386,12 +353,9 @@ def validate_args(args, scenario, *, annotated=False, path_base=PROJECT_ROOT):
         if not isinstance(override, dict) or set(override) - allowed:
             invalid = set(override) - allowed if isinstance(override, dict) else {"非字典"}
             raise ValueError(f"split_overrides.{split} 不能覆盖这些字段：{sorted(invalid)}")
-    _validate_effective(config)
-    # 即使本次只生成 test，也校验已填写的覆盖内容，但不访问未选中的语料索引。
-    for split in SPLITS:
-        effective = copy.deepcopy(config)
-        effective.update(copy.deepcopy(overrides.get(split, {})))
-        _validate_effective(effective)
+    for split in splits:
+        resolve_split(config, split)
+    config["save_root"] = _output_directory(config, path_base)
     return _plain(config)
 
 
@@ -457,7 +421,7 @@ def _flatten_grouped_config(document):
     return supplied
 
 
-def load_synthesis_config(config_path, scenario, *, output_root=None, frozen=False):
+def load_synthesis_config(config_path, *, output_root=None, frozen=False):
     """读取通用入口的分组配置或已校验快照中的完整展开配置。"""
     config_path = Path(config_path).expanduser().resolve()
     with config_path.open("r", encoding="utf-8-sig") as stream:
@@ -465,7 +429,7 @@ def load_synthesis_config(config_path, scenario, *, output_root=None, frozen=Fal
     if not isinstance(document, dict):
         raise ValueError(f"合成配置必须为字典：{config_path}")
     if frozen:
-        required = set(_defaults(scenario, True))
+        required = set(_defaults())
         if set(document) != required:
             raise ValueError(f"冻结配置字段与当前入口不一致：{config_path}")
         supplied = document
@@ -473,4 +437,4 @@ def load_synthesis_config(config_path, scenario, *, output_root=None, frozen=Fal
         supplied = _flatten_grouped_config(document)
     if output_root is not None:
         supplied["save_root"] = output_root
-    return validate_args(supplied, scenario, annotated=True, path_base=config_path.parent)
+    return _validate_config(supplied, config_path.parent)

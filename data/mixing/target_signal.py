@@ -50,12 +50,14 @@ def make_targets(audio, rir, config):
     waveform = finite_array(audio, "源波形", 1)
     impulse = finite_array(rir, "参考麦 RIR", 1)
     delay = first_significant_index(impulse, config.get("significant_threshold", 1e-4))
+    length = waveform.size - delay
+    if length <= 0:
+        raise ValueError("参考麦首个显著到达点超出输出长度")
     kinds = selected_target_types(config["target_type"])
     targets = {}
     if "dry" in kinds:
         target = np.zeros_like(waveform)
-        if delay < waveform.size:
-            target[delay:] = waveform[: waveform.size - delay]
+        target[delay:] = waveform[:length]
         targets["dry"] = target
     if "early_reb" not in kinds:
         return targets, delay
@@ -68,13 +70,9 @@ def make_targets(audio, rir, config):
     early_length = int(round(early_ms * sample_rate / 1000))
     if early_length <= 0:
         raise ValueError("early_ms 对应的采样点数必须为正")
-    scenario = str(config.get("scenario", "normal"))
-    if scenario not in {"normal", "hard", "harder"}:
-        raise ValueError(f"未知 scenario：{scenario}")
-    # Normal、Hard 保留全局起点窗口，Harder 从各源显著到达点计时。
-    start = delay if scenario == "harder" else 0
-    early_rir = np.zeros_like(impulse)
-    end = min(impulse.size, start + early_length)
-    early_rir[start:end] = impulse[start:end]
-    targets["early_reb"] = convolve_audio(waveform, early_rir[None, :])[0]
+    # 截窗卷积后还原首达位置，卷积长度无需覆盖后续混响尾部。
+    window = impulse[delay:delay + min(early_length, length)]
+    early = np.zeros_like(waveform)
+    early[delay:] = signal.fftconvolve(waveform[:length], window, mode="full")[:length]
+    targets["early_reb"] = finite_array(early, "早期混响参考", 1)
     return targets, delay

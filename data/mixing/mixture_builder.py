@@ -15,7 +15,7 @@ from data.mixing.level_control import (
 from data.mixing.target_signal import convolve_audio, finite_array, make_targets, selected_target_types
 
 
-def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions, noise_type="point"):
+def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions, noise_type="point", *, diffuse_rng=None):
     """按固定源顺序返回 float32 混合、全源参考和可序列化电平诊断。"""
     speaker_audio = finite_array(speaker_audio, "全部源波形", 2)
     noise = finite_array(noise, "外部噪声", 1)
@@ -39,8 +39,6 @@ def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions
         raise ValueError("源波形长度必须与 duration 和 sample_rate 一致")
     if not isinstance(scene, dict):
         raise ValueError("scene 必须是场景元数据字典")
-    if config.get("scenario", "normal") not in {"normal", "hard", "harder"}:
-        raise ValueError(f"未知 scenario：{config['scenario']}")
     if "num_speakers" in scene and scene["num_speakers"] != speaker_count:
         raise ValueError("scene.num_speakers 与源波形数量不一致")
     energy(noise, "原始外部噪声")
@@ -63,8 +61,10 @@ def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions
     if noise_type == "point":
         external_noise = convolve_audio(noise, rir[:, speaker_count])
     else:
+        if diffuse_rng is None:
+            raise ValueError("扩散噪声需要独立的渲染随机流")
         external_noise = finite_array(
-            make_diffuse_noise(noise, config, rng, array_positions), "扩散噪声", 2
+            make_diffuse_noise(noise, config, diffuse_rng, array_positions), "扩散噪声", 2
         )
         if external_noise.shape != (channels, length):
             raise ValueError("扩散噪声必须返回与混合一致的 [C,T] 波形")
@@ -106,7 +106,6 @@ def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions
         "reference_channel": 0,
         "target_mode": config["target_type"],
         "target_type": kinds[0],
-        "scenario": str(config.get("scenario", "normal")),
         "noise_type": noise_type,
         "target_delays_samples": delays,
         "requested_sir_db": requested_sir,

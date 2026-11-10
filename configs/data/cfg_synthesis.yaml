@@ -1,8 +1,8 @@
-# 3D 合成配置。相对路径以本 YAML 所在目录为基准。
+# 统一合成模板。相对路径以本 YAML 所在目录为基准。
 paths:
   librispeech_root: /data/ssd1/wentao.hua/DataSet/LibriSpeech
   noise_root: /data/ssd1/wentao.hua/DataSet/DNS3_Noise
-  save_root: /data/ssd1/wentao.hua/DataSet/CORE_DSE_Synthesis/General_3D
+  save_root: /data/ssd1/wentao.hua/DataSet/CORE_DSE_Synthesis/Synthesis  # 运行时追加 _3D_B 等后缀
 
 dataset:
   splits: [train, valid, test]  # 仅生成测试集时改为 [test]
@@ -16,32 +16,20 @@ array:
   array_height: [0.8, 2.0]
 
 scene:
-  room_profiles:
-    small:
-      probability: 0.3333333333333333
-      dimensions: [[3.0, 6.0], [3.0, 5.0], [2.4, 3.5]]
-      rt60: [0.10, 0.35]
-      rir_mode: ism
-    medium:
-      probability: 0.3333333333333333
-      dimensions: [[5.0, 10.0], [4.0, 8.0], [2.5, 4.0]]
-      rt60: [0.25, 0.65]
-      rir_mode: ism
-    large:
-      probability: 0.3333333333333333
-      dimensions: [[8.0, 15.0], [6.0, 10.0], [3.0, 6.0]]
-      rt60: [0.45, 1.00]
-      rir_mode: hybrid
+  dimension: 3D  # 2D 为同高摆位，3D 在指定俯仰范围内采样
+  room_dimensions: [[5.0, 10.0], [4.0, 8.0], [2.5, 4.0]]  # 长、宽、高的范围，单位米
+  rt60: [0.25, 0.65]  # 请求混响时间范围，单位秒
   min_wall_distance: 0.5
   speaker_count: [1, 5]  # 固定整数或 [最少人数, 最多人数]
   speaker_probabilities: [0.05, 0.25, 0.25, 0.25, 0.20]
   speaker_distance: [0.5, 5.0]
   noise_distance: [0.5, 5.0]
   min_speaker_angle_deg: 5.0  # 说话人最小球面夹角
-  elevation_deg: [-90.0, 90.0]
+  elevation_deg: null  # 默认 2D 为 [0,0]，3D 为 [-90,90]
   diffuse_probability: 0.1
 
 acoustics:
+  rir_mode: ism  # ism 为镜像源法，hybrid 额外使用射线追踪
   target_type: both  # dry 对齐干声、early_reb 早期混响，both 保存两套
   early_ms: 50.0
   significant_threshold: 0.0001  # 首个显著 RIR 采样点的相对阈值

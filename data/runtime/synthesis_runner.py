@@ -11,7 +11,6 @@ import subprocess
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
-from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,10 +22,10 @@ from data.audio.audio_plan import plan_audio
 from data.audio.corpus_index import prepare_indexes
 from data.audio.waveform_preparation import prepare_waveforms, read_enrollment_waveform
 from data.mixing.mixture_builder import build_mixture
-from data.mixing.target_signal import first_significant_index, selected_target_types
+from data.mixing.target_signal import first_significant_index
 from data.output.dataset_writer import (
-    append_metadata, atomic_json, json_value, publish_manifest, validate_words,
-    write_audio_sample, write_enrollment_sample, write_jsonl_manifest,
+    append_metadata, atomic_json, json_value, validate_words,
+    write_audio_sample, write_enrollment_sample, write_jsonl_manifest, write_split_manifest,
 )
 from data.output.synthesis_snapshot import create_snapshot, file_sha256, verify_data_imports, verify_snapshot
 from data.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
@@ -35,6 +34,58 @@ from data.scene.array_geometry import SceneSamplingError, get_array_positions
 
 
 _WORKER = {}
+_TIMING_STAGES = ("audio_plan_and_read", "scene_and_rir", "convolution_and_mixing", "wav_write", "wav_readback")
+
+
+class _Progress:
+    """在主进程显示阶段计数，重定向时按固定间隔输出文本。"""
+
+    def __init__(self, label, total=None, *, ordered=False):
+        """开始一个阶段并记下进度计时起点。"""
+        self.label, self.total, self.ordered = label, total, ordered
+        self.completed = self.written = 0
+        self.started = time.perf_counter()
+        self.last_report = self.started
+        self.bar = tqdm(total=total, desc=label, mininterval=2, unit="条", dynamic_ncols=True) if sys.stderr.isatty() else None
+        self.refresh(force=True)
+
+    def set_completed(self, count):
+        """按确认完成数刷新，允许完成数先于清单写入数。"""
+        delta = count - self.completed
+        self.completed = count
+        if self.bar is not None:
+            self.bar.update(delta)
+        self.refresh()
+
+    def refresh(self, *, force=False):
+        """定期报告速度与剩余时间，即使暂时没有新结果。"""
+        now = time.perf_counter()
+        interval = 2 if self.bar is not None else 10
+        if not force and now - self.last_report < interval:
+            return
+        self.last_report = now
+        if self.bar is not None:
+            if self.ordered:
+                self.bar.set_postfix_str(f"清单 {self.written}", refresh=False)
+            self.bar.refresh()
+            return
+        elapsed = now - self.started
+        rate = self.completed / elapsed if elapsed > 0 else 0
+        count = f"{self.completed}/{self.total}" if self.total is not None else str(self.completed)
+        fields = [f"[{self.label}] 完成 {count}"]
+        if self.ordered:
+            fields.append(f"清单 {self.written}")
+        if rate > 0:
+            fields.append(f"{rate:.2f} 条/s")
+            if self.total is not None:
+                fields.append(f"预计剩余 {max(0, self.total - self.completed) / rate:.0f} s")
+        print("，".join(fields), flush=True)
+
+    def close(self):
+        """输出当前最终计数并关闭动态行。"""
+        self.refresh(force=True)
+        if self.bar is not None:
+            self.bar.close()
 
 
 def _initialize_worker(context):
@@ -52,7 +103,6 @@ def _initialize_worker(context):
 def _sample_annotation(audio_plan, rir, config):
     """核验各麦到达的完整词区间，并生成参考麦坐标下的标注。"""
     speakers, frames = [], audio_plan["frames"]
-    early_length = round(config["early_ms"] * config["sample_rate"] / 1000)
     for slot, record in enumerate(audio_plan["speaker_audio"]):
         words, transcript = record["words"], record["transcript"]
         label = f"{config['split']}/{audio_plan['sample_id']} 说话人 {record['speaker_id']}"
@@ -61,9 +111,6 @@ def _sample_annotation(audio_plan, rir, config):
         mic0 = delays[0]
         if words[-1]["end_sample"] + max(delays) > frames:
             raise AcousticSamplingError(f"{label} 的末词到达区间超出混合长度")
-        if ("early_reb" in selected_target_types(config["target_type"])
-                and config["scenario"] != "harder" and mic0 >= early_length):
-            raise AcousticSamplingError(f"{label} 的参考麦首达超出共同早期窗口")
         speakers.append({
             "speaker_index": slot, "speaker_id": record["speaker_id"], "enrollment_id": record["enrollment_id"],
             "transcript": transcript, "words": [
@@ -76,62 +123,81 @@ def _sample_annotation(audio_plan, rir, config):
 
 
 def _process_sample(index):
-    """固定来源及人数，仅对场景/RIR的可行性错误进行有界重试。"""
+    """固定素材和摆位，只对同一场景的声学渲染进行有界重试。"""
     context = _WORKER
-    config = copy.deepcopy(context["config"])
+    config = dict(context["config"])
     split, seed = config["split"], config["seed"]
+    timings = dict.fromkeys(_TIMING_STAGES, 0.0)
+    started = time.perf_counter()
     audio_plan = plan_audio(context["indexes"], config, index)
     speaker_audio, noise = prepare_waveforms(audio_plan, config)
+    timings["audio_plan_and_read"] = time.perf_counter() - started
     speaker_count = int(audio_plan["num_speakers"])
     config["num_speakers"] = speaker_count
     noise_type_rng = make_rng(seed, split, index, "noise_field")
     noise_type = "diffuse" if noise_type_rng.rand() < config["diffuse_probability"] else "point"
-    failures, started = [], time.monotonic()
+    started = time.perf_counter()
+    try:
+        scene = context["scene_sampler"](
+            config, make_rng(seed, split, index, "room_parameters"), make_rng(seed, split, index, "scene_geometry"),
+            speaker_count, context["array_positions"], noise_type == "point",
+        )
+    except SceneSamplingError as error:
+        raise RuntimeError(f"场景采样失败：{error}") from error
+    failures = []
     for retry in range(config["sample_max_retries"]):
         try:
-            scene = context["scene_sampler"](
-                config, make_rng(seed, split, index, "scene_geometry", retry=retry), speaker_count,
-                context["array_positions"], noise_type == "point",
-            )
             rir, acoustic_metadata = render_rir(scene, config, make_rng(seed, split, index, "room_response", retry=retry))
-            annotation = _sample_annotation(audio_plan, rir, config) if config["annotated"] else None
-        except (SceneSamplingError, AcousticSamplingError) as error:
+            annotation = _sample_annotation(audio_plan, rir, config)
+        except AcousticSamplingError as error:
             failures.append({"retry": retry, "type": type(error).__name__, "reason": str(error)})
             continue
-        result = build_mixture(
-            speaker_audio, noise, rir, scene, config, make_rng(seed, split, index, "mixture_levels"),
-            context["array_positions"], noise_type=noise_type,
-        )
-        row, decoded_stats, target_paths = write_audio_sample(
-            context["root"], split, audio_plan["sample_id"], result["mixture"], result["targets"],
-            scene["speaker_doas_deg"], config,
-        )
-        if annotation is not None:
-            annotation["target_paths_by_type"] = target_paths
-        detail = {
-            "split": split, "sample_id": audio_plan["sample_id"], "audio_plan": audio_plan,
-            "target_type": result["metadata"]["target_type"], "target_paths_by_type": target_paths,
-            "noise_type": noise_type,
-            "scene": scene, "acoustics": acoustic_metadata, "mixing": result["metadata"],
-            "written_audio": decoded_stats, "retry": retry, "scene_failures": failures,
-            "random_seeds": {stage: stage_seed(seed, split, index, stage,
-                                              retry=retry if stage in ("scene_geometry", "room_response") else 0)
-                             for stage in ("noise_field", "scene_geometry", "room_response", "mixture_levels")},
-            "elapsed_seconds": time.monotonic() - started,
-        }
-        return {"row": row, "detail": json_value(detail), "annotation": annotation}
-    raise RuntimeError(f"{split}/{audio_plan['sample_id']} 场景重试耗尽，原始音频未更换：{failures}")
+        break
+    else:
+        raise RuntimeError(f"同一场景的声学重试耗尽：{failures}")
+    timings["scene_and_rir"] = time.perf_counter() - started
+    started = time.perf_counter()
+    result = build_mixture(
+        speaker_audio, noise, rir, scene, config, make_rng(seed, split, index, "mixture_levels"),
+        context["array_positions"], noise_type=noise_type,
+        diffuse_rng=make_rng(seed, split, index, "diffuse_noise") if noise_type == "diffuse" else None,
+    )
+    timings["convolution_and_mixing"] = time.perf_counter() - started
+    row, decoded_stats, target_paths = write_audio_sample(
+        context["root"], split, audio_plan["sample_id"], result["mixture"], result["targets"],
+        scene["speaker_doas_deg"], config, timings=timings,
+    )
+    annotation["target_paths_by_type"] = target_paths
+    stages = ["noise_field", "room_parameters", "scene_geometry", "room_response", "mixture_levels"]
+    if noise_type == "diffuse":
+        stages.append("diffuse_noise")
+    detail = {
+        "split": split, "sample_id": audio_plan["sample_id"], "audio_plan": audio_plan,
+        "target_type": result["metadata"]["target_type"], "target_paths_by_type": target_paths,
+        "noise_type": noise_type,
+        "scene": scene, "acoustics": acoustic_metadata, "mixing": result["metadata"],
+        "written_audio": decoded_stats, "retry": retry, "acoustic_failures": failures,
+        "random_seeds": {stage: stage_seed(seed, split, index, stage, retry=retry if stage == "room_response" else 0)
+                         for stage in stages},
+    }
+    return {"row": row, "detail": json_value(detail), "annotation": annotation, "timings": timings}
 
 
-def _iter_results(context):
-    """限制在途任务数量，按样本编号产出并及时传播 worker 故障。"""
+def _iter_results(context, on_completed, heartbeat):
+    """完成即计数并补充任务，限制在途和待写总数，再按编号产出。"""
     count, workers = context["config"]["num_samples"], context["config"]["num_workers"]
+    split = context["config"]["split"]
     if workers == 1:
         previous = dict(_WORKER)
         try:
             _initialize_worker(context)
             for index in range(count):
-                yield _process_sample(index)
+                try:
+                    result = _process_sample(index)
+                except Exception as error:
+                    raise RuntimeError(f"{split}/{index + 1:06d} 合成失败：{error}") from error
+                on_completed(result)
+                yield result
         finally:
             import pyroomacoustics as pra
             if "previous_pra_threads" in _WORKER:
@@ -149,19 +215,30 @@ def _iter_results(context):
     pending, ready = {}, {}
     next_index = next_output = 0
     try:
-        for index in range(min(count, workers * 2)):
-            pending[executor.submit(_process_sample, index)] = index
-            next_index += 1
-        while pending:
-            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
-            for future in completed:
-                ready[pending.pop(future)] = future.result()
-            while next_output in ready:
+        while next_output < count:
+            while next_index < count and len(pending) < 2 * workers and len(pending) + len(ready) < 4 * workers:
+                pending[executor.submit(_process_sample, next_index)] = next_index
+                next_index += 1
+            if next_output in ready:
                 yield ready.pop(next_output)
                 next_output += 1
-                if next_index < count:
-                    pending[executor.submit(_process_sample, next_index)] = next_index
-                    next_index += 1
+                continue
+            completed, _ = wait(pending, timeout=2, return_when=FIRST_COMPLETED)
+            failure = None
+            for future in completed:
+                index = pending.pop(future)
+                try:
+                    result = future.result()
+                except Exception as error:
+                    if failure is None or index < failure[0]:
+                        failure = (index, error)
+                else:
+                    ready[index] = result
+                    on_completed(result)
+            if failure is not None:
+                index, error = failure
+                raise RuntimeError(f"{split}/{index + 1:06d} 合成失败：{error}") from error
+            heartbeat()
     except BaseException:
         for future in pending:
             future.cancel()
@@ -172,13 +249,16 @@ def _iter_results(context):
         deadline = time.monotonic() + 10
         for process in processes:
             process.join(timeout=max(0.0, deadline - time.monotonic()))
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=1)
         executor.shutdown(wait=False, cancel_futures=True)
         raise
     else:
         executor.shutdown(wait=True)
 
 
-def _write_enrollment_pool(split_root, records, config):
+def _write_enrollment_pool(split_root, records, config, progress):
     """写出当前划分的注册池，返回用于校验混合引用的身份索引。"""
     owners = {}
     with write_jsonl_manifest(split_root / "enrollment.jsonl") as stream:
@@ -190,6 +270,7 @@ def _write_enrollment_pool(split_root, records, config):
             row = write_enrollment_sample(split_root, record, waveform, config)
             append_metadata(stream, row)
             owners[enrollment_id] = row["speaker_id"]
+            progress.set_completed(len(owners))
     return owners
 
 
@@ -198,10 +279,29 @@ def _run_prepared_generation(config, scene_sampler, root, information, expected_
     code_root = root / "codes"
     verify_data_imports(code_root)
     information["status"] = "indexing"
+    timing = information["timings"] = {"splits": {}}
     info_path = root / "generation_info.json"
     atomic_json(info_path, information)
+    index_progress = None
+
+    def report_index(label, count, total=None):
+        """切换索引子阶段，按已扫描条数更新终端。"""
+        nonlocal index_progress
+        information["active_phase"] = label
+        if index_progress is None or index_progress.label != label:
+            if index_progress is not None:
+                index_progress.close()
+            index_progress = _Progress(label, total)
+        index_progress.set_completed(count)
+
     try:
-        indexes = prepare_indexes(config)
+        started = time.perf_counter()
+        try:
+            indexes = prepare_indexes(config, progress=report_index)
+        finally:
+            timing["indexing_wall_seconds"] = time.perf_counter() - started
+            if index_progress is not None:
+                index_progress.close()
         if expected_identity is not None and indexes["identity"] != expected_identity:
             raise ValueError("复现输入与快照记录的语料、对齐索引或注册池身份不一致")
         information["input_identity"] = indexes["identity"]
@@ -209,40 +309,10 @@ def _run_prepared_generation(config, scene_sampler, root, information, expected_
         atomic_json(info_path, information)
         with (root / "synthesis_metadata.jsonl").open("x", encoding="utf-8", newline="\n") as details:
             for split in config["splits"]:
-                effective = resolve_split(config, split)
-                # 测试集可覆盖阵列参数，因此按最终 split 参数取得坐标。
-                positions = get_array_positions(effective)
-                split_root = root / split
-                split_root.mkdir()
-                split_indexes = {name: {split: indexes[name][split]} for name in ("speech", "noise")}
-                annotation_context = nullcontext()
-                if config["annotated"]:
-                    records = indexes["enrollment"][split]
-                    owners = _write_enrollment_pool(split_root, records, effective)
-                    annotation_context = write_jsonl_manifest(split_root / "annotations.jsonl")
-                context = {"config": effective, "indexes": split_indexes, "scene_sampler": scene_sampler,
-                           "array_positions": positions, "root": str(root), "code_root": str(code_root)}
-                print(f"[{split}] 数量={effective['num_samples']}，通道={len(positions)}，目标={effective['target_type']}，进程={effective['num_workers']}", flush=True)
-                rows = []
-                with annotation_context as annotations:
-                    iterator = _iter_results(context)
-                    try:
-                        for result in tqdm(iterator, total=effective["num_samples"], desc=f"Generating {split}", mininterval=2):
-                            if annotations is not None:
-                                annotation = result["annotation"]
-                                for speaker in annotation["speakers"]:
-                                    if owners.get(speaker["enrollment_id"]) != speaker["speaker_id"]:
-                                        raise ValueError(f"注册与目标身份不一致：{split}/{annotation['sample_id']}")
-                                append_metadata(annotations, annotation)
-                            append_metadata(details, result["detail"])
-                            rows.append(result["row"])
-                    finally:
-                        iterator.close()
-                details.flush()
-                publish_manifest(root, split, rows, effective["num_samples"])
-                information["completed_counts"][split] = len(rows)
+                _generate_split(config, scene_sampler, root, indexes, split, details, information)
                 atomic_json(info_path, information)
         information["status"] = "completed"
+        information.pop("active_phase", None)
     except BaseException as error:
         information["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
         information["error"] = {"type": type(error).__name__, "message": str(error)}
@@ -254,7 +324,68 @@ def _run_prepared_generation(config, scene_sampler, root, information, expected_
     return str(root)
 
 
-def run_prepared(entry_path, scene_sampler, *, scenario):
+def _generate_split(config, scene_sampler, root, indexes, split, details, information):
+    """写出注册池，流式核验样本及标注，并汇总划分耗时。"""
+    effective = resolve_split(config, split)
+    positions = get_array_positions(effective)
+    split_root = root / split
+    split_root.mkdir()
+    stats = information["timings"]["splits"][split] = {}
+    records = indexes["enrollment"][split]
+    information["active_phase"] = f"{split} 注册池写入"
+    progress = _Progress(information["active_phase"], len(records))
+    try:
+        owners = _write_enrollment_pool(split_root, records, effective, progress)
+    finally:
+        stats["enrollment_wall_seconds"] = time.perf_counter() - progress.started
+        stats["enrollment_written"] = progress.completed
+        progress.close()
+    split_indexes = {name: {split: indexes[name][split]} for name in ("speech", "noise")}
+    context = {"config": effective, "indexes": split_indexes, "scene_sampler": scene_sampler,
+               "array_positions": positions, "root": str(root), "code_root": str(root / "codes")}
+    count = effective["num_samples"]
+    print(f"[{split}] 数量={count}，通道={len(positions)}，目标={effective['target_type']}，进程={effective['num_workers']}", flush=True)
+    information["active_phase"] = f"{split} 样本生成"
+    progress = _Progress(information["active_phase"], count, ordered=True)
+    stage_totals = stats["worker_stage_seconds_sum"] = dict.fromkeys(_TIMING_STAGES, 0.0)
+
+    def on_completed(result):
+        """累计已核验样本的 worker 耗时和完成计数。"""
+        for stage, elapsed in result["timings"].items():
+            stage_totals[stage] += elapsed
+        progress.set_completed(progress.completed + 1)
+
+    try:
+        with (write_split_manifest(root, split, count) as append_row,
+              write_jsonl_manifest(split_root / "annotations.jsonl") as annotations):
+            iterator = _iter_results(context, on_completed, progress.refresh)
+            try:
+                for result in iterator:
+                    annotation = result["annotation"]
+                    for speaker in annotation["speakers"]:
+                        if owners.get(speaker["enrollment_id"]) != speaker["speaker_id"]:
+                            raise ValueError(f"注册与目标身份不一致：{split}/{annotation['sample_id']}")
+                    append_metadata(annotations, annotation)
+                    detail = result["detail"]
+                    append_metadata(details, detail)
+                    append_row(result["row"], detail["target_paths_by_type"])
+                    progress.written += 1
+                    progress.refresh()
+            finally:
+                iterator.close()
+            details.flush()
+            information["active_phase"] = f"{split} 清单发布"
+    finally:
+        elapsed = time.perf_counter() - progress.started
+        stats.update(generation_wall_seconds=elapsed, samples_completed=progress.completed,
+                     manifest_rows_written=progress.written,
+                     samples_per_second=progress.completed / elapsed if elapsed > 0 else 0.0)
+        progress.close()
+    information["completed_counts"][split] = progress.written
+    print(f"[{split}] 已校验并发布清单，共 {progress.written} 条", flush=True)
+
+
+def run_prepared(entry_path, scene_sampler):
     """接收启动器持有的内部上下文；普通main调用返回None且不复用输出目录。"""
     supplied_root = os.environ.get("CORE_DSE_PREPARED_ROOT")
     token = os.environ.get("CORE_DSE_PREPARED_TOKEN")
@@ -282,10 +413,7 @@ def run_prepared(entry_path, scene_sampler, *, scenario):
     with context_path.open("r", encoding="utf-8") as stream:
         context = json.load(stream)
     config = context["config"]
-    if (Path(config["save_root"]).resolve() != root
-            or config["scenario"] != scenario
-            or config["scenario"] != information["scenario"]
-            or {key: value for key, value in config.items() if key != "scenario"} != information["args"]):
+    if Path(config["save_root"]).resolve() != root or config != information["args"]:
         raise ValueError("prepared参数与冻结任务记录不一致")
     verify_data_imports(code_root)
     os.environ.pop("CORE_DSE_PREPARED_ROOT", None)
@@ -331,7 +459,7 @@ def run_generation(config, *, entry_path):
     """独占创建目录并冻结入口、阵列定义和配置，再启动实际合成。"""
     entry_path = Path(entry_path).resolve()
     expected_identity = None
-    if config["annotated"] and entry_path.parents[1].name == "codes":
+    if entry_path.parents[1].name == "codes":
         code_root = entry_path.parents[1]
         source_info = verify_snapshot(code_root, entry_path.relative_to(code_root).as_posix())
         expected_identity = source_info.get("input_identity")
@@ -341,25 +469,23 @@ def run_generation(config, *, entry_path):
     for split in config["splits"]:
         effective = resolve_split(config, split)
         arrays[split] = {"array_id": effective["array_id"], "microphone_positions_m": get_array_positions(effective)}
-    root = Path(config["save_root"]).expanduser().resolve()
-    if root.is_relative_to(Path(config["noise_root"]).resolve()):
+    root = Path(config["save_root"])
+    if root.resolve().is_relative_to(Path(config["noise_root"]).resolve()):
         raise ValueError("输出目录不能位于递归扫描的原始噪声库内")
     root.mkdir(parents=True, exist_ok=False)
-    final_args = {key: copy.deepcopy(value) for key, value in config.items() if key != "scenario"}
     information = {
-        "schema_version": 3, "random_rule_version": RANDOM_RULE_VERSION,
+        "schema_version": 4, "random_rule_version": RANDOM_RULE_VERSION,
         "status": "preparing", "started_utc": datetime.now(timezone.utc).isoformat(),
-        "args": final_args, "scenario": config["scenario"], "arrays": arrays,
-        "audio_rule": "word_safe_enrollment_v1" if config["annotated"] else "split_sample_audio_stream_v2",
+        "args": copy.deepcopy(config), "dimension": config["dimension"], "arrays": arrays,
+        "audio_rule": "word_safe_enrollment_v1",
         "completed_counts": {},
         "angle_convention": {"azimuth_deg": "[0,360), +Y=0, +X=90", "elevation_deg": "[-90,90], +Z positive"},
         "level_rule": "mixture_mic0_rms_then_joint_peak_limit",
-    }
-    if config["annotated"]:
-        information["annotation_timebase"] = {
+        "annotation_timebase": {
             "unit": "sample", "interval": "[start_sample,end_sample)", "enrollment": "enrollment_wav",
             "dry": "exact_mic0_delay", "early_reb": "nominal_mic0_first_significant_arrival",
-        }
+        },
+    }
     info_path = root / "generation_info.json"
     process = None
     try:

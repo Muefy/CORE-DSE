@@ -63,7 +63,7 @@ def _safe_speaker_id(speaker_id):
         raise ValueError(f"说话人 ID 不能用于注册文件名：{speaker_id!r}")
 
 
-def build_enrollment_pool(speech_index, alignment, config, segment_record):
+def build_enrollment_pool(speech_index, alignment, config, segment_record, *, progress=None):
     """为每位说话人预制独立注册，保留可拼接的混合候选和筛查统计。"""
     split, sample_rate = config["split"], config["sample_rate"]
     enrollment_frames = round(config["enrollment_duration"] * sample_rate)
@@ -73,7 +73,9 @@ def build_enrollment_pool(speech_index, alignment, config, segment_record):
     entries, mix_files, ids_by_speaker, problems = [], {}, {}, []
     mix_file_count = 0
     safe_speaker_ids = set()
-    for speaker_id in speech_index["speaker_ids"]:
+    for scanned, speaker_id in enumerate(speech_index["speaker_ids"]):
+        if progress is not None:
+            progress(scanned)
         _safe_speaker_id(speaker_id)
         if speaker_id.casefold() in safe_speaker_ids:
             raise ValueError(f"说话人 ID 在大小写不敏感的注册目录冲突：{speaker_id!r}")
@@ -124,6 +126,8 @@ def build_enrollment_pool(speech_index, alignment, config, segment_record):
                 "num_samples": enrollment_frames, "sample_rate": sample_rate, "transcript": _transcript(words),
                 "words": words, "segments": [segment_record(record, start, end - start)], "channel": 0,
             })
+    if progress is not None:
+        progress(len(speech_index["speaker_ids"]))
     if problems:
         raise ValueError(f"{split} 词级与注册预检失败，涉及 {len(problems)} 名说话人："
                          + "；".join(problems[:10])

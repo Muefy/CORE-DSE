@@ -43,8 +43,10 @@ def _relative_path(row):
     return value
 
 
-def scan_alignment_index(path, audio_records, sample_rate, split):
+def scan_alignment_index(path, audio_records, sample_rate, split, *, progress=None):
     """逐行校验对齐清单，仅给有效的音频记录附加字节偏移。"""
+    if progress is not None:
+        progress(0)
     path = Path(path).resolve()
     stat = path.stat()
     records = {record["relative_path"]: record for record in audio_records}
@@ -71,6 +73,8 @@ def scan_alignment_index(path, audio_records, sample_rate, split):
             if not raw:
                 break
             line_number += 1
+            if progress is not None:
+                progress(line_number - 1)
             digest.update(raw)
             try:
                 row = json.loads(raw)

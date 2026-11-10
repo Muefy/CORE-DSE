@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -96,41 +97,55 @@ def format_doas(directions):
     return "[" + ",".join(pairs) + "]"
 
 
-def signal_statistics(signal):
-    """计算真实有效音频的峰值及 RMS，不用稳定项掩盖静音。"""
-    signal = np.asarray(signal, dtype=np.float64)
+def _validate_signal(signal):
+    """拒绝空、非有限或全零波形，避免写出后由量化掩盖无效值。"""
     if signal.size == 0 or not np.isfinite(signal).all():
         raise ValueError("音频为空或含非有限数值")
-    power = float(np.mean(signal * signal))
-    if power <= 0:
+    if not signal.any():
         raise ValueError("有效音频全静音")
-    return {"peak": float(np.max(np.abs(signal))), "rms_dbfs": float(10 * np.log10(power))}
 
 
-def _write_wave(path, audio, config):
+def _write_wave(path, audio, config, *, timings=None, quantization_snr=True):
     """先写独占临时 WAV，回读校验后发布，返回量化诊断信息。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         raise FileExistsError(f"拒绝覆盖已有音频：{path}")
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
+        started = time.perf_counter()
         sf.write(str(temporary), audio, int(config["sample_rate"]), subtype=config["wav_subtype"], format="WAV")
+        if timings is not None:
+            timings["wav_write"] += time.perf_counter() - started
+        started = time.perf_counter()
         decoded, sample_rate = sf.read(str(temporary), dtype="float64", always_2d=True)
-        expected = np.asarray(audio, dtype=np.float64)
-        expected = expected[:, None] if expected.ndim == 1 else expected
-        if sample_rate != config["sample_rate"] or decoded.shape != expected.shape:
+        shape = (audio.shape[0], 1) if audio.ndim == 1 else audio.shape
+        if sample_rate != config["sample_rate"] or decoded.shape != shape:
             raise ValueError(f"写入回读后的采样率或形状不一致：{path}")
-        stats = signal_statistics(decoded)
-        # 多通道混合统计与 RMS 电平基准统一使用第0麦克风。
-        stats["rms_dbfs"] = signal_statistics(decoded[:, 0])["rms_dbfs"]
-        error_power = float(np.mean((decoded - expected) ** 2))
-        original_power = float(np.mean(expected * expected))
-        stats["quantization_snr_db"] = None if error_power == 0 else float(10 * np.log10(original_power / error_power))
+        if not np.isfinite(decoded).all():
+            raise ValueError(f"写入回读后的音频含非有限数值：{path}")
+        # RMS 使用 Mic 0，峰值覆盖全部通道。
+        reference = decoded[:, 0]
+        power = float(np.mean(reference * reference))
+        if power <= 0:
+            raise ValueError(f"写入回读后的 Mic 0 全静音：{path}")
+        stats = {"peak": float(np.max(np.abs(decoded))), "rms_dbfs": float(10 * np.log10(power))}
+        if quantization_snr:
+            expected = np.asarray(audio, dtype=np.float64).reshape(shape)
+            error_power = float(np.mean((decoded - expected) ** 2))
+            original_power = float(np.mean(expected * expected))
+            stats["quantization_snr_db"] = (
+                None if error_power == 0 else float(10 * np.log10(original_power / error_power))
+            )
         quantization_step = {"PCM_16": 2.0 ** -15, "PCM_24": 2.0 ** -23, "PCM_32": 2.0 ** -31}.get(config["wav_subtype"], 0.0)
         tolerance = max(quantization_step, 4 * np.finfo(np.float32).eps)
         if stats["peak"] > float(config["peak_limit"]) + tolerance:
             raise ValueError(f"写入音频超过共同峰值上限：{path}")
+        if timings is not None:
+            timings["wav_readback"] += time.perf_counter() - started
+        started = time.perf_counter()
         os.replace(temporary, path)
+        if timings is not None:
+            timings["wav_write"] += time.perf_counter() - started
         return stats
     finally:
         temporary.unlink(missing_ok=True)
@@ -147,18 +162,20 @@ def write_enrollment_sample(split_root, record, audio, config):
               "transcript", "words")
     row = {key: record[key] for key in fields}
     frames, rate = row["num_samples"], row["sample_rate"]
-    if (np.asarray(audio).shape != (frames,) or rate != config["sample_rate"]
+    audio = np.asarray(audio)
+    if (audio.shape != (frames,) or rate != config["sample_rate"]
             or frames != round(rate * config["enrollment_duration"])):
         raise ValueError(f"注册语音采样率或长度不符：{enrollment_id}")
+    _validate_signal(audio)
     validate_words(row["words"], row["transcript"], frames, enrollment_id)
     relative = f"enrollment/{speaker_id}/{enrollment_id}.wav"
     # 注册波形保留原始电平，混合与目标的共同限峰系数与其独立。
-    _write_wave(Path(split_root) / relative, audio, {**config, "peak_limit": 1.0})
+    _write_wave(Path(split_root) / relative, audio, {**config, "peak_limit": 1.0}, quantization_snr=False)
     row["enrollment_path"] = relative
     return row
 
 
-def write_audio_sample(root, split, sample_id, mixture, targets, directions, config):
+def write_audio_sample(root, split, sample_id, mixture, targets, directions, config, *, timings=None):
     """写出一条混合和所选参考类型，返回主清单、统计与各类路径。"""
     sample_id = str(sample_id)
     if not sample_id or Path(sample_id).name != sample_id or any(char in sample_id for char in ("/", "\\", ":")):
@@ -168,21 +185,21 @@ def write_audio_sample(root, split, sample_id, mixture, targets, directions, con
     if mixture.ndim != 2 or set(targets) != set(kinds) or not len(directions):
         raise ValueError("混合形状、参考类型或 DOA 数量不符")
     targets = {kind: np.asarray(targets[kind]) for kind in kinds}
-    signal_statistics(mixture)
+    _validate_signal(mixture)
     for kind, waveforms in targets.items():
         if waveforms.shape != (len(directions), mixture.shape[1]):
             raise ValueError(f"{kind} 参考的数量或长度与混合及 DOA 不符")
         for target in waveforms:
-            signal_statistics(target)
+            _validate_signal(target)
     split_root = Path(root) / split
     mixture_relative = f"mixture/{sample_id}.wav"
-    mixture_stats = _write_wave(split_root / mixture_relative, mixture.T, config)
+    mixture_stats = _write_wave(split_root / mixture_relative, mixture.T, config, timings=timings)
     target_paths, target_stats = {}, {}
     for kind, waveforms in targets.items():
         target_paths[kind], target_stats[kind] = [], []
         for index, target in enumerate(waveforms):
             relative = f"targets/{kind}/speaker_{index:02d}/{sample_id}.wav"
-            target_stats[kind].append(_write_wave(split_root / relative, target, config))
+            target_stats[kind].append(_write_wave(split_root / relative, target, config, timings=timings))
             target_paths[kind].append(relative)
     row = {
         "sample_id": sample_id, "mixture_path": mixture_relative,
@@ -192,22 +209,34 @@ def write_audio_sample(root, split, sample_id, mixture, targets, directions, con
     return row, {"mixture": mixture_stats, "targets": target_stats}, target_paths
 
 
-def publish_manifest(root, split, rows, expected_count):
-    """检查编号及配对文件后按编号排序，发布完整 split 的六列 CSV。"""
-    if len(rows) != expected_count or len({row["sample_id"] for row in rows}) != expected_count:
-        raise ValueError(f"{split} 完成数量或样本编号不一致")
+@contextmanager
+def write_split_manifest(root, split, expected_count):
+    """顺序核验并写入每条 CSV，达到预期条数后原子发布。"""
     split_root = Path(root) / split
-    for row in rows:
-        for relative in [row["mixture_path"], *json.loads(row["target_paths"])]:
-            if not (split_root / relative).is_file():
-                raise FileNotFoundError(f"清单中的音频未完成：{relative}")
     path = split_root / f"{split}.csv"
     temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS)
-        writer.writeheader()
-        writer.writerows(sorted(rows, key=lambda row: int(row["sample_id"])))
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
-    return path
+    written = 0
+    try:
+        with temporary.open("x", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=CSV_FIELDS)
+            writer.writeheader()
+
+            def append_row(row, target_paths_by_type):
+                """检查编号及所有目标文件，再写入主清单。"""
+                nonlocal written
+                if int(row["sample_id"]) != written + 1 or written >= expected_count:
+                    raise ValueError(f"{split} 样本编号不连续：{row['sample_id']}")
+                for relative in [row["mixture_path"], *(path for paths in target_paths_by_type.values() for path in paths)]:
+                    if not (split_root / relative).is_file():
+                        raise FileNotFoundError(f"清单中的音频未完成：{split}/{relative}")
+                writer.writerow(row)
+                written += 1
+
+            yield append_row
+            if written != expected_count:
+                raise ValueError(f"{split} 完成数量不一致：{written}/{expected_count}")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)

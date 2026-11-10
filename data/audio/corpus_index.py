@@ -73,8 +73,11 @@ def _resolve_utterance(root, origin_path, subset):
     return path
 
 
-def _build_speech_index(config, split, cache):
+def _build_speech_index(config, split, cache, report):
     """建立选中划分的说话人索引，任何无效行均明确失败。"""
+    label = f"{split} 语音索引"
+    scanned = 0
+    report(label, scanned)
     root = Path(config["librispeech_root"]).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"LibriSpeech 根目录不存在：{root}")
@@ -111,14 +114,15 @@ def _build_speech_index(config, split, cache):
                         raise ValueError(f"同一音频重复出现或关联多个说话人：{path}，已有说话人 {known_paths[key]!r}")
                     record = _audio_record(path, root, config["sample_rate"], cache)
                     parts = Path(record["relative_path"]).parts
-                    if config["annotated"] and (len(parts) != 4 or parts[1] != speaker_id
-                                                or not path.stem.startswith(f"{speaker_id}-{parts[2]}-")):
+                    if len(parts) != 4 or parts[1] != speaker_id or not path.stem.startswith(f"{speaker_id}-{parts[2]}-"):
                         raise ValueError(f"说话人或原始语句 ID 与 LibriSpeech 路径不符：{path}")
                     record.update({"speaker_id": speaker_id, "subset": subset})
                     files.setdefault(speaker_id, []).append(record)
                     known_paths[key] = speaker_id
                 except (ValueError, FileNotFoundError) as error:
                     raise type(error)(f"{csv_path} 第 {line} 行：{error}") from error
+                scanned += 1
+                report(label, scanned)
         if row_count == 0:
             raise ValueError(f"CSV 中没有语音记录：{csv_path}")
         csv_records.append({"path": str(csv_path), "sha256": hashlib.sha256(csv_bytes).hexdigest(), "rows": row_count})
@@ -138,22 +142,32 @@ def _record_identity(record):
     return {key: record[key] for key in ("relative_path", "frames", "sample_rate", "channels", "size_bytes", "mtime_ns")}
 
 
-def _partition_noise(config, cache):
+def _partition_noise(config, cache, report):
     """用固定全库建立三个互斥噪声池，不受本次生成划分和样本数影响。"""
+    label = "噪声文件扫描"
+    report(label, 0)
     root = Path(config["noise_root"]).resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"噪声根目录不存在：{root}")
-    candidates = sorted((path for path in root.rglob("*") if path.is_file() and path.suffix.lower() == ".wav"), key=lambda path: path.relative_to(root).as_posix())
+    candidates = []
+    for path in root.rglob("*"):
+        if path.suffix.lower() == ".wav" and path.is_file():
+            candidates.append(path)
+            report(label, len(candidates))
+    candidates.sort(key=lambda path: path.relative_to(root).as_posix())
     if not candidates:
         raise ValueError(f"噪声根目录中没有 WAV 文件：{root}")
     records = []
     known = set()
+    label = "噪声音频头校验"
+    report(label, 0, len(candidates))
     for path in candidates:
         key = _path_key(path)
         if key in known:
             raise ValueError(f"噪声库包含重复文件路径或链接别名：{path}")
         known.add(key)
         records.append(_audio_record(path, root, config["sample_rate"], cache))
+        report(label, len(records), len(candidates))
     ratios = config["noise_split_ratios"]
     positive = [index for index, ratio in enumerate(ratios) if ratio > 0.0]
     if len(records) < len(positive):
@@ -187,7 +201,7 @@ def _partition_noise(config, cache):
     return pools, identity
 
 
-def prepare_indexes(config):
+def prepare_indexes(config, *, progress=None):
     """只准备选中的语音划分，并校验文件、说话人及噪声划分身份。"""
     cache = {}
     speech = {}
@@ -195,9 +209,15 @@ def prepare_indexes(config):
     file_owners = {}
     speech_identity = {}
     enrollment = {}
+
+    def report(label, scanned, total=None):
+        """把扫描进度交给启动器，无终端调用时直接返回。"""
+        if progress is not None:
+            progress(label, scanned, total)
+
     for split in config["splits"]:
         effective = resolve_split(config, split)
-        index = _build_speech_index(effective, split, cache)
+        index = _build_speech_index(effective, split, cache, report)
         for speaker_id in index["speaker_ids"]:
             if speaker_id in speaker_owners:
                 raise ValueError(f"说话人 {speaker_id!r} 同时出现在 {speaker_owners[speaker_id]} 和 {split}")
@@ -212,45 +232,46 @@ def prepare_indexes(config):
             "root": index["root"], "csvs": index["csvs"], "speaker_count": len(index["speaker_ids"]),
             "file_count": len(ordered), "index_sha256": _json_sha256(ordered),
         }
-        if effective.get("annotated", False):
-            all_records = [record for records in index["files"].values() for record in records]
-            alignment = scan_alignment_index(
-                effective["alignment_indexes"][split], all_records, effective["sample_rate"], split,
+        all_records = [record for records in index["files"].values() for record in records]
+        alignment = scan_alignment_index(
+            effective["alignment_indexes"][split], all_records, effective["sample_rate"], split,
+            progress=lambda count: report(f"{split} 词级对齐索引", count),
+        )
+        try:
+            mix_files, ids_by_speaker, entries, mix_file_count = build_enrollment_pool(
+                index, alignment, effective, _segment,
+                progress=lambda count: report(f"{split} 注册池预检", count, len(index["speaker_ids"])),
             )
-            try:
-                mix_files, ids_by_speaker, entries, mix_file_count = build_enrollment_pool(
-                    index, alignment, effective, _segment,
-                )
-            except ValueError as error:
-                raise ValueError(f"{error}；{split} 对齐预检统计：{alignment['statuses']}，"
-                                 f"异常示例：{alignment['unusable_examples']}") from error
-            index["files"] = mix_files
-            index["alignment"] = alignment
-            index["enrollment_ids"] = ids_by_speaker
-            enrollment[split] = entries
-            speech_identity[split].update({
-                "alignment": alignment,
-                "mix_file_count": mix_file_count,
-                "mix_index_sha256": _json_sha256([
-                    {"speaker_id": speaker_id, **_record_identity(record)}
-                    for speaker_id, records in mix_files.items() for record in records
-                ]),
-                "enrollment_file_count": len(entries),
-                "enrollment_index_sha256": _json_sha256([
-                    {**{key: entry[key] for key in ("speaker_id", "enrollment_id", "utterance_id",
-                                                    "start_sample", "num_samples", "words")},
-                     "relative_path": entry["segments"][0]["relative_path"]}
-                    for entry in entries
-                ]),
-            })
+        except ValueError as error:
+            raise ValueError(f"{error}；{split} 对齐预检统计：{alignment['statuses']}，"
+                             f"异常示例：{alignment['unusable_examples']}") from error
+        index["files"] = mix_files
+        index["alignment"] = alignment
+        index["enrollment_ids"] = ids_by_speaker
+        enrollment[split] = entries
+        speech_identity[split].update({
+            "alignment": alignment,
+            "mix_file_count": mix_file_count,
+            "mix_index_sha256": _json_sha256([
+                {"speaker_id": speaker_id, **_record_identity(record)}
+                for speaker_id, records in mix_files.items() for record in records
+            ]),
+            "enrollment_file_count": len(entries),
+            "enrollment_index_sha256": _json_sha256([
+                {**{key: entry[key] for key in ("speaker_id", "enrollment_id", "utterance_id",
+                                                "start_sample", "num_samples", "words")},
+                 "relative_path": entry["segments"][0]["relative_path"]}
+                for entry in entries
+            ]),
+        })
         speech[split] = index
-    noise, noise_identity = _partition_noise(config, cache)
+    noise, noise_identity = _partition_noise(config, cache, report)
     for pool in noise.values():
         for record in pool:
             if _path_key(record["path"]) in file_owners:
                 raise ValueError(f"同一文件不能同时作为语音和噪声：{record['path']}")
-    result = {
-        "speech": speech, "noise": noise,
+    return {
+        "speech": speech, "noise": noise, "enrollment": enrollment,
         "identity": {
             "version": 1, "random_rule_version": RANDOM_RULE_VERSION,
             "speech": speech_identity, "noise": noise_identity,
@@ -258,6 +279,3 @@ def prepare_indexes(config):
             "speech_disjointness_checked_splits": list(config["splits"]),
         },
     }
-    if enrollment:
-        result["enrollment"] = enrollment
-    return result

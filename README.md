@@ -166,27 +166,19 @@ SoundCompass注意力内部沿用BF16，是通用FP32规则的明确例外，实
 
 ## 离线数据合成
 
-| 入口（位于 `data/`） | 默认阵列与人数 | train / valid / test 条数 | 时长（秒） |
-|---|---|---:|---:|
-| `generate_normal.py` | A，固定 2 人 | 60000 / 1000 / 1000 | 10 / 10 / 10 |
-| `generate_hard.py` | A，均匀 1～4 人 | 60000 / 1000 / 1000 | 10 / 10 / 10 |
-| `generate_harder.py` | B，1～5 人，概率 5/25/25/25/20% | 100000 / 1000 / 1000 | 10 / 10 / 10 |
-| `generate_2D.py` | A，固定 2 人 | 100000 / 1000 / 1000 | 4 / 4 / 10 |
-| `generate_3D.py` | B，1～5 人，概率 5/25/25/25/20% | 100000 / 1000 / 1000 | 4 / 4 / 10 |
+在 VS Code 直接运行 `data/generate.py`。脚本顶部的 `args` 指向 `configs/data/cfg_synthesis.yaml`，也可用 `main(config_path=...)` 指定另一份 YAML。模板用于框架验收，默认 3D、阵列 B、16 kHz、种子 0。训练、验证和测试分别为 100,000、1,000 和 1,000 条，时长为 4、4 和 10 秒。
 
-原三个场景入口通过脚本顶部 `args` 配置，发布音频和 DOA。通用二维和三维分别读取 `configs/data/cfg_synthesis_2D.yaml`、`configs/data/cfg_synthesis_3D.yaml`，另为三个划分生成注册语音和逐词文本。修改对应配置后可在 VS Code 直接运行。默认采样率 16 kHz，根种子为 0。
+`scene.dimension` 选择 `2D` 或 `3D`。`array.array_id` 选择 A（六麦圆阵）、B（八麦矩形阵）或 `custom`（在 `microphone_positions_m` 提供三维坐标）。预设坐标和通道顺序定义在 `data/scene/array_presets.py`。维度和阵列对整个数据集生效。`paths.save_root` 填写输出基路径，程序自动追加后缀，例如 `S1` 配合三维和阵列 A 生成 `S1_3D_A`。
 
-`array_id` 选择 A（六麦圆阵）、B（八麦矩形阵）或 `custom`（在 `microphone_positions_m` 提供各麦克风的三维坐标）。预设坐标和通道顺序定义在 `data/scene/array_presets.py`。
+YAML 前半部分是公共参数，末尾的 `train`、`valid`、`test` 分别设置语音索引、对齐索引、样本数、时长和混音电平。各划分也可覆盖人数、房间尺寸、RT60 和参考类型等参数。固定五人等专项测试可复制模板，设 `dataset.splits: [test]`，在 `test.scene` 中设 `speaker_count: 5` 和 `speaker_probabilities: null`，并指定独立输出基路径。
 
-通用 YAML 前半部分填写公共参数，末尾的 `train`、`valid`、`test` 各自填写 `paths.speech_csvs`、`paths.alignment_index`、`dataset.sample_count`、`dataset.duration` 和混音电平。需要单独调整阵列、人数或房型时，在相应划分内按公共区相同的分组覆盖。仅生成测试集时设 `dataset.splits: [test]`，保留 `test` 节即可。相同测试配置下，独立生成与同时生成三划分使用相同的测试素材、注册配对和随机流。
-
-原三个场景共用同一原始语音抽样规则，两个通用入口共用完整词抽样规则。相同来源参数、划分、编号及种子对应相同素材，场景重试沿用语音和注册计划。通用入口改变时长时按完整词重新处理末段。噪声按完整文件池固定 80/10/10 互斥划分，短噪声从固定起点循环并记录接缝。
+相同测试配置下，独立生成与同时生成三个划分的测试结果使用相同的素材、注册配对和随机流。相同场景、维度和种子下，阵列 A/B 的同编号样本共用房间、阵列中心、声源位置和请求电平，各自使用实际麦克风坐标渲染。噪声按完整文件默认以 80/10/10 互斥划分，短噪声从固定起点循环并记录接缝。
 
 先相对第0说话人在Mic0的完整混响设置逐人SIR和外部噪声SNR，再共同调整mixture/全部targets的RMS，最后共同保护全部通道及targets峰值。训练期望RMS在−35～−15dBFS连续均匀，验证/测试−25dBFS，峰值上限0.9。保护后实际RMS允许更低；不使用旧随机峰值或distance_aware。PCM16默认并回读检查。
 
-Normal 和通用二维采用同高场景。Hard 的说话人俯仰在 ±45° 范围内抽取，点噪声方向覆盖全空间。Harder 和通用三维使用全球面与分类型房间。场景元数据记录 RT60 请求值。
+两种维度均在三维矩形房间内渲染。二维将说话人、点噪声和阵列中心放在同一水平面。三维按球面面积采样配置范围内的俯仰方向。房间按 `room_dimensions` 的长、宽、高范围取样，等值上下限表示固定尺寸。`acoustics.rir_mode` 显式选择 `ism` 或 `hybrid`。元数据中的 `rt60_requested_s` 是设定值。
 
-`target_type` 支持 `dry`、`early_reb` 和 `both`，默认 `both`。两类参考分别保存到 `targets/dry/speaker_00/` 和 `targets/early_reb/speaker_00/` 等目录。dry 是保留对应到达时延与混音增益的干声。early_reb 是 Mic 0 的早期混响参考，默认窗口 50 ms。Normal 和 Hard 从共同起点截窗，Harder 从各说话人首个显著到达处截窗。混合和所有写出的参考共用限峰系数。主 CSV 在 `both` 模式指向 `early_reb`，单类型模式指向所选类型。
+`target_type` 支持 `dry`、`early_reb` 和 `both`，默认 `both`。参考分别保存到 `targets/dry/speaker_00/` 和 `targets/early_reb/speaker_00/` 等目录。`dry` 按 Mic 0 的首个显著到达点对齐，`early_reb` 从同一位置取窗，默认窗口为 50 ms。混合和所有参考共用限峰系数。主 CSV 在 `both` 模式指向 `early_reb`，单类型模式指向所选类型。
 
 ### 通用数据的注册语音和转写
 
@@ -204,13 +196,15 @@ Normal 和通用二维采用同高场景。Hard 的说话人俯仰在 ±45° 范
 
 输出根只允许新建，内有 `generation_info.json`、`synthesis_metadata.jsonl`、`codes` 及选中划分。各划分保存对应的六列 CSV、`mixture/` 和已生成类型的 `targets/`。目录 `speaker_00` 等表示样本内的说话人顺序。元数据记录各类参考路径、全局参数、素材身份、源码校验及逐样本场景、片段、增益和回读质量。只有完整划分才发布最终 CSV。
 
-实际合成先冻结入口、源码和展开配置，再从 `codes` 启动。直接运行冻结的 `reproduce.py` 会输出到原目录同级 `<原名>_reproduced`，同名目录拒绝覆盖。通用快照使用经校验的 `codes/config.yaml`，在外部调用 `reproduce.main(output_root=...)` 可另指定新输出目录。复现依赖相同外部音频、索引和声学后端。配置、阵列和素材身份记录在 `generation_info.json` 中。
+实际合成先冻结入口、源码和展开配置，再从 `codes` 启动。直接运行 `reproduce.py` 会在原目录旁生成 `<基名>_reproduced_<维度>_<阵列>`，同名目录拒绝覆盖。可通过 `reproduce.main(output_root=...)` 指定新的输出基路径。复现使用经校验的 `codes/config.yaml`，并检查外部音频及索引的身份。
+
+合成依次显示索引、各划分注册池和样本进度。样本数在 WAV 写入并回读通过后增加，清单数按样本编号推进。交互终端动态刷新，重定向时输出周期日志。`generation_info.json` 汇总各阶段耗时和吞吐。可用 `runtime.num_workers` 和 `runtime.threads_per_worker` 调整并发，默认每个 worker 使用一个数值线程。
 
 ## 验收环境
 
 优先项目虚拟环境，否则Conda_AALab。验收代码和数据放在项目外，不保留测试文件或pyc。
 
-通用合成在 Windows、Conda_AALab 和 pyroomacoustics 0.8.6 完成小规模验收，覆盖三种参考输出模式、A/B 与自定义阵列、1/2 个 worker、独立测试集及脱离原工程的快照复现。MFA 3.4.3 的短程实测使用 LibriSpeech 验证集的一位说话人，共 18 条录音全部取得对齐，12 条具有满足词边界的 5 秒注册窗口。预留其中 3 条后完成两条实际混合。本统计仅覆盖该短程样本。
+统一合成在 Windows、Conda_AALab 和 Pyroomacoustics 0.8.6 完成小规模验收，覆盖 A/B 配对、二维和三维摆位、两种声学后端、独立测试集、多 worker 和脱离工程的冻结复现。此前的 MFA 3.4.3 短程实测使用 LibriSpeech 验证集的一位说话人，共 18 条录音取得对齐，12 条具有满足词边界的 5 秒注册窗口。预留其中 3 条后完成两条实际混合。
 
 本次Probe迁移在Windows、Conda_AALab、PyTorch 2.8.0+cu129和单张RTX 4080 Laptop上验收。普通JNF、JNF v1 Probe、JNF v5 Probe及八麦SpatialNet K6完成短程真实训练与自动评估；Probe实验均使用独立的两阶段进程。最终源码另跑一遍SpatialNet关键链路。每组23项指标中21项成功，SIR/SAR因单目标提取不适用而跳过。短程结果仅用于接口验收，不代表模型性能。
 
@@ -221,7 +215,5 @@ Normal 和通用二维采用同高场景。Hard 的说话人俯仰在 ±45° 范
 此前框架基线还完成了JNF二维与八麦SpatialNet三维两轮训练、验证和终轮恢复，以及CPU三轮Dropout与随机裁剪的逐值恢复对照。模型、Adam、调度器和各轮loss与不中断结果一致。
 
 新旧数据读取、1～5目标PIT、NOLA与短输入边界、HybridLoss数值/梯度、CSV/TensorBoard统计、冻结源码篡改和新增Python文件拒绝均通过。推理及自动评估验证了资源失败后连续复评、只复用原始预测、补标签及交换参考后的重新匹配。
-
-PRA 0.8.6小规模合成覆盖三场景、6/8麦、自定义阵列、early/dry、点/弥散噪声及hybrid后端，验证only-test、共有说话人/时长前缀和同环境1/2 worker输出一致。未启动正式规模合成或长训练。
 
 本机双进程Gloo原生报错 `makeDeviceForHostname(): unsupported gloo device`，DDP端到端及多卡GPU未验证通过。Mamba/FlashAttention未安装，SoundCompass仅完成明确依赖失败、官方结构及参数接口检查，未验证官方扩展实际前向和反向。不同平台或后端不承诺逐位一致。

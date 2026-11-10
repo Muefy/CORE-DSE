@@ -1,8 +1,10 @@
-"""按场景策略生成房间脉冲响应，隔离PRA随机流并记录有效声学参数。"""
+"""统一渲染矩形房间脉冲响应，保留多通道相对时延与声学参数。"""
 
 import math
 
 import numpy as np
+
+from data.scene.array_geometry import minimum_rt60
 
 
 class AcousticSamplingError(RuntimeError):
@@ -17,10 +19,11 @@ def first_significant_index(response, relative_threshold=1e-4):
     threshold = float(relative_threshold)
     if not 0 < threshold <= 1:
         raise ValueError("significant_threshold必须处于(0,1]")
-    peak = float(np.max(np.abs(response)))
+    magnitudes = np.abs(response)
+    peak = float(np.max(magnitudes))
     if peak <= 0:
         raise AcousticSamplingError("RIR全为零，无法确定显著到达点")
-    return int(np.flatnonzero(np.abs(response) >= peak * threshold)[0])
+    return int(np.argmax(magnitudes >= peak * threshold))
 
 
 def _backend_seed(rng):
@@ -61,9 +64,6 @@ def _check_scene(scene, config):
         raise ValueError("声速与请求RT60必须为有限正数")
     if isinstance(fs, bool) or int(fs) != fs or fs <= 0:
         raise ValueError("sample_rate必须为正整数")
-    scenario = config["scenario"]
-    if scenario not in ("normal", "hard", "harder"):
-        raise ValueError(f"未知场景策略：{scenario}")
     return dimensions, microphones, emitters, speed, rt60, int(fs)
 
 
@@ -72,7 +72,6 @@ def render_rir(scene, config, rng):
     import pyroomacoustics as pra
 
     dimensions, microphones, emitters, speed, rt60, fs = _check_scene(scene, config)
-    harder = config["scenario"] == "harder"
     mode = scene["rir_mode"]
     if mode not in ("ism", "hybrid"):
         raise ValueError(f"未知房间脉冲响应渲染方式：{mode!r}")
@@ -81,9 +80,7 @@ def render_rir(scene, config, rng):
         order = config["hybrid_max_order"]
         if isinstance(order, bool) or int(order) != order or order < 0:
             raise ValueError("hybrid_max_order必须为非负整数")
-    surface = 2.0 * (dimensions[0] * dimensions[1] + dimensions[0] * dimensions[2]
-                     + dimensions[1] * dimensions[2])
-    predicted_absorption = 24.0 * math.log(10.0) * np.prod(dimensions) / (speed * surface * rt60)
+    predicted_absorption = minimum_rt60(dimensions, speed) / rt60
     if not 0 < predicted_absorption <= 1:
         raise AcousticSamplingError("当前场景请求的RT60不能得到有效能量吸声系数")
     absorption, sabine_order = pra.inverse_sabine(rt60, dimensions.tolist(), c=speed)
@@ -115,30 +112,27 @@ def render_rir(scene, config, rng):
     channels, emitter_count = len(microphones), len(emitters)
     if len(responses) != channels or any(len(row) != emitter_count for row in responses):
         raise AcousticSamplingError("PRA返回的RIR通道数或声源数不符")
-    lengths = []
-    for row in responses:
-        for response in row:
-            response = np.asarray(response)
-            if (response.ndim != 1 or len(response) <= 8 or not np.isfinite(response).all()
-                    or not np.any(response)):
-                raise AcousticSamplingError("PRA返回空、全零、过短或非有限的RIR")
-            lengths.append(len(response))
-    length = max(lengths) if harder else min(lengths)
+    lengths, arrivals = [], []
+    threshold = config["significant_threshold"]
+    for channel, row in enumerate(responses):
+        for emitter_index, response in enumerate(row):
+            response = np.asarray(response, dtype=np.float32)
+            if response.ndim != 1 or response.size <= 8:
+                raise AcousticSamplingError("PRA返回空、过短或维数错误的RIR")
+            lengths.append(response.size)
+            arrivals.append(first_significant_index(response, threshold))
+            responses[channel][emitter_index] = response
+
+    # 统一裁去最早显著到达之前的前缀，再将各响应尾部补齐到共同长度。
+    start = min(arrivals)
+    length = max(lengths) - start
+    if length <= 8:
+        raise AcousticSamplingError("对齐后的RIR长度不足")
     rir = np.zeros((channels, emitter_count, length), dtype=np.float32)
     for channel, row in enumerate(responses):
         for emitter_index, response in enumerate(row):
-            count = min(length, len(response))
-            rir[channel, emitter_index, :count] = np.asarray(response[:count], dtype=np.float32)
-    if harder:
-        threshold = float(config["significant_threshold"])
-        start = min(first_significant_index(response, threshold) for row in rir for response in row)
-        alignment = "global_first_significant"
-    else:
-        start = int(np.argmax(np.abs(rir), axis=-1).min())
-        alignment = "global_earliest_peak"
-    rir = np.ascontiguousarray(rir[:, :, start:])
-    if rir.shape[-1] <= 8 or not np.isfinite(rir).all() or np.any(~np.any(rir != 0, axis=-1)):
-        raise AcousticSamplingError("裁剪后的RIR过短、全零或包含非有限数值")
+            trimmed = response[start:]
+            rir[channel, emitter_index, :trimmed.size] = trimmed
     distances = np.linalg.norm(microphones[:, None, :] - emitters[None, :, :], axis=-1)
     filter_delay = int(pra.constants.get("frac_delay_length")) // 2
     rt_parameters = {
@@ -151,7 +145,7 @@ def render_rir(scene, config, rng):
         "rir_length_samples": int(rir.shape[-1]),
         "rir_original_min_length_samples": int(min(lengths)),
         "rir_original_max_length_samples": int(max(lengths)),
-        "rir_alignment": alignment,
+        "rir_alignment": "global_first_significant",
         "rir_trim_start_samples": start,
         "energy_absorption": float(absorption),
         "rt60_requested_s": rt60,

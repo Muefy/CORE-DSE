@@ -3,14 +3,11 @@
 import ast
 import hashlib
 import importlib.metadata
-import io
 import inspect
 import json
 import platform
-import pprint
 import shutil
 import sys
-import tokenize
 from pathlib import Path
 
 import yaml
@@ -39,20 +36,14 @@ def verify_snapshot(code_root, expected_entry=None):
     hashes, entry = information.get("code_sha256"), information.get("entry")
     if not isinstance(hashes, dict) or not hashes or not isinstance(entry, str):
         raise ValueError("快照缺少非空完整code_sha256或有效入口")
-    entry_path = Path(entry)
-    yaml_entry = entry_path.name in ("generate_2D.py", "generate_3D.py")
-    if (entry_path.is_absolute() or ".." in entry_path.parts
-            or len(entry_path.parts) != 2 or entry_path.parts[0] != "data"
-            or not (yaml_entry or entry_path.name in ("generate_normal.py", "generate_hard.py", "generate_harder.py"))):
+    if entry != "data/generate.py":
         raise ValueError("快照入口路径不在允许的合成入口范围")
     if expected_entry is not None and entry != str(expected_entry).replace("\\", "/"):
         raise ValueError("实际复现入口与快照记录不一致")
     if any(code_root.rglob("*.pyc")):
         raise ValueError("冻结代码目录包含未校验的 Python 字节码")
     actual = {path.relative_to(code_root).as_posix() for path in code_root.rglob("*.py")}
-    required = actual | {"requirements.txt", "data/__init__.py"}
-    if yaml_entry:
-        required.add("config.yaml")
+    required = actual | {"requirements.txt", "data/__init__.py", "config.yaml"}
     if set(hashes) != required or entry not in hashes or "reproduce.py" not in hashes:
         raise ValueError("快照代码清单不完整或含未登记的Python代码")
     for relative, expected in hashes.items():
@@ -129,46 +120,6 @@ def _local_code_files(entry_path, project_root):
     return sorted(seen)
 
 
-def _parameter_comments(entry_path):
-    """从实际入口提取 args 行内说明，复现脚本保留参数的中文解释。"""
-    code_text = entry_path.read_text(encoding="utf-8-sig")
-    comments = {token.start[0]: token.string for token in tokenize.generate_tokens(io.StringIO(code_text).readline)
-                if token.type == tokenize.COMMENT}
-    descriptions = {}
-    for node in ast.walk(ast.parse(code_text)):
-        if isinstance(node, ast.Dict):
-            for key, value in zip(node.keys, node.values):
-                if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                    description = comments.get(value.lineno) or comments.get(value.end_lineno)
-                    if description:
-                        descriptions[key.value] = description
-    return descriptions
-
-
-def _render_args(values, comments, indentation=0):
-    """以完整 Python 字典写出冻结参数，为每个可配置项保留行内说明。"""
-    lines = ["{"]
-    prefix = " " * (indentation + 4)
-    for key, value in values.items():
-        description = comments.get(key, "# 本次生成的记录参数")
-        if isinstance(value, dict):
-            nested = _render_args(value, comments, indentation + 4).splitlines()
-            lines.append(f"{prefix}{key!r}: {{  {description}")
-            lines.extend(nested[1:-1])
-            lines.append(" " * (indentation + 4) + "},")
-        else:
-            rendered = pprint.pformat(value, width=max(45, 105 - len(prefix) - len(key)), sort_dicts=False)
-            pieces = rendered.splitlines()
-            if len(pieces) == 1:
-                lines.append(f"{prefix}{key!r}: {rendered},  {description}")
-            else:
-                lines.append(f"{prefix}{key!r}: {pieces[0]}  {description}")
-                lines.extend(prefix + line for line in pieces[1:-1])
-                lines.append(prefix + pieces[-1] + ",")
-    lines.append(" " * indentation + "}")
-    return "\n".join(lines)
-
-
 def create_snapshot(root, entry_path, config):
     """复制实际入口和依赖，并冻结有效参数及复现入口。"""
     root, entry_path = Path(root), Path(entry_path).resolve()
@@ -183,41 +134,28 @@ def create_snapshot(root, entry_path, config):
         shutil.copy2(code_file, target)
         hashes[relative.as_posix()] = file_sha256(target)
     module = ".".join(entry_path.relative_to(project_root).with_suffix("").parts)
-    if config.get("annotated"):
-        yaml_path = code_root / "config.yaml"
-        yaml_path.write_text(yaml.safe_dump(json_value(config), allow_unicode=True, sort_keys=False), encoding="utf-8")
-        hashes["config.yaml"] = file_sha256(yaml_path)
-        driver_signature = 'def main(output_root=None):\n'
-        parameter_source = ""
-        launch = (
-            '    destination = output_root if output_root is not None else str(code_root.parent) + "_reproduced"\n'
-            '    return generate(config_path=code_root / "config.yaml", output_root=destination)\n'
-        )
-    else:
-        run_args = {key: value for key, value in config.items() if key != "scenario"}
-        rendered = _render_args(json_value(run_args), _parameter_comments(entry_path))
-        driver_signature = 'def main(run_args=None):\n'
-        parameter_source = f"args = {rendered}  # 本次生成的完整参数。\n\n"
-        launch = (
-            '    effective = copy.deepcopy(args if run_args is None else run_args)\n'
-            '    if run_args is None and not os.environ.get("CORE_DSE_PREPARED_ROOT"):\n'
-            '        effective["save_root"] = str(code_root.parent) + "_reproduced"\n'
-            '    return generate(run_args=effective)\n'
-        )
+    yaml_path = code_root / "config.yaml"
+    yaml_path.write_text(yaml.safe_dump(json_value(config), allow_unicode=True, sort_keys=False), encoding="utf-8")
+    hashes["config.yaml"] = file_sha256(yaml_path)
+    suffix = f"_{config['dimension']}_{config['array_id']}"
     # 校验器只依赖标准库，在导入任何冻结模块前执行；驱动自身也纳入清单。
     driver = (
-        '"""校验冻结代码并复现合成；直接运行输出到原数据集同级的_reproduced新目录。"""\n\n'
-        'import copy\nimport hashlib\nimport json\nimport os\nimport sys\nfrom pathlib import Path\n\n\n'
+        '"""校验冻结代码，并在原数据集旁新建目录复现合成。"""\n\n'
+        'import hashlib\nimport json\nimport sys\nfrom pathlib import Path\n\n\n'
         + inspect.getsource(file_sha256) + '\n\n' + inspect.getsource(verify_snapshot)
         + '\n\n' + inspect.getsource(verify_data_imports)
-        + '\n\n' + parameter_source + driver_signature
-        + '    """先检查完整快照，再使用owned上下文或新目录启动实际合成。"""\n'
+        + '\n\ndef main(output_root=None):\n'
+        + '    """先检查完整快照，再启动实际合成。"""\n'
         + '    code_root = Path(__file__).resolve().parent\n'
         + f'    verify_snapshot(code_root, {entry_path.relative_to(project_root).as_posix()!r})\n'
         + '    verify_data_imports(code_root)\n'
+        + '    sys.dont_write_bytecode = True\n'
         + '    sys.path.insert(0, str(code_root))\n'
         + f'    from {module} import main as generate\n'
-        + launch + '\n\n'
+        + '    if output_root is None:\n'
+        + f'        base = code_root.parent.name.removesuffix({suffix!r})\n'
+        + '        output_root = code_root.parent.with_name(base + "_reproduced")\n'
+        + '    return generate(config_path=code_root / "config.yaml", output_root=output_root)\n\n\n'
         + 'if __name__ == "__main__":\n    main()\n'
     )
     (code_root / "reproduce.py").write_text(driver, encoding="utf-8")
