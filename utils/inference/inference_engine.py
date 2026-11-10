@@ -318,7 +318,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
             saved["outputs"][name] = copy.deepcopy({**config, "datasets": [dataset], "output_names": [name], "prediction_run": None})
         write_yaml(yaml_path, saved)
         with (folder / "run.log").open("a", encoding="utf-8") as log:
-            log.write(f"mode={config['mode']} outputs={config['output_names']}\nexp_info:\n{config['exp_info']}\n")
+            log.write(f"mode={config['mode']} outputs={config['output_names']}\n")
         states[dataset["name"]] = info
 
     def publish(stage=None):

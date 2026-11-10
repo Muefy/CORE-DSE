@@ -26,7 +26,7 @@ def load_visualization_config(experiment, path, task, overrides=None, replace_se
     options = read_inference_options(path, overrides, replace_sections)
     options["experiment_dir"] = str(experiment)
     config = OmegaConf.to_container(options, resolve=True, throw_on_missing=True)
-    fields = {"exp_info", "experiment_dir", "output_names", "sample_ids", "datasets", "runtime", "plots", "style"}
+    fields = {"experiment_dir", "output_names", "sample_ids", "datasets", "runtime", "plots", "style"}
     if set(config) != fields:
         raise ValueError("可视化配置大类不完整或存在未知字段")
     ids = config["sample_ids"]
@@ -55,7 +55,7 @@ def load_visualization_config(experiment, path, task, overrides=None, replace_se
         raise ValueError("mask_percentile 或 comparison_padding_inches 不合法")
     if style["gate_head_index"] is not None and (type(style["gate_head_index"]) is not int or style["gate_head_index"] < 0):
         raise ValueError("gate_head_index 必须为零基整数或 null")
-    proxy = {key: copy.deepcopy(config[key]) for key in ("exp_info", "experiment_dir", "output_names", "datasets", "runtime")}
+    proxy = {key: copy.deepcopy(config[key]) for key in ("experiment_dir", "output_names", "datasets", "runtime")}
     proxy.update(mode="infer", prediction_run=None, checkpoint={"metric": "loss", "rank": 1, "file": None},
         metrics={group: {name: False for name in names} for group, names in METRIC_GROUPS.items()}, resources={"root": None})
     proxy["runtime"]["metric_device"] = "cpu"

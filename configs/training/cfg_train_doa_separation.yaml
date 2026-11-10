@@ -1,6 +1,3 @@
-# 按全部参考方向逐路提取：本文件包含该实验的完整参数。
-# network 为自定义名称，task 由训练入口自动记录。
-
 exp_info: |  # 可自由填写的多行实验描述
   模型：SpatialNet_CORE；任务：doa_separation。
 

@@ -1,9 +1,3 @@
-# 全长推理与独立评估：每个 GPU 一个进程，每卡固定 batch=1。
-# project 入口需填写 experiment_dir；实验 codes 内运行时自动定位当前实验。
-
-exp_info: |  # 本次推理或评估的自由说明
-  全长离线推理与客观指标评估。
-
 experiment_dir: null  # 目标训练实验目录；冻结入口可保持 null
 
 mode: infer_evaluate  # infer、evaluate 或 infer_evaluate

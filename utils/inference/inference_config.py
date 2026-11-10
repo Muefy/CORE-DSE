@@ -68,11 +68,11 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         raise ValueError("推理配置 experiment_dir 与冻结实验目录不一致")
     loaded["experiment_dir"] = str(experiment)
     config = OmegaConf.to_container(loaded, resolve=True, throw_on_missing=True)
-    allowed = {"exp_info", "experiment_dir", "mode", "output_names", "prediction_run", "checkpoint", "datasets", "runtime", "metrics", "resources"}
+    allowed = {"experiment_dir", "mode", "output_names", "prediction_run", "checkpoint", "datasets", "runtime", "metrics", "resources"}
     if set(config) != allowed:
         raise ValueError(f"推理配置大类不符，缺少={sorted(allowed-set(config))}，未知={sorted(set(config)-allowed)}")
-    if not isinstance(config["exp_info"], str) or config["mode"] not in {"infer", "evaluate", "infer_evaluate"}:
-        raise ValueError("exp_info 必须是字符串，mode 必须为 infer、evaluate 或 infer_evaluate")
+    if config["mode"] not in {"infer", "evaluate", "infer_evaluate"}:
+        raise ValueError("mode 必须为 infer、evaluate 或 infer_evaluate")
     outputs = config["output_names"]
     kind = train.get("workflow_kind", "normal")
     available = {"model"}
