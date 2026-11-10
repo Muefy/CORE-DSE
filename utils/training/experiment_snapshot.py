@@ -248,9 +248,10 @@ def _prepare_inference_snapshot(config, code_root, model_class, probe_class=None
     if config["task"] not in entries:
         raise ValueError(f"没有匹配任务的推理入口：{config['task']}")
     entry_name = ("infer_2D_probe.py" if config["task"] == "extraction_2d" else "infer_3D_probe.py") if probe_class is not None else entries[config["task"]]
-    entry_folder = code_root if code_root.name == "codes" else code_root / "scripts" / "inference"
+    frozen_source = code_root.name == "codes"
+    entry_folder = code_root if frozen_source else code_root / "scripts" / "inference"
     entry = entry_folder / entry_name
-    inference_config = code_root / "configs" / "cfg_infer.yaml"
+    inference_config = code_root / ("configs" if frozen_source else "configs/inference") / "cfg_infer.yaml"
     if not entry.is_file() or not inference_config.is_file():
         raise FileNotFoundError(f"项目缺少推理入口或完整推理配置：{entry}，{inference_config}")
     if not model_class.__name__.isidentifier() or model_class.__module__ == "__main__":
@@ -297,10 +298,11 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
     inference_code, inference_packages = _code_dependencies(inference_initial, code_root, {inference_entry: generated_entry})
     visual_entry, visual_config, generated_visual, visual_code = None, None, None, set()
     if probe_class is not None:
-        visual_folder = code_root if code_root.name == "codes" else code_root / "scripts" / "visualization"
+        frozen_source = code_root.name == "codes"
+        visual_folder = code_root if frozen_source else code_root / "scripts" / "visualization"
         visual_name = "visualize_2D_probe.py" if config["task"] == "extraction_2d" else "visualize_3D_probe.py"
         visual_entry = visual_folder / visual_name
-        visual_config = code_root / "configs" / "cfg_visualize_probe.yaml"
+        visual_config = code_root / ("configs" if frozen_source else "configs/visualization") / "cfg_visualize_probe.yaml"
         if not visual_entry.is_file() or not visual_config.is_file():
             raise FileNotFoundError("Probe workflow 必须在启动时冻结共享绘图入口和 YAML")
         generated_visual = _bind_probe_template(visual_entry, model_class, probe_class)

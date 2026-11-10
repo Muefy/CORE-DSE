@@ -7,16 +7,16 @@ import sys
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
+if sys.path[:1] != [str(PROJECT_ROOT)]:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from data_synthesis.output.synthesis_snapshot import verify_entry_snapshot
-from data_synthesis.runtime.synthesis_args import load_synthesis_config
-from data_synthesis.runtime.synthesis_runner import run_generation, run_prepared
-from data_synthesis.scene.scene_harder import sample_scene
+from data.output.synthesis_snapshot import verify_entry_snapshot
+from data.runtime.synthesis_args import load_synthesis_config
+from data.runtime.synthesis_runner import run_generation, run_prepared
+from data.scene.scene_harder import sample_scene
 
 
-DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "cfg_synthesis_3D.yaml"
+DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "data" / "cfg_synthesis_3D.yaml"
 
 
 def main(config_path=None, *, output_root=None):

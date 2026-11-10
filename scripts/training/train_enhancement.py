@@ -28,7 +28,7 @@ from utils.training.training_engine import TrainingEngine
 from utils.training.training_launcher import launch_training, training_process
 
 args = {
-    "config_path": configuration_path(__file__, "configs/cfg_train_enhancement.yaml"),  # 本次实验的完整配置路径。
+    "config_path": configuration_path(__file__, "configs/training/cfg_train_enhancement.yaml"),  # 本次实验的完整配置路径。
 }
 
 

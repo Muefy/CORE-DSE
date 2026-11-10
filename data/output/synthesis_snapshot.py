@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from data_synthesis.output.dataset_writer import json_value
+from data.output.dataset_writer import json_value
 
 
 PACKAGES = ("numpy", "scipy", "soundfile", "pyroomacoustics", "tqdm", "threadpoolctl", "PyYAML")
@@ -42,7 +42,7 @@ def verify_snapshot(code_root, expected_entry=None):
     entry_path = Path(entry)
     yaml_entry = entry_path.name in ("generate_2D.py", "generate_3D.py")
     if (entry_path.is_absolute() or ".." in entry_path.parts
-            or len(entry_path.parts) != 2 or entry_path.parts[0] != "data_synthesis"
+            or len(entry_path.parts) != 2 or entry_path.parts[0] != "data"
             or not (yaml_entry or entry_path.name in ("generate_normal.py", "generate_hard.py", "generate_harder.py"))):
         raise ValueError("快照入口路径不在允许的合成入口范围")
     if expected_entry is not None and entry != str(expected_entry).replace("\\", "/"):
@@ -50,7 +50,7 @@ def verify_snapshot(code_root, expected_entry=None):
     if any(code_root.rglob("*.pyc")):
         raise ValueError("冻结代码目录包含未校验的 Python 字节码")
     actual = {path.relative_to(code_root).as_posix() for path in code_root.rglob("*.py")}
-    required = actual | {"requirements.txt"}
+    required = actual | {"requirements.txt", "data/__init__.py"}
     if yaml_entry:
         required.add("config.yaml")
     if set(hashes) != required or entry not in hashes or "reproduce.py" not in hashes:
@@ -70,16 +70,25 @@ def verify_snapshot(code_root, expected_entry=None):
     return information
 
 
+def verify_data_imports(code_root):
+    """确认已经导入的 data 根包和源码模块均来自冻结代码目录。"""
+    code_root = Path(code_root).resolve()
+    for name, module in list(sys.modules.items()):
+        if name == "data" or name.startswith("data."):
+            filename = getattr(module, "__file__", None)
+            if name != "data" and not filename:
+                continue
+            if not filename or not Path(filename).resolve().is_relative_to(code_root):
+                raise RuntimeError(f"已导入的合成包或模块不来自冻结代码：{name}，请使用独立进程")
+
+
 def verify_entry_snapshot(entry_path):
     """从冻结入口直接调用main时，在准备音频之前复核其所属快照。"""
     entry_path = Path(entry_path).resolve()
     code_root = entry_path.parents[1]
     if code_root.name == "codes":
         verify_snapshot(code_root, entry_path.relative_to(code_root).as_posix())
-        for name, module in list(sys.modules.items()):
-            if name.startswith("data_synthesis.") and getattr(module, "__file__", None):
-                if not Path(module.__file__).resolve().is_relative_to(code_root):
-                    raise RuntimeError("冻结入口所在进程混入其他合成代码，请使用独立进程")
+        verify_data_imports(code_root)
 
 
 def environment_information():
@@ -101,18 +110,19 @@ def environment_information():
 
 def _local_code_files(entry_path, project_root):
     """沿显式本地导入收集依赖，仅冻结实际入口可达的合成模块。"""
-    pending, seen = [Path(entry_path).resolve()], set()
+    package_root = project_root / "data"
+    pending, seen = [Path(entry_path).resolve(), (package_root / "__init__.py").resolve()], set()
     while pending:
         code_file = pending.pop()
         if code_file in seen:
             continue
-        code_file.relative_to(project_root / "data_synthesis")
+        code_file.relative_to(package_root)
         seen.add(code_file)
         tree = ast.parse(code_file.read_text(encoding="utf-8-sig"), filename=str(code_file))
         for node in ast.walk(tree):
             modules = [node.module] if isinstance(node, ast.ImportFrom) else [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
             for module in modules:
-                if module and module.startswith("data_synthesis."):
+                if module and module.startswith("data."):
                     candidate = project_root.joinpath(*module.split(".")).with_suffix(".py")
                     if candidate.is_file():
                         pending.append(candidate)
@@ -199,14 +209,12 @@ def create_snapshot(root, entry_path, config):
         '"""校验冻结代码并复现合成；直接运行输出到原数据集同级的_reproduced新目录。"""\n\n'
         'import copy\nimport hashlib\nimport json\nimport os\nimport sys\nfrom pathlib import Path\n\n\n'
         + inspect.getsource(file_sha256) + '\n\n' + inspect.getsource(verify_snapshot)
+        + '\n\n' + inspect.getsource(verify_data_imports)
         + '\n\n' + parameter_source + driver_signature
         + '    """先检查完整快照，再使用owned上下文或新目录启动实际合成。"""\n'
         + '    code_root = Path(__file__).resolve().parent\n'
         + f'    verify_snapshot(code_root, {entry_path.relative_to(project_root).as_posix()!r})\n'
-        + '    for name, module in list(sys.modules.items()):\n'
-        + '        if name.startswith("data_synthesis.") and getattr(module, "__file__", None):\n'
-        + '            if not Path(module.__file__).resolve().is_relative_to(code_root):\n'
-        + '                raise RuntimeError("当前进程已导入其他合成代码，请在独立进程运行冻结入口")\n'
+        + '    verify_data_imports(code_root)\n'
         + '    sys.path.insert(0, str(code_root))\n'
         + f'    from {module} import main as generate\n'
         + launch + '\n\n'

@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from data_synthesis.scene.array_geometry import (
+from data.scene.array_geometry import (
     SceneSamplingError, build_scene, checked_range, direction_to_unit,
     legal_distance, sample_center, sample_room_parameters,
     spherical_angle_distance, uniform_sphere_direction, validate_scene_inputs,

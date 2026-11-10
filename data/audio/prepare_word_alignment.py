@@ -15,10 +15,10 @@ from pathlib import Path
 import soundfile as sf
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
+if sys.path[:1] != [str(PROJECT_ROOT)]:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from data_synthesis.audio.word_alignment import INDEX_VERSION
+from data.audio.word_alignment import INDEX_VERSION
 
 args = {
     "librispeech_root": "/data/ssd1/wentao.hua/DataSet/LibriSpeech",  # 原始 LibriSpeech 根目录

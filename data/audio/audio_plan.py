@@ -2,8 +2,8 @@
 
 import math
 
-from data_synthesis.audio.aligned_audio import plan_aligned_speech
-from data_synthesis.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
+from data.audio.aligned_audio import plan_aligned_speech
+from data.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
 
 
 def _segment(record, start, frames):

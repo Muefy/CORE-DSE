@@ -8,7 +8,7 @@ from pathlib import Path
 import soundfile as sf
 import yaml
 
-from data_synthesis.scene.array_geometry import ARRAY_IDS, get_array_positions, validate_scene_feasibility
+from data.scene.array_geometry import ARRAY_IDS, get_array_positions, validate_scene_feasibility
 
 
 SPLITS = ("train", "valid", "test")

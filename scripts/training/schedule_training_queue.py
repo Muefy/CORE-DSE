@@ -18,7 +18,7 @@ args = {
         {
             "name": "spatialnet_probe_k6",  # 当前调度目录内稳定且唯一的任务名。
             "entry": "scripts/training/train_3D_probe.py",  # 同一入口可复用完整配置执行其他K深度。
-            "config_path": "configs/cfg_train_3D_probe.yaml",  # SpatialNet两阶段完整配置。
+            "config_path": "configs/training/cfg_train_3D_probe.yaml",  # SpatialNet两阶段完整配置。
             "overrides": {
                 "network": "SpatialNet_CORE_v3_probe_K6",  # 自定义实验名前缀，不参与模型选择。
                 "network_config": {

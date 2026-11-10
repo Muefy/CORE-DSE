@@ -3,8 +3,8 @@
 from bisect import bisect_right
 from pathlib import PurePosixPath, PureWindowsPath
 
-from data_synthesis.audio.word_alignment import read_indexed_words
-from data_synthesis.runtime.random_seed import make_rng, stage_seed
+from data.audio.word_alignment import read_indexed_words
+from data.runtime.random_seed import make_rng, stage_seed
 
 
 def _samples(config, key):

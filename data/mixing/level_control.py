@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from data_synthesis.mixing.target_signal import finite_array
+from data.mixing.target_signal import finite_array
 
 
 def energy(waveform, name="波形"):

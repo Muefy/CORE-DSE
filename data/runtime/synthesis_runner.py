@@ -18,33 +18,23 @@ from pathlib import Path
 from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
-from data_synthesis.acoustics.rir_rendering import AcousticSamplingError, render_rir
-from data_synthesis.audio.audio_plan import plan_audio
-from data_synthesis.audio.corpus_index import prepare_indexes
-from data_synthesis.audio.waveform_preparation import prepare_waveforms, read_enrollment_waveform
-from data_synthesis.mixing.mixture_builder import build_mixture
-from data_synthesis.mixing.target_signal import first_significant_index, selected_target_types
-from data_synthesis.output.dataset_writer import (
+from data.acoustics.rir_rendering import AcousticSamplingError, render_rir
+from data.audio.audio_plan import plan_audio
+from data.audio.corpus_index import prepare_indexes
+from data.audio.waveform_preparation import prepare_waveforms, read_enrollment_waveform
+from data.mixing.mixture_builder import build_mixture
+from data.mixing.target_signal import first_significant_index, selected_target_types
+from data.output.dataset_writer import (
     append_metadata, atomic_json, json_value, publish_manifest, validate_words,
     write_audio_sample, write_enrollment_sample, write_jsonl_manifest,
 )
-from data_synthesis.output.synthesis_snapshot import create_snapshot, file_sha256, verify_snapshot
-from data_synthesis.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
-from data_synthesis.runtime.synthesis_args import resolve_split
-from data_synthesis.scene.array_geometry import SceneSamplingError, get_array_positions
+from data.output.synthesis_snapshot import create_snapshot, file_sha256, verify_data_imports, verify_snapshot
+from data.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
+from data.runtime.synthesis_args import resolve_split
+from data.scene.array_geometry import SceneSamplingError, get_array_positions
 
 
 _WORKER = {}
-
-
-def _verify_code_imports(code_root):
-    """拒绝在冻结任务中混入原工作区或其他目录的合成模块。"""
-    code_root = Path(code_root).resolve()
-    for name, module in list(sys.modules.items()):
-        if name.startswith("data_synthesis.") and getattr(module, "__file__", None):
-            path = Path(module.__file__).resolve()
-            if not path.is_relative_to(code_root):
-                raise RuntimeError(f"实际合成模块不来自冻结代码：{name} -> {path}")
 
 
 def _initialize_worker(context):
@@ -52,7 +42,7 @@ def _initialize_worker(context):
     global _WORKER
     _WORKER = dict(context)
     verify_snapshot(context["code_root"])
-    _verify_code_imports(context["code_root"])
+    verify_data_imports(context["code_root"])
     _WORKER["thread_limit"] = threadpool_limits(limits=int(context["config"]["threads_per_worker"]))
     import pyroomacoustics as pra
     _WORKER["previous_pra_threads"] = pra.constants.get("num_threads")
@@ -206,7 +196,7 @@ def _write_enrollment_pool(split_root, records, config):
 def _run_prepared_generation(config, scene_sampler, root, information, expected_identity):
     """在已认证的快照进程中预检外部素材，再逐划分生成。"""
     code_root = root / "codes"
-    _verify_code_imports(code_root)
+    verify_data_imports(code_root)
     information["status"] = "indexing"
     info_path = root / "generation_info.json"
     atomic_json(info_path, information)
@@ -297,7 +287,7 @@ def run_prepared(entry_path, scene_sampler, *, scenario):
             or config["scenario"] != information["scenario"]
             or {key: value for key, value in config.items() if key != "scenario"} != information["args"]):
         raise ValueError("prepared参数与冻结任务记录不一致")
-    _verify_code_imports(code_root)
+    verify_data_imports(code_root)
     os.environ.pop("CORE_DSE_PREPARED_ROOT", None)
     os.environ.pop("CORE_DSE_PREPARED_TOKEN", None)
     information["execution"] = {

@@ -5,7 +5,9 @@ from pathlib import Path
 
 # 项目入口位于 scripts 下，冻结入口直接位于实验 codes 目录。
 ENTRY_PATH = Path(__file__).resolve()
-CODE_ROOT = ENTRY_PATH.parent if ENTRY_PATH.parent.name == "codes" else ENTRY_PATH.parents[2]
+IS_FROZEN = ENTRY_PATH.parent.name == "codes"
+CODE_ROOT = ENTRY_PATH.parent if IS_FROZEN else ENTRY_PATH.parents[2]
+CONFIG_DIR = CODE_ROOT / ("configs" if IS_FROZEN else "configs/inference")
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
@@ -16,7 +18,7 @@ Model = None  # FROZEN_MODEL_IMPORT
 EXPECTED_TASK = "doa_separation"
 
 args = {
-    "config_path": str(CODE_ROOT / "configs" / "cfg_infer.yaml"),  # 完整推理配置路径。
+    "config_path": str(CONFIG_DIR / "cfg_infer.yaml"),  # 完整推理配置路径。
 }
 
 

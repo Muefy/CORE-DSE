@@ -5,7 +5,7 @@ import math
 import numpy as np
 
 
-from data_synthesis.scene.array_presets import ARRAY_GEOMETRIES_MM, ARRAY_IDS
+from data.scene.array_presets import ARRAY_GEOMETRIES_MM, ARRAY_IDS
 
 
 class SceneSamplingError(RuntimeError):

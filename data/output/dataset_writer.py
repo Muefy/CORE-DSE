@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from data_synthesis.mixing.target_signal import selected_target_types
+from data.mixing.target_signal import selected_target_types
 
 
 CSV_FIELDS = ("sample_id", "mixture_path", "target_paths", "speaker_doas_deg", "num_speakers", "target_index")

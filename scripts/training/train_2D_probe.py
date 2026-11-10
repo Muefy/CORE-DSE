@@ -24,7 +24,7 @@ from utils.training.training_launcher import launch_training
 WORKFLOW_KIND = "jnf_probe"
 
 args = {
-    "config_path": configuration_path(__file__, "configs/cfg_train_2D_probe.yaml"),  # 两阶段完整配置，直接在VS Code运行。
+    "config_path": configuration_path(__file__, "configs/training/cfg_train_2D_probe.yaml"),  # 两阶段完整配置，直接在VS Code运行。
 }
 
 

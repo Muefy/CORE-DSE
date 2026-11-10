@@ -4,12 +4,12 @@
 
 ## 入口与配置
 
-| 目录 | 入口 |
-|---|---|
-| `scripts/training/` | 训练、Probe 训练和训练队列 |
-| `scripts/inference/` | 全长推理、Probe 推理和评估 |
-| `scripts/visualization/` | 二维、三维 Probe 可视化 |
-| `data_synthesis/` | 离线数据合成 |
+| 入口目录 | 配置目录 | 用途 |
+|---|---|---|
+| `scripts/training/` | `configs/training/` | 训练、Probe 训练和训练队列 |
+| `scripts/inference/` | `configs/inference/` | 全长推理、Probe 推理和评估 |
+| `scripts/visualization/` | `configs/visualization/` | 二维、三维 Probe 可视化 |
+| `data/` | `configs/data/` | 离线数据合成 |
 
 | `scripts/training/` 下的训练入口 | 默认绑定 | 数据默认值 |
 |---|---|---|
@@ -21,7 +21,7 @@
 | `train_2D_probe.py` | JNF v1/v5，冻结 CE 的 CRM Probe | 新 Normal，六麦 |
 | `train_3D_probe.py` | SpatialNet v3，逐层复频谱 Probe | 新 Harder，八麦 |
 
-在脚本顶部 `args["config_path"]` 选择 `configs/cfg_train_*.yaml`，修改数据及输出路径后可直接在 VS Code 运行。增强和盲分离入口未导入真实模型时明确报错，不使用测试模型充当默认模型。
+在脚本顶部 `args["config_path"]` 选择 `configs/training/cfg_train_*.yaml`，修改数据及输出路径后可直接在 VS Code 运行。增强和盲分离入口未导入真实模型时明确报错，不使用测试模型充当默认模型。
 
 每项实验只读取一份完整 YAML，不使用 includes 或分层默认配置。顶层大类之间空一行；同文件字段可以通过 `${data_root}` 等引用。`exp_info` 支持多行自由描述，写入配置和启动日志。`network` 是自定义名称标签，允许不同于实际模型模块名；实际类和源码单独记录。组件及未知参数均明确校验。
 
@@ -90,7 +90,7 @@ Normal/Hard 和 Harder v1 默认六麦；Harder v2/v2 dry 显式配置八麦，�
 
 ## 全长推理与评估
 
-普通和 Probe 推理入口位于 `scripts/inference/`，共用 `configs/cfg_infer.yaml`。在项目入口填写 `experiment_dir`，相对路径以项目根目录为基准。从实验 `codes/` 运行时自动定位实验。实际模型来自冻结绑定，构造参数取自训练配置，并严格加载权重。`output_names` 默认只有 `model`，Probe 实验可显式选择其他读出结果。
+普通和 Probe 推理入口位于 `scripts/inference/`，共用 `configs/inference/cfg_infer.yaml`。在项目入口填写 `experiment_dir`，相对路径以项目根目录为基准。从实验 `codes/` 运行时自动定位实验。实际模型来自冻结绑定，构造参数取自训练配置，并严格加载权重。`output_names` 默认只有 `model`，Probe 实验可显式选择其他读出结果。
 
 每个测试集显式填写 `name`、`format` 和 `csv_path`。新数据使用 `format: unified`；真实旧数据选择 `legacy_normal`、`legacy_hard` 或 `legacy_harder`，可另外提供旧 `data_path/clean_path`。不自动猜格式或根据训练目录推测测试位置。
 
@@ -145,7 +145,7 @@ checkpoints/
 
 SpatialNet的K只控制六层主干的DOA注入，CE前端始终使用正确DOA。K=0～6与zero_condition/remove由现有队列overrides指定；各配置从规范K6初始状态严格取得公共参数并记录身份。只有K6会继续训练七个Probe；其他K在主模型训练完成后结束。
 
-`scripts/visualization/` 下的 `visualize_2D_probe.py` 和 `visualize_3D_probe.py` 共用 `configs/cfg_visualize_probe.yaml`，按字符串 sample_id 选择有参考样本。入口现场前向并捕获原生 gate、掩码或逐层重建，保存图片后释放张量。绘图结果位于 `visualization/<底座权重名>_plots/<测试集名称>/`，配置、运行记录和日志位于测试集层，每个样本的图片及来源信息放在 `sample_<sample_id>/`。重画只覆盖选中样本。
+`scripts/visualization/` 下的 `visualize_2D_probe.py` 和 `visualize_3D_probe.py` 共用 `configs/visualization/cfg_visualize_probe.yaml`，按字符串 sample_id 选择有参考样本。入口现场前向并捕获原生 gate、掩码或逐层重建，保存图片后释放张量。绘图结果位于 `visualization/<底座权重名>_plots/<测试集名称>/`，配置、运行记录和日志位于测试集层，每个样本的图片及来源信息放在 `sample_<sample_id>/`。重画只覆盖选中样本。
 
 推理、绘图配置可编辑，源码在训练开始前一次冻结并严格校验；不按阶段追加Python文件。快照保存本次实际底座及公共Probe文件，不复制其他底座、原始数据或共享评估权重。
 
@@ -166,7 +166,7 @@ SoundCompass注意力内部沿用BF16，是通用FP32规则的明确例外，实
 
 ## 离线数据合成
 
-| 入口（位于 `data_synthesis/`） | 默认阵列与人数 | train / valid / test 条数 | 时长（秒） |
+| 入口（位于 `data/`） | 默认阵列与人数 | train / valid / test 条数 | 时长（秒） |
 |---|---|---:|---:|
 | `generate_normal.py` | A，固定 2 人 | 60000 / 1000 / 1000 | 10 / 10 / 10 |
 | `generate_hard.py` | A，均匀 1～4 人 | 60000 / 1000 / 1000 | 10 / 10 / 10 |
@@ -174,9 +174,9 @@ SoundCompass注意力内部沿用BF16，是通用FP32规则的明确例外，实
 | `generate_2D.py` | A，固定 2 人 | 100000 / 1000 / 1000 | 4 / 4 / 10 |
 | `generate_3D.py` | B，1～5 人，概率 5/25/25/25/20% | 100000 / 1000 / 1000 | 4 / 4 / 10 |
 
-原三个场景入口通过脚本顶部 `args` 配置，发布音频和 DOA。通用二维和三维分别读取 `configs/cfg_synthesis_2D.yaml`、`configs/cfg_synthesis_3D.yaml`，另为三个划分生成注册语音和逐词文本。修改对应配置后可在 VS Code 直接运行。默认采样率 16 kHz，根种子为 0。
+原三个场景入口通过脚本顶部 `args` 配置，发布音频和 DOA。通用二维和三维分别读取 `configs/data/cfg_synthesis_2D.yaml`、`configs/data/cfg_synthesis_3D.yaml`，另为三个划分生成注册语音和逐词文本。修改对应配置后可在 VS Code 直接运行。默认采样率 16 kHz，根种子为 0。
 
-`array_id` 选择 A（六麦圆阵）、B（八麦矩形阵）或 `custom`（在 `microphone_positions_m` 提供各麦克风的三维坐标）。预设坐标和通道顺序定义在 `data_synthesis/scene/array_presets.py`。
+`array_id` 选择 A（六麦圆阵）、B（八麦矩形阵）或 `custom`（在 `microphone_positions_m` 提供各麦克风的三维坐标）。预设坐标和通道顺序定义在 `data/scene/array_presets.py`。
 
 通用 YAML 前半部分填写公共参数，末尾的 `train`、`valid`、`test` 各自填写 `paths.speech_csvs`、`paths.alignment_index`、`dataset.sample_count`、`dataset.duration` 和混音电平。需要单独调整阵列、人数或房型时，在相应划分内按公共区相同的分组覆盖。仅生成测试集时设 `dataset.splits: [test]`，保留 `test` 节即可。相同测试配置下，独立生成与同时生成三划分使用相同的测试素材、注册配对和随机流。
 
@@ -190,7 +190,7 @@ Normal 和通用二维采用同高场景。Hard 的说话人俯仰在 ±45° 范
 
 ### 通用数据的注册语音和转写
 
-在独立的 [Montreal Forced Aligner（MFA）环境](https://montreal-forced-aligner.readthedocs.io/en/stable/installation.html) 中，为每个选中划分运行 `data_synthesis/audio/prepare_word_alignment.py`。填写语料根、划分、输出路径、MFA 可执行文件、词典和声学模型，也可导入已有 TextGrid 并填写生成时的版本。原 FLAC 及其同章 `*.trans.txt` 用于配对。将词级索引路径填入各划分的 `paths.alignment_index`，供合成进程读取。
+在独立的 [Montreal Forced Aligner（MFA）环境](https://montreal-forced-aligner.readthedocs.io/en/stable/installation.html) 中，为每个选中划分运行 `data/audio/prepare_word_alignment.py`。填写语料根、划分、输出路径、MFA 可执行文件、词典和声学模型，也可导入已有 TextGrid 并填写生成时的版本。原 FLAC 及其同章 `*.trans.txt` 用于配对。将词级索引路径填入各划分的 `paths.alignment_index`，供合成进程读取。
 
 每人默认预留 3 条独立原始录音，各取一个首尾在停顿处的连续 5 秒窗口。预留文件整条退出混合池。每条混合为各说话人固定一条注册引用。混合干声在完整词边界裁剪拼接，默认词边界留 10 ms，最后一个词留 50 ms 到达余量，干声末尾最多补零 250 ms。渲染后核验各麦的末词到达区间。
 

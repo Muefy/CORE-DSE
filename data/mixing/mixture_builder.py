@@ -4,15 +4,15 @@ import math
 
 import numpy as np
 
-from data_synthesis.acoustics.diffuse_noise import make_diffuse_noise
-from data_synthesis.mixing.level_control import (
+from data.acoustics.diffuse_noise import make_diffuse_noise
+from data.mixing.level_control import (
     apply_level_control,
     energy,
     matching_gain,
     rms_dbfs,
     sample_value,
 )
-from data_synthesis.mixing.target_signal import convolve_audio, finite_array, make_targets, selected_target_types
+from data.mixing.target_signal import convolve_audio, finite_array, make_targets, selected_target_types
 
 
 def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions, noise_type="point"):

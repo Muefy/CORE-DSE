@@ -10,11 +10,11 @@ from pathlib import Path
 
 import soundfile as sf
 
-from data_synthesis.audio.aligned_audio import build_enrollment_pool
-from data_synthesis.audio.audio_plan import _segment
-from data_synthesis.audio.word_alignment import scan_alignment_index
-from data_synthesis.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
-from data_synthesis.runtime.synthesis_args import SPLITS, max_sampled_speaker_count, resolve_split
+from data.audio.aligned_audio import build_enrollment_pool
+from data.audio.audio_plan import _segment
+from data.audio.word_alignment import scan_alignment_index
+from data.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
+from data.runtime.synthesis_args import SPLITS, max_sampled_speaker_count, resolve_split
 
 
 def _json_sha256(value):

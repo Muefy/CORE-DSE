@@ -11,13 +11,13 @@ from pathlib import Path
 
 # 从任何工作目录直接运行入口时，均从所属项目加载本地模块。
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
+if sys.path[:1] != [str(PROJECT_ROOT)]:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from data_synthesis.runtime.synthesis_args import validate_args
-from data_synthesis.runtime.synthesis_runner import run_generation, run_prepared
-from data_synthesis.output.synthesis_snapshot import verify_entry_snapshot
-from data_synthesis.scene.scene_normal import sample_scene
+from data.runtime.synthesis_args import validate_args
+from data.runtime.synthesis_runner import run_generation, run_prepared
+from data.output.synthesis_snapshot import verify_entry_snapshot
+from data.scene.scene_normal import sample_scene
 
 
 args = {

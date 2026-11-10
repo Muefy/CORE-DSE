@@ -5,8 +5,8 @@ import math
 import numpy as np
 from scipy import signal
 
-from data_synthesis.acoustics.rir_rendering import AcousticSamplingError
-from data_synthesis.scene.array_geometry import validate_array
+from data.acoustics.rir_rendering import AcousticSamplingError
+from data.scene.array_geometry import validate_array
 
 
 def make_diffuse_noise(noise, config, rng, array_positions):
