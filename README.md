@@ -174,9 +174,11 @@ SoundCompass注意力内部沿用BF16，是通用FP32规则的明确例外，实
 | `generate_2D.py` | A，固定 2 人 | 100000 / 1000 / 1000 | 4 / 4 / 10 |
 | `generate_3D.py` | B，1～5 人，概率 5/25/25/25/20% | 100000 / 1000 / 1000 | 4 / 4 / 10 |
 
-原三个场景入口通过脚本顶部 `args` 配置，发布音频和 DOA。通用二维和三维分别读取 `data_synthesis/configs/cfg_synthesis_2D.yaml`、`cfg_synthesis_3D.yaml`，另为三个划分生成注册语音和逐词文本。修改对应配置后可在 VS Code 直接运行。默认采样率 16 kHz，根种子为 0。
+原三个场景入口通过脚本顶部 `args` 配置，发布音频和 DOA。通用二维和三维分别读取 `configs/cfg_synthesis_2D.yaml`、`configs/cfg_synthesis_3D.yaml`，另为三个划分生成注册语音和逐词文本。修改对应配置后可在 VS Code 直接运行。默认采样率 16 kHz，根种子为 0。
 
-`array_id` 选择 A（六麦圆阵）、B（八麦矩形阵）或 `custom`（在 `microphone_positions_m` 提供各麦克风的三维坐标）。预设坐标和通道顺序定义在 `data_synthesis/scene/array_presets.py`。仅生成测试集时，通用 YAML 设置 `dataset.splits: [test]`，在 `split_overrides.test` 按同样的分组覆盖阵列、人数、房型、时长或混音参数。测试用的语音、对齐索引和随机流与同时生成三划分时一致，训练和验证语音路径可以暂时不可用。
+`array_id` 选择 A（六麦圆阵）、B（八麦矩形阵）或 `custom`（在 `microphone_positions_m` 提供各麦克风的三维坐标）。预设坐标和通道顺序定义在 `data_synthesis/scene/array_presets.py`。
+
+通用 YAML 前半部分填写公共参数，末尾的 `train`、`valid`、`test` 各自填写 `paths.speech_csvs`、`paths.alignment_index`、`dataset.sample_count`、`dataset.duration` 和混音电平。需要单独调整阵列、人数或房型时，在相应划分内按公共区相同的分组覆盖。仅生成测试集时设 `dataset.splits: [test]`，保留 `test` 节即可。相同测试配置下，独立生成与同时生成三划分使用相同的测试素材、注册配对和随机流。
 
 原三个场景共用同一原始语音抽样规则，两个通用入口共用完整词抽样规则。相同来源参数、划分、编号及种子对应相同素材，场景重试沿用语音和注册计划。通用入口改变时长时按完整词重新处理末段。噪声按完整文件池固定 80/10/10 互斥划分，短噪声从固定起点循环并记录接缝。
 
@@ -188,7 +190,7 @@ Normal 和通用二维采用同高场景。Hard 的说话人俯仰在 ±45° 范
 
 ### 通用数据的注册语音和转写
 
-在独立的 [Montreal Forced Aligner（MFA）环境](https://montreal-forced-aligner.readthedocs.io/en/stable/installation.html) 中，为每个选中划分运行 `data_synthesis/audio/prepare_word_alignment.py`。填写语料根、划分、输出路径、MFA 可执行文件、词典和声学模型，也可导入已有 TextGrid 并填写生成时的版本。原 FLAC 及其同章 `*.trans.txt` 用于配对。将三个词级索引路径填入通用 YAML 的 `paths.alignment_indexes`。合成进程读取现成索引。
+在独立的 [Montreal Forced Aligner（MFA）环境](https://montreal-forced-aligner.readthedocs.io/en/stable/installation.html) 中，为每个选中划分运行 `data_synthesis/audio/prepare_word_alignment.py`。填写语料根、划分、输出路径、MFA 可执行文件、词典和声学模型，也可导入已有 TextGrid 并填写生成时的版本。原 FLAC 及其同章 `*.trans.txt` 用于配对。将词级索引路径填入各划分的 `paths.alignment_index`，供合成进程读取。
 
 每人默认预留 3 条独立原始录音，各取一个首尾在停顿处的连续 5 秒窗口。预留文件整条退出混合池。每条混合为各说话人固定一条注册引用。混合干声在完整词边界裁剪拼接，默认词边界留 10 ms，最后一个词留 50 ms 到达余量，干声末尾最多补零 250 ms。渲染后核验各麦的末词到达区间。
 

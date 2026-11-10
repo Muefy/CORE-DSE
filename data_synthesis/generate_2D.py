@@ -16,7 +16,7 @@ from data_synthesis.runtime.synthesis_runner import run_generation, run_prepared
 from data_synthesis.scene.scene_normal import sample_scene
 
 
-DEFAULT_CONFIG = Path(__file__).resolve().parent / "configs" / "cfg_synthesis_2D.yaml"
+DEFAULT_CONFIG = PROJECT_ROOT / "configs" / "cfg_synthesis_2D.yaml"
 
 
 def main(config_path=None, *, output_root=None):

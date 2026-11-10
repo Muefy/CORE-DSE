@@ -1,23 +1,12 @@
 # 3D 合成配置。相对路径以本 YAML 所在目录为基准。
 paths:
   librispeech_root: /data/ssd1/wentao.hua/DataSet/LibriSpeech
-  train_csvs:
-    - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-100.csv
-    - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-360.csv
-  valid_csv: /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/dev-clean.csv
-  test_csv: /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/test-clean.csv
   noise_root: /data/ssd1/wentao.hua/DataSet/DNS3_Noise
   save_root: /data/ssd1/wentao.hua/DataSet/CORE_DSE_Synthesis/General_3D
-  alignment_indexes:  # 各划分独立的词级对齐 JSONL
-    train: /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/train.words.jsonl
-    valid: /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/valid.words.jsonl
-    test: /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/test.words.jsonl
 
 dataset:
   splits: [train, valid, test]  # 仅生成测试集时改为 [test]
-  sample_counts: {train: 100000, valid: 1000, test: 1000}
   sample_rate: 16000
-  duration: 10.0  # 混合与监督波形时长，单位秒
   wav_subtype: PCM_16
   noise_split_ratios: [0.8, 0.1, 0.1]  # 按 train、valid、test 划分噪声文件
 
@@ -62,7 +51,6 @@ acoustics:
 mixing:
   snr_db: [-15.0, 5.0]
   sir_db: [-10.0, 10.0]
-  rms_dbfs: [-35.0, -15.0]
   peak_limit: 0.9
 
 annotation:
@@ -81,15 +69,36 @@ runtime:
   direction_max_trials: 2000
   sample_max_retries: 10
 
-split_overrides:
-  train:
-    dataset:
-      duration: 4.0
-  valid:
-    dataset:
-      duration: 4.0
-    mixing:
-      rms_dbfs: -25.0
-  test:
-    mixing:
-      rms_dbfs: -25.0
+train:
+  paths:
+    speech_csvs:
+      - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-100.csv
+      - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-360.csv
+    alignment_index: /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/train.words.jsonl
+  dataset:
+    sample_count: 100000
+    duration: 4.0  # 混合与监督波形时长，单位秒
+  mixing:
+    rms_dbfs: [-35.0, -15.0]
+
+valid:
+  paths:
+    speech_csvs:
+      - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/dev-clean.csv
+    alignment_index: /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/valid.words.jsonl
+  dataset:
+    sample_count: 1000
+    duration: 4.0
+  mixing:
+    rms_dbfs: -25.0
+
+test:
+  paths:
+    speech_csvs:
+      - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/test-clean.csv
+    alignment_index: /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/test.words.jsonl
+  dataset:
+    sample_count: 1000
+    duration: 10.0
+  mixing:
+    rms_dbfs: -25.0

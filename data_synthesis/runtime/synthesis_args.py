@@ -20,9 +20,8 @@ GLOBAL_FIELDS = {
     "sample_counts", "split_overrides", "scenario", "annotated", "alignment_indexes",
 }
 CONFIG_SECTIONS = {
-    "paths": {"librispeech_root", "train_csvs", "valid_csv", "test_csv",
-              "noise_root", "save_root", "alignment_indexes"},
-    "dataset": {"splits", "sample_counts", "sample_rate", "duration", "wav_subtype", "noise_split_ratios"},
+    "paths": {"librispeech_root", "noise_root", "save_root"},
+    "dataset": {"splits", "sample_rate", "wav_subtype", "noise_split_ratios"},
     "array": {"array_id", "microphone_positions_m", "array_height"},
     "scene": {"room_dimensions", "rt60", "room_profiles", "min_wall_distance",
               "speaker_count", "speaker_probabilities", "speaker_distance", "noise_distance",
@@ -34,6 +33,10 @@ CONFIG_SECTIONS = {
     "runtime": {"seed", "num_workers", "threads_per_worker", "scene_max_trials",
                 "direction_max_trials", "sample_max_retries"},
 }
+SPLIT_SECTIONS = {name: fields - GLOBAL_FIELDS for name, fields in CONFIG_SECTIONS.items()}
+SPLIT_SECTIONS["paths"] = {"speech_csvs", "alignment_index"}
+SPLIT_SECTIONS["dataset"].update({"sample_count", "duration"})
+REQUIRED_SPLIT_FIELDS = {"speech_csvs", "alignment_index", "sample_count", "duration"}
 
 
 class _SynthesisYamlLoader(yaml.SafeLoader):
@@ -323,6 +326,13 @@ def _path(value, name, base):
     return str((base / Path(value).expanduser()).resolve())
 
 
+def _validate_splits(splits):
+    """检查启用的划分名称及顺序表。"""
+    if (not isinstance(splits, list) or not splits or any(split not in SPLITS for split in splits)
+            or len(set(splits)) != len(splits)):
+        raise ValueError("splits 必须为 train、valid、test 中不重复的非空划分列表")
+
+
 def validate_args(args, scenario, *, annotated=False, path_base=PROJECT_ROOT):
     """合并默认值并检查覆盖规则，返回与输入互不共享对象的完整配置。"""
     if scenario not in SCENARIOS:
@@ -347,9 +357,7 @@ def validate_args(args, scenario, *, annotated=False, path_base=PROJECT_ROOT):
         else:
             config[name] = value
     splits = config["splits"]
-    if (not isinstance(splits, list) or not splits or any(split not in SPLITS for split in splits)
-            or len(set(splits)) != len(splits)):
-        raise ValueError("splits 必须为 train、valid、test 中不重复的非空划分列表")
+    _validate_splits(splits)
     if not isinstance(config["sample_counts"], dict) or set(config["sample_counts"]) != set(SPLITS):
         raise ValueError("sample_counts 必须分别配置 train、valid、test")
     for split, count in config["sample_counts"].items():
@@ -399,21 +407,54 @@ def resolve_split(config, split):
     return _plain(result)
 
 
-def _flatten_sections(document, label):
+def _flatten_sections(document, label, allowed):
     """将分组 YAML 展开为扁平参数，并检查各字段所属的分组。"""
     if not isinstance(document, dict):
         raise ValueError(f"{label} 必须为分组字典")
     result = {}
     for name, section in document.items():
-        if name not in CONFIG_SECTIONS:
+        if name not in allowed:
             raise ValueError(f"{label} 含未知分组：{name}")
         if not isinstance(section, dict):
             raise ValueError(f"{label}.{name} 必须为字典")
-        unknown = set(section) - CONFIG_SECTIONS[name]
+        unknown = set(section) - allowed[name]
         if unknown:
             raise ValueError(f"{label}.{name} 含未知字段：{sorted(unknown)}")
         result.update(section)
     return result
+
+
+def _flatten_grouped_config(document):
+    """将公共配置和独立划分展开为运行器使用的扁平配置。"""
+    common = {name: value for name, value in document.items() if name not in SPLITS}
+    supplied = _flatten_sections(common, "合成配置", CONFIG_SECTIONS)
+    selected = supplied.get("splits", list(SPLITS))
+    _validate_splits(selected)
+    counts, alignments, overrides = {}, {}, {}
+    for split in SPLITS:
+        values = _flatten_sections(document.get(split, {}), split, SPLIT_SECTIONS)
+        missing = REQUIRED_SPLIT_FIELDS - set(values)
+        if split in selected and missing:
+            raise ValueError(f"选中划分 {split} 缺少字段：{sorted(missing)}")
+        if "speech_csvs" in values:
+            speech_csvs = values.pop("speech_csvs")
+            if not isinstance(speech_csvs, list) or not speech_csvs or (split != "train" and len(speech_csvs) != 1):
+                required = "非空 CSV 路径列表" if split == "train" else "只含一个 CSV 路径的列表"
+                raise ValueError(f"{split}.paths.speech_csvs 必须为{required}")
+            if split == "train":
+                supplied["train_csvs"] = speech_csvs
+            else:
+                supplied[f"{split}_csv"] = speech_csvs[0]
+        if "alignment_index" in values:
+            alignments[split] = values.pop("alignment_index")
+        if "sample_count" in values:
+            counts[split] = values.pop("sample_count")
+        if split != "train" and "rms_dbfs" not in supplied:
+            values.setdefault("rms_dbfs", -25.0)
+        if values:
+            overrides[split] = values
+    supplied.update(sample_counts=counts, alignment_indexes=alignments, split_overrides=overrides)
+    return supplied
 
 
 def load_synthesis_config(config_path, scenario, *, output_root=None, frozen=False):
@@ -429,13 +470,7 @@ def load_synthesis_config(config_path, scenario, *, output_root=None, frozen=Fal
             raise ValueError(f"冻结配置字段与当前入口不一致：{config_path}")
         supplied = document
     else:
-        overrides = document.pop("split_overrides", {})
-        if not isinstance(overrides, dict):
-            raise ValueError("split_overrides 必须为分组字典")
-        supplied = _flatten_sections(document, "合成配置")
-        supplied["split_overrides"] = {
-            split: _flatten_sections(sections, f"split_overrides.{split}") for split, sections in overrides.items()
-        }
+        supplied = _flatten_grouped_config(document)
     if output_root is not None:
         supplied["save_root"] = output_root
     return validate_args(supplied, scenario, annotated=True, path_base=config_path.parent)
