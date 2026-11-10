@@ -4,7 +4,14 @@
 
 ## 入口与配置
 
-| 训练入口 | 默认绑定 | 数据默认值 |
+| 目录 | 入口 |
+|---|---|
+| `scripts/training/` | 训练、Probe 训练和训练队列 |
+| `scripts/inference/` | 全长推理、Probe 推理和评估 |
+| `scripts/visualization/` | 二维、三维 Probe 可视化 |
+| `data_synthesis/` | 离线数据合成 |
+
+| `scripts/training/` 下的训练入口 | 默认绑定 | 数据默认值 |
 |---|---|---|
 | `train_2D.py` | JNF_CORE，二维提取 | 新 Normal，六麦 |
 | `train_3D.py` | SpatialNet_CORE，三维提取 | 新 Harder，八麦 |
@@ -79,11 +86,11 @@ Normal/Hard 和 Harder v1 默认六麦；Harder v2/v2 dry 显式配置八麦，�
 
 同拓扑、严格确定性环境下可做逐值恢复对照；更换GPU数量不承诺逐位一致。终端、文本、CSV和可选TensorBoard共用轮次统计。非交互环境使用周期文本。
 
-`schedule_training_queue.py` 顶部 args 配置GPU组和任务，默认 `dry_run: true`。任务依次执行训练→可选评估→下一项。已绑定实验的恢复使用冻结入口和配置，原工作区改注释不阻止恢复；任务语义改变需新name或state_dir。训练入口返回后最多等待子进程退出60秒，超时终止本任务进程树并失败，不继续队列。
+`scripts/training/schedule_training_queue.py` 顶部 args 配置 GPU 组和任务，默认 `dry_run: true`。任务的 `entry` 路径相对项目根目录，例如 `scripts/training/train_3D_probe.py`。任务依次执行训练、可选评估和下一项。已绑定实验的恢复使用实验 `codes/` 下的冻结入口和配置。任务语义改变时需要新的 name 或 state_dir。训练入口返回后最多等待子进程退出 60 秒，超时终止本任务进程树并报告失败。
 
 ## 全长推理与评估
 
-普通及Probe的 `infer_*.py` 与训练入口对应，使用一份 `configs/cfg_infer.yaml`。项目入口填写 `experiment_dir`；实验 codes 内运行时自动定位实验。实际模型来自冻结绑定，构造参数取自训练配置，严格加载权重。`output_names` 默认只有 `model`，Probe实验可显式选择其他读出结果。
+普通和 Probe 推理入口位于 `scripts/inference/`，共用 `configs/cfg_infer.yaml`。在项目入口填写 `experiment_dir`，相对路径以项目根目录为基准。从实验 `codes/` 运行时自动定位实验。实际模型来自冻结绑定，构造参数取自训练配置，并严格加载权重。`output_names` 默认只有 `model`，Probe 实验可显式选择其他读出结果。
 
 每个测试集显式填写 `name`、`format` 和 `csv_path`。新数据使用 `format: unified`；真实旧数据选择 `legacy_normal`、`legacy_hard` 或 `legacy_harder`，可另外提供旧 `data_path/clean_path`。不自动猜格式或根据训练目录推测测试位置。
 
@@ -138,7 +145,7 @@ checkpoints/
 
 SpatialNet的K只控制六层主干的DOA注入，CE前端始终使用正确DOA。K=0～6与zero_condition/remove由现有队列overrides指定；各配置从规范K6初始状态严格取得公共参数并记录身份。只有K6会继续训练七个Probe；其他K在主模型训练完成后结束。
 
-`visualize_2D_probe.py`、`visualize_3D_probe.py` 共用 `configs/cfg_visualize_probe.yaml`，按字符串sample_id手动选择有参考样本。入口现场前向并捕获原生gate、掩码或逐层重建，保存图片后释放张量，不保存中间PT或音频。绘图结果位于 `visualization/<底座权重名>_plots/<测试集名称>/`，不附加时间戳；配置、运行记录和日志位于测试集层，每个样本的图片及来源信息放在 `sample_<sample_id>/`。重画只覆盖选中样本。
+`scripts/visualization/` 下的 `visualize_2D_probe.py` 和 `visualize_3D_probe.py` 共用 `configs/cfg_visualize_probe.yaml`，按字符串 sample_id 选择有参考样本。入口现场前向并捕获原生 gate、掩码或逐层重建，保存图片后释放张量。绘图结果位于 `visualization/<底座权重名>_plots/<测试集名称>/`，配置、运行记录和日志位于测试集层，每个样本的图片及来源信息放在 `sample_<sample_id>/`。重画只覆盖选中样本。
 
 推理、绘图配置可编辑，源码在训练开始前一次冻结并严格校验；不按阶段追加Python文件。快照保存本次实际底座及公共Probe文件，不复制其他底座、原始数据或共享评估权重。
 

@@ -326,7 +326,7 @@ def inference_entry_main(entry_path, model_class, expected_task, config_path, ov
         experiment = OmegaConf.select(options, "experiment_dir")
         if not experiment:
             raise ValueError("项目推理入口必须在 cfg_infer.yaml 中填写 experiment_dir")
-        experiment = absolute_path(experiment, entry.parent)
+        experiment = absolute_path(experiment, entry.parents[2])
         saved_task = OmegaConf.load(experiment / "config.yaml").get("task")
         if saved_task != expected_task:
             raise ValueError(f"项目推理入口任务 {expected_task} 与目标实验 {saved_task} 不一致")

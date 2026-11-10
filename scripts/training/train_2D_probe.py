@@ -1,5 +1,14 @@
 """显式组装底座与冻结 Probe 两阶段训练，支持同实验完整 epoch 恢复。"""
 
+import sys
+from pathlib import Path
+
+# 项目入口位于 scripts/training，冻结入口位于实验的 codes 目录。
+_ENTRY_PATH = Path(__file__).resolve()
+CODE_ROOT = _ENTRY_PATH.parent if _ENTRY_PATH.parent.name == "codes" else _ENTRY_PATH.parents[2]
+if str(CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(CODE_ROOT))
+
 from models.JNF_CORE_v1_probe import CORE as Model
 from models.FeatureProbe import CRMProbe as Probe
 from utils.data.dataloader_extraction import ExtractionDataset as Dataset

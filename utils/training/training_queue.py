@@ -30,6 +30,11 @@ from utils.training.automatic_evaluation import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STATE_DIR = "../../EXP_Results/schedules/queue_training"
+TRAINING_ENTRY_DIR = PROJECT_ROOT / "scripts" / "training"
+BUILTIN_ENTRY_NAMES = {
+    "train_2D.py", "train_3D.py", "train_2D_probe.py", "train_3D_probe.py",
+    "train_enhancement.py", "train_separation.py", "train_doa_separation.py",
+}
 
 
 def _timestamp():
@@ -41,6 +46,19 @@ def _absolute(path):
     """相对项目根目录解析显式文件或输出目录。"""
     path = Path(path).expanduser()
     return (path if path.is_absolute() else PROJECT_ROOT / path).resolve()
+
+
+def _legacy_entry(entry):
+    """为迁移后的内置训练入口返回其原项目根路径。"""
+    if entry.parent == TRAINING_ENTRY_DIR and entry.name in BUILTIN_ENTRY_NAMES:
+        return PROJECT_ROOT / entry.name
+    return None
+
+
+def _definition_hash(fingerprint):
+    """按已有调度协议计算任务定义哈希。"""
+    encoded = json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _atomic_json(path, payload):
@@ -148,6 +166,8 @@ def _prepare_jobs(options, gpu_count):
             raise ValueError(f"任务 name 不能为空或重复：{name!r}")
         names.add(name)
         entry, config_path = _absolute(job["entry"]), _absolute(job["config_path"])
+        if not entry.is_file() and entry.parent == PROJECT_ROOT and entry.name in BUILTIN_ENTRY_NAMES:
+            entry = TRAINING_ENTRY_DIR / entry.name
         if not entry.is_file() or entry.suffix != ".py" or not entry.stem.isidentifier():
             raise ValueError(f"entry 必须是可导入的 Python 入口文件：{entry}")
         if not config_path.is_file():
@@ -185,10 +205,13 @@ def _prepare_jobs(options, gpu_count):
             "entry": str(entry),
             "configuration": definition, "overrides": overrides, "replace_sections": replacements,
         }
-        digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+        legacy_entry = _legacy_entry(entry)
+        legacy_hash = _definition_hash({**fingerprint, "entry": str(legacy_entry)}) if legacy_entry else None
         prepared.append({
             "name": name, "entry": str(entry), "config_path": str(config_path),
-            "definition_hash": digest, "entry_sha256": hashlib.sha256(entry.read_bytes()).hexdigest(), "configuration": _gpu_configuration(definition, gpu_count),
+            "definition_hash": _definition_hash(fingerprint), "legacy_entry": str(legacy_entry) if legacy_entry else None,
+            "legacy_definition_hash": legacy_hash, "entry_sha256": hashlib.sha256(entry.read_bytes()).hexdigest(),
+            "configuration": _gpu_configuration(definition, gpu_count),
             "target_epochs": epochs,
         })
     return prepared
@@ -396,7 +419,9 @@ def _initialize_state(path, jobs, gpu_ids):
     for job in jobs:
         old = state["jobs"].get(job["name"])
         if old is not None and old.get("definition_hash") != job["definition_hash"]:
-            raise ValueError(f"任务 {job['name']} 的定义已改变，请使用新的 name 或 state_dir")
+            if (not job["legacy_entry"] or old.get("entry") != job["legacy_entry"]
+                    or old.get("definition_hash") != job["legacy_definition_hash"]):
+                raise ValueError(f"任务 {job['name']} 的定义已改变，请使用新的 name 或 state_dir")
         if old is not None and not _recover_event(old) and old["entry_sha256"] != job["entry_sha256"]:
             raise ValueError(f"未绑定实验的任务 {job['name']} 入口源码已改变，请使用新的name")
         if old is None:
@@ -447,12 +472,14 @@ def _run_attempt(job, state, state_path, state_dir, devices, poll_interval):
     environment[MANAGED_ENV] = "1"
     environment["PYTHONIOENCODING"] = "utf-8"
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    entry_path = Path(entry)
+    working_directory = PROJECT_ROOT if _legacy_entry(entry_path) else entry_path.parent
     process, known = None, {}
     try:
         with (attempt_dir / "worker.log").open("w", encoding="utf-8", newline="\n") as log:
             process = subprocess.Popen(
                 [sys.executable, str(Path(__file__).with_name("training_queue_worker.py")), str(spec_path)],
-                cwd=Path(entry).parent, env=environment, stdout=log, stderr=subprocess.STDOUT,
+                cwd=working_directory, env=environment, stdout=log, stderr=subprocess.STDOUT,
                 close_fds=True, start_new_session=os.name != "nt",
             )
             try:

@@ -1,15 +1,22 @@
-"""显式组织无 DOA 增强的推理入口，从实验冻结源码执行全长推理与评估。"""
+"""显式组织盲多源分离的推理入口，从实验冻结源码执行全长推理与评估。"""
 
+import sys
 from pathlib import Path
+
+# 项目入口位于 scripts 下，冻结入口直接位于实验 codes 目录。
+ENTRY_PATH = Path(__file__).resolve()
+CODE_ROOT = ENTRY_PATH.parent if ENTRY_PATH.parent.name == "codes" else ENTRY_PATH.parents[2]
+if str(CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(CODE_ROOT))
 
 from utils.inference.inference_launcher import inference_entry_main
 
 
 Model = None  # FROZEN_MODEL_IMPORT
-EXPECTED_TASK = "enhancement"
+EXPECTED_TASK = "separation"
 
 args = {
-    "config_path": str(Path(__file__).resolve().parent / "configs" / "cfg_infer.yaml"),  # 完整推理配置路径。
+    "config_path": str(CODE_ROOT / "configs" / "cfg_infer.yaml"),  # 完整推理配置路径。
 }
 
 

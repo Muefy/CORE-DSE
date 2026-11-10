@@ -176,7 +176,7 @@ def visualization_entry_main(entry_path, model_class, probe_class, task, config_
         options = read_inference_options(config_path, overrides, replace_sections)
         if not options.get("experiment_dir"):
             raise ValueError("项目可视化入口必须填写 experiment_dir")
-        experiment = absolute_path(options.experiment_dir, entry.parent)
+        experiment = absolute_path(options.experiment_dir, entry.parents[2])
         if OmegaConf.load(experiment / "config.yaml").get("task") != task:
             raise ValueError("可视化入口与实验任务不一致")
         return launch_frozen_visualization(experiment, config_path, overrides, replace_sections)

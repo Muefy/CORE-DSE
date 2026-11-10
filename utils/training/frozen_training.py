@@ -23,7 +23,7 @@ from utils.training.training_config import format_yaml_sections
 def run_frozen_training(worker, config):
     """将已展开参数交给冻结入口，并在训练树退出后执行可选评估。"""
     entry = Path(worker.__globals__["__file__"]).resolve()
-    code_root = entry.parent
+    code_root = Path(__file__).resolve().parents[2]
     if code_root.name == "codes":
         validate_resume_code(code_root.parent, code_root)
     resume = bool(config["runtime"]["resume_path"])

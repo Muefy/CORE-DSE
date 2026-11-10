@@ -1,5 +1,12 @@
 """在固定 GPU 组内顺序执行普通或两阶段训练，默认预览一个 SpatialNet K6 Probe 任务。"""
 
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from utils.training.training_queue import run_training_queue
 
 
@@ -10,7 +17,7 @@ args = {
     "jobs": [  # 每项任务复用完整 YAML，只填写该任务的参数差异。
         {
             "name": "spatialnet_probe_k6",  # 当前调度目录内稳定且唯一的任务名。
-            "entry": "train_3D_probe.py",  # 同一入口可复用完整配置执行其他K深度。
+            "entry": "scripts/training/train_3D_probe.py",  # 同一入口可复用完整配置执行其他K深度。
             "config_path": "configs/cfg_train_3D_probe.yaml",  # SpatialNet两阶段完整配置。
             "overrides": {
                 "network": "SpatialNet_CORE_v3_probe_K6",  # 自定义实验名前缀，不参与模型选择。

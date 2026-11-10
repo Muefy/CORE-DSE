@@ -13,7 +13,8 @@ def configuration_path(entry_path, default_path):
     """让普通入口读取项目配置，让冻结入口读取实验根目录配置。"""
     folder = Path(entry_path).resolve().parent
     frozen = folder.parent / "config.yaml"
-    return str(frozen if folder.name == "codes" and frozen.is_file() else folder / default_path)
+    code_root = Path(__file__).resolve().parents[2]
+    return str(frozen if folder.name == "codes" and frozen.is_file() else code_root / default_path)
 
 
 def format_yaml_sections(text):

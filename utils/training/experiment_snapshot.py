@@ -70,7 +70,7 @@ def create_experiment(config, entry_path=None, model_class=None, resume=False):
         return directory
     base = Path(config["trainer"]["exp_path"]).expanduser()
     if not base.is_absolute() and entry_path is not None:
-        base = Path(entry_path).resolve().parent / base
+        base = Path(__file__).resolve().parents[2] / base
     directory = Path(f"{base}_{datetime.now():%Y-%m-%d-%Hh%Mm%Ss}").resolve()
     directory.parent.mkdir(parents=True, exist_ok=True)
     # exist_ok=False 保证同一秒的重复启动不能覆盖已有实验。
@@ -248,7 +248,8 @@ def _prepare_inference_snapshot(config, code_root, model_class, probe_class=None
     if config["task"] not in entries:
         raise ValueError(f"没有匹配任务的推理入口：{config['task']}")
     entry_name = ("infer_2D_probe.py" if config["task"] == "extraction_2d" else "infer_3D_probe.py") if probe_class is not None else entries[config["task"]]
-    entry = code_root / entry_name
+    entry_folder = code_root if code_root.name == "codes" else code_root / "scripts" / "inference"
+    entry = entry_folder / entry_name
     inference_config = code_root / "configs" / "cfg_infer.yaml"
     if not entry.is_file() or not inference_config.is_file():
         raise FileNotFoundError(f"项目缺少推理入口或完整推理配置：{entry}，{inference_config}")
@@ -296,7 +297,9 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
     inference_code, inference_packages = _code_dependencies(inference_initial, code_root, {inference_entry: generated_entry})
     visual_entry, visual_config, generated_visual, visual_code = None, None, None, set()
     if probe_class is not None:
-        visual_entry = code_root / ("visualize_2D_probe.py" if config["task"] == "extraction_2d" else "visualize_3D_probe.py")
+        visual_folder = code_root if code_root.name == "codes" else code_root / "scripts" / "visualization"
+        visual_name = "visualize_2D_probe.py" if config["task"] == "extraction_2d" else "visualize_3D_probe.py"
+        visual_entry = visual_folder / visual_name
         visual_config = code_root / "configs" / "cfg_visualize_probe.yaml"
         if not visual_entry.is_file() or not visual_config.is_file():
             raise FileNotFoundError("Probe workflow 必须在启动时冻结共享绘图入口和 YAML")
@@ -306,8 +309,10 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
         visual_code = {path for path in visual_code if path.name != unselected}
     code_files = training_code | inference_code | visual_code
     manifest, inference_manifest, visual_manifest = {}, {}, {}
+    # 实验冻结入口继续平铺在 codes 根，以便独立启动和续训。
+    entries = {entry_path, inference_entry, visual_entry}
     for code_path in sorted(code_files):
-        relative = code_path.relative_to(code_root)
+        relative = Path(code_path.name) if code_path in entries else code_path.relative_to(code_root)
         target = codes / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         if code_path == inference_entry:
@@ -334,14 +339,14 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
     origin_root, resource_root = _origin_resource_location(code_root)
     info = {
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "entry": entry_path.relative_to(code_root).as_posix(),
+        "entry": entry_path.name,
         "model_class": f"{model_class.__module__}.{model_class.__qualname__}",
         "components": components,
         "code_root": str(codes),
         "code_sha256": manifest,
         "origin_code_root": origin_root,
         "inference": {
-            "entry": inference_entry.relative_to(code_root).as_posix(),
+            "entry": inference_entry.name,
             "config": "configs/cfg_infer.yaml", "code_root": str(codes), "code_sha256": inference_manifest,
             "resource_root": resource_root,
         },

@@ -1,13 +1,22 @@
-"""组装二维 DOA 目标提取的训练组件，支持配置覆盖的单文件 YAML 训练。"""
+"""组装待接入真实模型的盲多路分离的训练组件，支持配置覆盖的单文件 YAML 训练。"""
+
+import sys
+from pathlib import Path
+
+# 项目入口位于 scripts/training，冻结入口位于实验的 codes 目录。
+_ENTRY_PATH = Path(__file__).resolve()
+CODE_ROOT = _ENTRY_PATH.parent if _ENTRY_PATH.parent.name == "codes" else _ENTRY_PATH.parents[2]
+if str(CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(CODE_ROOT))
 
 import torch
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
-from models.JNF_CORE import CORE as Model
-from utils.data.dataloader_extraction import ExtractionDataset as Dataset
-from utils.losses.loss_hybrid import HybridLoss as Loss
-from utils.tasks.task_extraction import ExtractionTask as Task
+Model = None  # 接入时直接导入真实模型，并填写配置中的 network_config。
+from utils.data.dataloader_separation import SeparationDataset as Dataset
+from utils.losses.loss_si_sdr import SISDRLoss as Loss
+from utils.tasks.task_separation import SeparationTask as Task
 from utils.data.batch_adapter import collate_batch
 from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler
 from utils.evaluation.validation_metrics import SpeechMetrics
@@ -19,7 +28,7 @@ from utils.training.training_engine import TrainingEngine
 from utils.training.training_launcher import launch_training, training_process
 
 args = {
-    "config_path": configuration_path(__file__, "configs/cfg_train_2D.yaml"),  # 本次实验的完整配置路径。
+    "config_path": configuration_path(__file__, "configs/cfg_train_separation.yaml"),  # 本次实验的完整配置路径。
 }
 
 
@@ -60,7 +69,7 @@ def run(rank, config, world_size, port):
         if runtime["init_checkpoint"]:
             model.load_state_dict(load_model_weights(runtime["init_checkpoint"]), strict=True)
         loss = Loss(**config["loss"]).to(device)
-        task = Task(model, loss, dimension=2).to(device)
+        task = Task(model, loss).to(device)
         wrapped_task = DistributedDataParallel(
             task, device_ids=[device.index] if device.type == "cuda" else None,
         ) if world_size > 1 else task
@@ -82,8 +91,10 @@ def run(rank, config, world_size, port):
 
 def main(config_path=None, overrides=None, replace_sections=None):
     """加载所选配置及外部覆盖，返回本次单进程或分布式启动结果。"""
+    if Model is None:
+        raise ValueError("此入口尚未绑定实际模型，请先直接导入 Model 并填写 network_config")
     config = load_training_config(
-        args["config_path"] if config_path is None else config_path, Model, Dataset, Loss, "extraction_2d",
+        args["config_path"] if config_path is None else config_path, Model, Dataset, Loss, "separation",
         overrides=overrides, replace_sections=replace_sections,
     )
     return launch_training(run, config)

@@ -1,13 +1,22 @@
-"""组装逐 DOA 全说话人分离的训练组件，支持配置覆盖的单文件 YAML 训练。"""
+"""组装三维 DOA 目标提取的训练组件，支持配置覆盖的单文件 YAML 训练。"""
+
+import sys
+from pathlib import Path
+
+# 项目入口位于 scripts/training，冻结入口位于实验的 codes 目录。
+_ENTRY_PATH = Path(__file__).resolve()
+CODE_ROOT = _ENTRY_PATH.parent if _ENTRY_PATH.parent.name == "codes" else _ENTRY_PATH.parents[2]
+if str(CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(CODE_ROOT))
 
 import torch
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
 from models.SpatialNet_CORE import CORE as Model
-from utils.data.dataloader_separation import SeparationDataset as Dataset
+from utils.data.dataloader_extraction import ExtractionDataset as Dataset
 from utils.losses.loss_hybrid import HybridLoss as Loss
-from utils.tasks.task_doa_separation import DOASeparationTask as Task
+from utils.tasks.task_extraction import ExtractionTask as Task
 from utils.data.batch_adapter import collate_batch
 from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler
 from utils.evaluation.validation_metrics import SpeechMetrics
@@ -19,7 +28,7 @@ from utils.training.training_engine import TrainingEngine
 from utils.training.training_launcher import launch_training, training_process
 
 args = {
-    "config_path": configuration_path(__file__, "configs/cfg_train_doa_separation.yaml"),  # 本次实验的完整配置路径。
+    "config_path": configuration_path(__file__, "configs/cfg_train_3D.yaml"),  # 本次实验的完整配置路径。
 }
 
 
@@ -83,7 +92,7 @@ def run(rank, config, world_size, port):
 def main(config_path=None, overrides=None, replace_sections=None):
     """加载所选配置及外部覆盖，返回本次单进程或分布式启动结果。"""
     config = load_training_config(
-        args["config_path"] if config_path is None else config_path, Model, Dataset, Loss, "doa_separation",
+        args["config_path"] if config_path is None else config_path, Model, Dataset, Loss, "extraction_3d",
         overrides=overrides, replace_sections=replace_sections,
     )
     return launch_training(run, config)

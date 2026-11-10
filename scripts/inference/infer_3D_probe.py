@@ -1,6 +1,13 @@
 """从冻结实验显式绑定底座与 Probe，执行3D完整波形推理和原位评估。"""
 
+import sys
 from pathlib import Path
+
+# 项目入口位于 scripts 下，冻结入口直接位于实验 codes 目录。
+ENTRY_PATH = Path(__file__).resolve()
+CODE_ROOT = ENTRY_PATH.parent if ENTRY_PATH.parent.name == "codes" else ENTRY_PATH.parents[2]
+if str(CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(CODE_ROOT))
 
 from utils.inference.inference_launcher import inference_entry_main
 
@@ -10,7 +17,7 @@ Probe = None  # FROZEN_PROBE_IMPORT
 EXPECTED_TASK = "extraction_3d"
 
 args = {
-    "config_path": str(Path(__file__).resolve().parent / "configs" / "cfg_infer.yaml"),  # 完整推理配置路径。
+    "config_path": str(CODE_ROOT / "configs" / "cfg_infer.yaml"),  # 完整推理配置路径。
 }
 
 
