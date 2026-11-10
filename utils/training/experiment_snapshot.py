@@ -379,8 +379,7 @@ def record_resume(experiment_dir, config):
         "data_indices": _data_index_info(config),
         "data_roots": {
             key: {"csv_path": config[key]["csv_path"],
-                  "audio_root": config[key].get("data_path", str(Path(config[key]["csv_path"]).parent)),
-                  "target_root": config[key].get("clean_path")}
+                  "audio_root": str(Path(config[key]["csv_path"]).parent)}
             for key in ("train_dataset", "validation_dataset")
         },
         "environment": _environment_info(info.get("environment", {}).get("packages", {})),

@@ -35,7 +35,7 @@ network_config:
   doa_injection_depth: 6  # 正确方向注入前缀层数K，仅K6训练Probe
   layer_condition_fusion_mode: zero_condition  # 前缀后方向方式：zero_condition或remove
 
-data_root: /data/ssd1/wentao.hua/DataSet/CORE_DSE_Synthesis/Harder  # 统一CSV和音频数据根目录
+data_root: /path/to/Synthesis_3D_B  # 改为三维阵列 B 统一数据集的根目录
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径

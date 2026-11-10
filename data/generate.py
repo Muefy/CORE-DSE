@@ -1,6 +1,7 @@
 """从统一 YAML 生成二维或三维多麦语音数据及注册、逐词标注。"""
 
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -8,6 +9,16 @@ if PROJECT_ROOT.name == "codes":
     sys.dont_write_bytecode = True
 if sys.path[:1] != [str(PROJECT_ROOT)]:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+# 导入前检查命名空间，避免加载环境中其他同名包。
+try:
+    _data_spec = find_spec("data")
+except ValueError as error:
+    raise RuntimeError("无法确认 data 命名空间的来源") from error
+_data_paths = getattr(_data_spec, "submodule_search_locations", None) or ()
+if (getattr(_data_spec, "origin", None) is not None
+        or {Path(path).resolve() for path in _data_paths} != {PROJECT_ROOT / "data"}):
+    raise RuntimeError(f"data 命名空间应仅来自 {PROJECT_ROOT / 'data'}，请检查同名包或 PYTHONPATH")
 
 from data.output.synthesis_snapshot import verify_entry_snapshot
 from data.runtime.synthesis_args import load_synthesis_config

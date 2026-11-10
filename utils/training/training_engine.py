@@ -23,8 +23,7 @@ from utils.training.training_logger import TrainingLogger
 
 def _dataset_identity(dataset, options):
     """用索引内容与读取规则辨别数据，允许音频根目录迁移。"""
-    rules = {key: value for key, value in options.items()
-             if key not in {"data_path", "csv_path", "clean_path"}}
+    rules = {key: value for key, value in options.items() if key != "csv_path"}
     return {"class": f"{type(dataset).__module__}.{type(dataset).__qualname__}",
             "count": len(dataset), "rules": rules,
             "csv_sha256": hashlib.sha256(Path(options["csv_path"]).read_bytes()).hexdigest()}

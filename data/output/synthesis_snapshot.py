@@ -8,6 +8,7 @@ import json
 import platform
 import shutil
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
 import yaml
@@ -43,7 +44,7 @@ def verify_snapshot(code_root, expected_entry=None):
     if any(code_root.rglob("*.pyc")):
         raise ValueError("冻结代码目录包含未校验的 Python 字节码")
     actual = {path.relative_to(code_root).as_posix() for path in code_root.rglob("*.py")}
-    required = actual | {"requirements.txt", "data/__init__.py", "config.yaml"}
+    required = actual | {"requirements.txt", "config.yaml"}
     if set(hashes) != required or entry not in hashes or "reproduce.py" not in hashes:
         raise ValueError("快照代码清单不完整或含未登记的Python代码")
     for relative, expected in hashes.items():
@@ -62,14 +63,27 @@ def verify_snapshot(code_root, expected_entry=None):
 
 
 def verify_data_imports(code_root):
-    """确认已经导入的 data 根包和源码模块均来自冻结代码目录。"""
+    """检查 data 命名空间的搜索位置及已加载模块的来源。"""
     code_root = Path(code_root).resolve()
+    try:
+        spec = find_spec("data")
+    except ValueError as error:
+        raise RuntimeError("无法确认 data 命名空间的来源") from error
+    paths = getattr(spec, "submodule_search_locations", None) or ()
+    if (getattr(spec, "origin", None) is not None
+            or {Path(path).resolve() for path in paths} != {code_root / "data"}):
+        raise RuntimeError(f"data 命名空间应仅来自 {code_root / 'data'}，请检查同名包或 PYTHONPATH")
+
     for name, module in list(sys.modules.items()):
         if name == "data" or name.startswith("data."):
+            expected = code_root.joinpath(*name.split("."))
             filename = getattr(module, "__file__", None)
-            if name != "data" and not filename:
-                continue
-            if not filename or not Path(filename).resolve().is_relative_to(code_root):
+            if filename is not None:
+                valid = name != "data" and Path(filename).resolve() == expected.with_suffix(".py")
+            else:
+                locations = getattr(module, "__path__", None) or ()
+                valid = {Path(path).resolve() for path in locations} == {expected}
+            if not valid:
                 raise RuntimeError(f"已导入的合成包或模块不来自冻结代码：{name}，请使用独立进程")
 
 
@@ -102,7 +116,7 @@ def environment_information():
 def _local_code_files(entry_path, project_root):
     """沿显式本地导入收集依赖，仅冻结实际入口可达的合成模块。"""
     package_root = project_root / "data"
-    pending, seen = [Path(entry_path).resolve(), (package_root / "__init__.py").resolve()], set()
+    pending, seen = [Path(entry_path).resolve()], set()
     while pending:
         code_file = pending.pop()
         if code_file in seen:
@@ -141,22 +155,28 @@ def create_snapshot(root, entry_path, config):
     # 校验器只依赖标准库，在导入任何冻结模块前执行；驱动自身也纳入清单。
     driver = (
         '"""校验冻结代码，并在原数据集旁新建目录复现合成。"""\n\n'
-        'import hashlib\nimport json\nimport sys\nfrom pathlib import Path\n\n\n'
+        'import hashlib\nimport json\nimport sys\nfrom importlib.util import find_spec\nfrom pathlib import Path\n\n\n'
         + inspect.getsource(file_sha256) + '\n\n' + inspect.getsource(verify_snapshot)
         + '\n\n' + inspect.getsource(verify_data_imports)
-        + '\n\ndef main(output_root=None):\n'
-        + '    """先检查完整快照，再启动实际合成。"""\n'
+        + '\n\ndef _prepare_imports():\n'
+        + '    """在导入冻结模块前校验源码及命名空间。"""\n'
         + '    code_root = Path(__file__).resolve().parent\n'
         + f'    verify_snapshot(code_root, {entry_path.relative_to(project_root).as_posix()!r})\n'
-        + '    verify_data_imports(code_root)\n'
         + '    sys.dont_write_bytecode = True\n'
-        + '    sys.path.insert(0, str(code_root))\n'
+        + '    if sys.path[:1] != [str(code_root)]:\n'
+        + '        sys.path.insert(0, str(code_root))\n'
+        + '    verify_data_imports(code_root)\n'
+        + '    return code_root\n\n\n'
+        + 'def main(output_root=None):\n'
+        + '    """检查完整快照后启动实际合成。"""\n'
+        + '    code_root = _prepare_imports()\n'
         + f'    from {module} import main as generate\n'
         + '    if output_root is None:\n'
         + f'        base = code_root.parent.name.removesuffix({suffix!r})\n'
         + '        output_root = code_root.parent.with_name(base + "_reproduced")\n'
         + '    return generate(config_path=code_root / "config.yaml", output_root=output_root)\n\n\n'
         + 'if __name__ == "__main__":\n    main()\n'
+        + 'elif __name__ == "__mp_main__":\n    _prepare_imports()\n'
     )
     (code_root / "reproduce.py").write_text(driver, encoding="utf-8")
     environment = environment_information()

@@ -42,7 +42,7 @@ def workflow_identity(config, components, index_sha256=None):
     data = {}
     for name in ("train_dataset", "validation_dataset"):
         options = config[name]
-        data[name] = {"rules": {key: value for key, value in options.items() if key not in {"csv_path", "data_path", "clean_path"}},
+        data[name] = {"rules": {key: value for key, value in options.items() if key != "csv_path"},
                       "csv_sha256": index_sha256[name] if index_sha256 is not None else file_sha256(options["csv_path"])}
     definition = {"schema": 1, "workflow_kind": config["workflow_kind"], "components": components,
                   "task": config["task"], "network_config": config["network_config"], "probe": config["probe"],

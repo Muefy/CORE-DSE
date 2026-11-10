@@ -132,38 +132,32 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         raise ValueError("datasets 必须为非空列表")
     data_defaults = train.get("validation_dataset", {})
     names = set()
-    fields = {"name", "format", "root", "data_path", "clean_path", "csv_path", "dimension",
+    fields = {"name", "root", "csv_path", "dimension",
               "target_channel", "num_channels", "sample_rate", "target_count"}
     for item in datasets:
-        if not isinstance(item, dict) or set(item) - fields:
-            raise ValueError("每个 dataset 必须为映射且不能含未知参数")
+        if not isinstance(item, dict):
+            raise ValueError("每个 dataset 必须为映射")
+        if set(item) - fields:
+            raise ValueError(f"dataset 包含未知参数：{sorted(set(item) - fields)}")
         name = item.get("name")
         if not isinstance(name, str) or not name or name in names or name in {".", ".."} or any(char in name for char in '/\\:'):
             raise ValueError(f"dataset.name 必须为唯一的目录名称：{name!r}")
         names.add(name)
         root = absolute_path(item["root"], experiment) if item.get("root") is not None else experiment
         item["root"] = str(root)
-        for field in ("data_path", "clean_path", "csv_path"):
-            if item.get(field) is not None:
-                item[field] = str(absolute_path(item[field], root))
-            else:
-                item[field] = None
+        if item.get("csv_path") is None:
+            raise ValueError("每个测试集必须显式提供 csv_path")
+        item["csv_path"] = str(absolute_path(item["csv_path"], root))
         defaults = {
             "sample_rate": data_defaults.get("sample_rate", 16000),
             "num_channels": train["network_config"].get("n_channels", data_defaults.get("num_channels", 6)),
             "target_channel": data_defaults.get("target_channel", 0),
             "dimension": data_defaults.get("dimension", 3 if expected_task in {"extraction_3d", "doa_separation"} else 2),
-            "format": "unified", "target_count": None,
+            "target_count": None,
         }
         for field, value in defaults.items():
             if item.get(field) is None:
                 item[field] = copy.deepcopy(value)
-        if item["format"] not in {"unified", "legacy_normal", "legacy_hard", "legacy_harder"}:
-            raise ValueError("dataset.format 必须显式选择统一格式或三种真实旧格式")
-        if not item["csv_path"]:
-            raise ValueError("每个测试集必须显式提供 csv_path")
-        if item["format"] == "unified" and (item["data_path"] is not None or item["clean_path"] is not None):
-            raise ValueError("统一格式只使用 CSV 内路径，data_path/clean_path 仅用于专用旧格式")
         for field in ("sample_rate", "num_channels"):
             if type(item[field]) is not int or item[field] < 1:
                 raise ValueError(f"dataset.{field} 必须为正整数")

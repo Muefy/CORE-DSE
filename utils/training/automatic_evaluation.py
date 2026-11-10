@@ -172,7 +172,7 @@ def validate_completed_resume(completed, config, code_root, model_class=None, lo
             raise ValueError(f"终轮续训身份已改变：{key}，请新建实验")
     for section in ("train_dataset", "validation_dataset"):
         options = config[section]
-        rules = {key: value for key, value in options.items() if key not in {"data_path", "csv_path", "clean_path"}}
+        rules = {key: value for key, value in options.items() if key != "csv_path"}
         saved = identity.get(section, {})
         if saved.get("class") != class_name(dataset_class, "Dataset"):
             raise ValueError(f"终轮续训Dataset类已改变：{section}")

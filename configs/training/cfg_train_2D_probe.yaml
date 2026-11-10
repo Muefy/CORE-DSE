@@ -32,7 +32,7 @@ network_config:
   dropout: 0.0  # 模型Dropout概率
   fe_projection_dim: null  # 主干输入投影通道数，null保持原维度
 
-data_root: /data/ssd1/wentao.hua/DataSet/CORE_DSE_Synthesis/Normal  # 统一CSV和音频数据根目录
+data_root: /path/to/Synthesis_2D_A  # 改为二维阵列 A 统一数据集的根目录
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径

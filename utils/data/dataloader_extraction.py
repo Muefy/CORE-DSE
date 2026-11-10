@@ -28,7 +28,7 @@ class OfflineWaveDataset(Dataset):
     def __init__(self, csv_path, length_in_seconds=4, sample_rate=16000,
                  random_start_point=False, train=True, seed=10, num_channels=6,
                  num_data_tot=None, target_channel=0):
-        """配置统一索引及波形读取参数，旧目录推断仅由专用 Legacy 提供。"""
+        """配置统一索引及同步波形读取参数。"""
         self.csv_path = Path(csv_path).expanduser().resolve()
         self.sample_rate = _integer(sample_rate, "sample_rate", 1)
         if isinstance(length_in_seconds, bool) or not isinstance(length_in_seconds, (int, float)) or not math.isfinite(length_in_seconds) or length_in_seconds <= 0:
@@ -49,7 +49,7 @@ class OfflineWaveDataset(Dataset):
         self.target_counts = [sample["target_count"] for sample in self.samples]
 
     def _load_metadata(self, num_data_tot):
-        """仅解析当前任务的统一元数据，不猜测旧 CSV 格式。"""
+        """解析当前任务的统一元数据。"""
         return read_metadata(self.csv_path, self.TASK, num_data_tot=num_data_tot)
 
     def set_epoch(self, epoch):

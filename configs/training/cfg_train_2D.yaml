@@ -19,7 +19,7 @@ network_config:
   conv_groups: 16  # 时间卷积分组数
   dropout: 0.0  # 模型随机丢弃概率
 
-data_root: /data/ssd1/wentao.hua/DataSet/CORE_DSE_Synthesis/Normal  # 数据集根目录，训练与验证路径在下方引用
+data_root: /path/to/Synthesis_2D_A  # 改为二维阵列 A 统一数据集的根目录
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径

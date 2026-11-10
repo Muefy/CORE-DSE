@@ -231,9 +231,8 @@ def load_training_config(
             raise ValueError(f"{section} 的 seed/train 必须与运行任务一致")
         if not train and options.get("random_start_point", False):
             raise ValueError("验证必须使用固定起点")
-        for field in ("data_path", "csv_path", "clean_path"):
-            if options.get(field):
-                options[field] = _resolve_path(options[field], project_root, f"{section}.{field}")
+        if options.get("csv_path"):
+            options["csv_path"] = _resolve_path(options["csv_path"], project_root, f"{section}.csv_path")
         if options["num_channels"] != channels:
             raise ValueError(f"{section} 通道数与模型不符")
         validate_constructor(dataset_class, options, section)

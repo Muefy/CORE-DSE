@@ -9,7 +9,6 @@ from pathlib import Path, PureWindowsPath
 
 
 TASKS = {"enhancement", "extraction_2d", "extraction_3d", "separation", "doa_separation"}
-FORMATS = {"unified", "legacy_normal", "legacy_hard", "legacy_harder"}
 SYNTHESIS_COLUMNS = ("sample_id", "mixture_path", "target_paths", "speaker_doas_deg", "num_speakers", "target_index")
 
 
@@ -103,22 +102,12 @@ def _relative_audio_path(value, csv_path, field):
     return (Path(csv_path).resolve().parent / path).resolve()
 
 
-def parse_dataset_row(row, csv_path, task, *, require_targets=True, target_count=None,
-                      format="unified", data_path=None, clean_path=None):
+def parse_dataset_row(row, csv_path, task, *, require_targets=True, target_count=None):
     """按任务解析一行元数据；无参考推理不检查目标文件，也不虚构场景人数。"""
-    if task not in TASKS or format not in FORMATS:
-        raise ValueError(f"未知 task 或 format：{task!r}，{format!r}")
+    if task not in TASKS:
+        raise ValueError(f"未知数据任务：{task!r}")
     if not isinstance(row, Mapping):
         raise TypeError("元数据行必须为映射")
-    if format != "unified":
-        from utils.data.dataloader_legacy_extraction import parse_legacy_dataset_row
-
-        return parse_legacy_dataset_row(
-            row, csv_path, task, format=format, require_targets=require_targets,
-            target_count=target_count, data_path=data_path, clean_path=clean_path,
-        )
-    if data_path is not None or clean_path is not None:
-        raise ValueError("统一格式仅使用 CSV 中的路径，data_path/clean_path 只用于专用旧格式")
     sample_id = row.get("sample_id")
     if not isinstance(sample_id, str) or not sample_id.strip():
         raise ValueError("sample_id 必须为非空字符串")
@@ -172,8 +161,7 @@ def parse_dataset_row(row, csv_path, task, *, require_targets=True, target_count
     return result
 
 
-def read_metadata(csv_path, task, *, require_targets=True, target_count=None, format="unified",
-                  data_path=None, clean_path=None, num_data_tot=None):
+def read_metadata(csv_path, task, *, require_targets=True, target_count=None, num_data_tot=None):
     """读取并校验完整 CSV，训练和全长推理共用唯一的元数据解释。"""
     path = Path(csv_path).expanduser().resolve()
     if not path.is_file():
@@ -184,6 +172,9 @@ def read_metadata(csv_path, task, *, require_targets=True, target_count=None, fo
         reader = csv.DictReader(stream)
         if not reader.fieldnames or len(reader.fieldnames) != len(set(reader.fieldnames)):
             raise ValueError(f"CSV 表头为空或包含重复列：{path}")
+        missing = {"sample_id", "mixture_path"} - set(reader.fieldnames)
+        if missing:
+            raise ValueError(f"统一 CSV 缺少必需列 {sorted(missing)}：{path}")
         rows = list(reader)
     if num_data_tot is not None:
         rows = rows[:num_data_tot]
@@ -194,7 +185,6 @@ def read_metadata(csv_path, task, *, require_targets=True, target_count=None, fo
                 raise ValueError("CSV 行的字段数量超过表头")
             sample = parse_dataset_row(
                 row, path, task, require_targets=require_targets, target_count=target_count,
-                format=format, data_path=data_path, clean_path=clean_path,
             )
             if sample["sample_id"] in known:
                 raise ValueError(f"sample_id 重复：{sample['sample_id']}")

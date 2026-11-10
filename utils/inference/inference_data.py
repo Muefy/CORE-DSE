@@ -56,10 +56,9 @@ def audio_identity(path, channel=None):
 
 
 def build_samples(dataset, task, for_evaluation=False, sample_ids=None):
-    """按显式格式解析元数据，完整读取不裁剪，纯推理不访问目标音频。"""
+    """解析统一元数据并读取完整音频，纯推理只访问混合音频。"""
     samples = read_metadata(
         dataset["csv_path"], task, require_targets=False, target_count=dataset.get("target_count"),
-        format=dataset["format"], data_path=dataset.get("data_path"), clean_path=dataset.get("clean_path"),
     )
     if sample_ids is not None:
         selected = set(sample_ids)
@@ -108,7 +107,7 @@ def input_identity(dataset, samples, task, count_conditioned=False):
                             "query_target_count": sample["target_count"] if count_conditioned else None})
     return {"input_sha256": json_sha256({"task": task, "samples": definitions}),
             "csv_path": dataset["csv_path"], "csv_sha256": file_sha256(dataset["csv_path"]),
-            "format": dataset["format"], "samples": definitions,
+            "samples": definitions,
             "audio_files": [sample["mixture_identity"] for sample in samples]}
 
 

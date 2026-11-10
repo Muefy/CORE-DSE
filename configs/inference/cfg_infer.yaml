@@ -19,11 +19,8 @@ checkpoint:
 
 datasets:
   - name: test  # 当前 run 中唯一的测试集名称
-    format: unified  # unified、legacy_normal、legacy_hard 或 legacy_harder
-    root: null  # 相对 CSV/旧目录参数的显式基准，null 使用实验目录
-    csv_path: null  # 统一 CSV 或所选专用旧格式的原始 CSV
-    data_path: null  # 只用于旧格式 noisy 目录，null 使用 CSV 同级 noisy
-    clean_path: null  # 只用于旧格式 clean 目录，null 使用 CSV 同级 clean
+    root: null  # 相对 CSV 路径的基准，null 使用实验目录
+    csv_path: null  # 统一测试集 CSV
     dimension: null  # 2 或 3；null 沿用训练方向维度
     sample_rate: null  # null 沿用训练采样率，不隐式重采样
     num_channels: null  # null 沿用模型输入通道数

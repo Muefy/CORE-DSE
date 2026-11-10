@@ -11,11 +11,8 @@ sample_ids: []  # 必填字符串列表，如 ["0001", "0008"]，不按数值猜
 
 datasets:
   - name: test  # 唯一测试集名称
-    format: unified  # 统一 CSV 或显式 legacy_normal、legacy_hard、legacy_harder
-    root: null  # 相对 CSV/旧目录参数的基准
-    csv_path: null  # 原始测试集索引，绘图严格要求目标参考
-    data_path: null  # 仅旧格式 noisy 目录
-    clean_path: null  # 仅旧格式 clean 目录
+    root: null  # 相对 CSV 路径的基准，null 使用实验目录
+    csv_path: null  # 统一测试集 CSV，绘图需要目标参考
     dimension: null  # null 沿用训练方向维度
     sample_rate: null  # null 沿用训练采样率
     num_channels: null  # null 沿用模型通道数
