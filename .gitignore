@@ -1,0 +1,10 @@
+# Python缓存及运行产物。
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+/experiments/
+*.tmp
+# 评估模型共享资源留在原项目，不进入 Git 或实验快照。
+/utils/evaluation/pretrained/**/*.onnx
+/utils/evaluation/pretrained/**/*.tar

@@ -1,0 +1,92 @@
+paths:
+  librispeech_root: /data/ssd1/wentao.hua/DataSet/LibriSpeech
+  noise_root: /data/ssd1/wentao.hua/DataSet/DNS3_Noise
+  save_root: /data/ssd1/yifei.yang/DataSets/SimMC/${scene.name}  # 运行时追加 _2D_ArrayA
+
+dataset:
+  splits: [train, valid, test]  # 仅生成测试集时改为 [test]
+  sample_rate: 16000
+  wav_subtype: PCM_16
+  noise_split_ratios: [0.8, 0.1, 0.1]  # 按 train、valid、test 划分噪声文件
+
+array:
+  array_id: A  # A 六麦圆阵、B 八麦矩形阵或 custom
+  microphone_positions_m: null  # custom 时填写按通道顺序排列的 [x, y, z] 坐标
+  array_height: [0.5, 2.0]  # 阵列中心高度范围，单位米
+
+scene:
+  name: Easy  # 输出目录的场景名
+  dimension: 2D  # 说话人与阵列中心同高
+  room_dimensions: [[3.0, 10.0], [3.0, 10.0], [2.5, 3.0]]  # 长、宽、高的范围，单位米
+  rt60: [0.10, 0.40]  # 请求混响时间范围，单位秒
+  min_wall_distance: 0.5
+  speaker_count: [2, 5]  # 固定整数或 [最少人数, 最多人数]
+  speaker_probabilities: [0.25, 0.25, 0.25, 0.25]
+  speaker_distance: [0.5, 3.0]
+  noise_distance: [0.5, 3.0]
+  min_speaker_angle_deg: 30.0  # 说话人最小夹角，单位度
+  elevation_deg: [0.0, 0.0]
+  diffuse_probability: 0.0  # 仅使用点噪声
+
+acoustics:
+  rir_mode: ism  # ism 为镜像源法，hybrid 额外使用射线追踪
+  target_type: both  # dry 对齐干声、early_reb 早期混响，both 保存两套
+  early_ms: 50.0
+  significant_threshold: 0.0001  # 首个显著 RIR 采样点的相对阈值
+  sound_speed: 343.0
+  hybrid_max_order: 3  # 混合渲染的镜像源法最高阶数
+
+mixing:
+  snr_db: [-10.0, 5.0]
+  sir_db: [-5.0, 5.0]
+  peak_limit: 0.9
+
+annotation:
+  enrollment_count: 3  # 每位说话人独立的注册片段数
+  enrollment_duration: 5.0  # 单条注册语音时长，单位秒
+  word_guard_ms: 10.0  # 词边界保护区
+  target_tail_guard_ms: 50.0  # 混合语音最后一个完整词后的保护量
+  max_tail_padding_ms: 250.0  # 混合语音末尾允许补零的上限
+  speech_max_retries: 32  # 同一说话人的词级片段重试上限
+
+runtime:
+  seed: 0
+  num_workers: 32
+  threads_per_worker: 1
+  scene_max_trials: 25
+  direction_max_trials: 2000
+  sample_max_retries: 10
+
+train:
+  paths:
+    speech_csvs:
+      - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-100.csv
+      - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-360.csv
+    word_timestamps: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/train.words.jsonl
+  dataset:
+    sample_count: 100000
+    duration: 4.0  # 混合与监督波形时长，单位秒
+  mixing:
+    rms_dbfs: [-35.0, -15.0]
+
+valid:
+  paths:
+    speech_csvs:
+      - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/dev-clean.csv
+    word_timestamps: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/valid.words.jsonl
+  dataset:
+    sample_count: 1000
+    duration: 4.0
+  mixing:
+    rms_dbfs: -25.0
+
+test:
+  paths:
+    speech_csvs:
+      - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/test-clean.csv
+    word_timestamps: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/test.words.jsonl
+  dataset:
+    sample_count: 1000
+    duration: 10.0
+  mixing:
+    rms_dbfs: -25.0

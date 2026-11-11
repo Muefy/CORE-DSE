@@ -1,0 +1,66 @@
+exp_info: |  # 可自由填写的多行实验描述
+  接入入口：请直接导入实际模型，并补齐模型构造参数。
+
+network: Enhancement  # 自定义模型或实验名称，用于输出目录及记录
+
+network_config: {}  # 接入实际模型后填写对应构造参数
+
+data_root: /path/to/offline_enhancement  # 数据集根目录，训练与验证路径在下方引用
+
+train_dataset:
+  csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
+  sample_rate: 16000  # 音频采样率，单位 Hz
+  length_in_seconds: 4  # 截取片段长度，单位秒
+  random_start_point: false  # 训练是否随机裁剪；验证必须为 false
+
+validation_dataset:
+  csv_path: ${data_root}/valid/valid.csv  # 对应索引 CSV 路径
+  sample_rate: 16000  # 音频采样率，单位 Hz
+  length_in_seconds: 4  # 截取片段长度，单位秒
+  random_start_point: false  # 训练是否随机裁剪；验证必须为 false
+
+loss:
+  n_fft: 512  # 损失频谱的 FFT 点数
+  hop_len: 256  # 损失频谱的帧移采样点数
+  win_len: 512  # 损失频谱的窗长采样点数
+  compress_factor: 0.3  # 复频谱幅度压缩指数
+  eps: 1.0e-12  # 数值稳定项
+  lamda_ri: 30  # 实部与虚部损失权重
+  lamda_mag: 70  # 幅度谱损失权重
+
+trainer:
+  epochs: 250  # 完整训练 epoch 数
+  exp_path: ../../EXP_Results/SimMC/${network}  # 实验目录前缀，引用上方自定义 network 名称
+  global_batch_size: 8  # global batch size，按每次更新使用的 mixture 数计
+  micro_batch_size: 2  # 每个进程每次前向的 micro-batch size
+  validation_batch_size: 4  # 每个进程的 validation batch size
+  samples_per_epoch: 10000  # 每个 epoch 无放回抽取的 mixture 数
+  clip_grad_norm: 3.0  # 梯度范数裁剪上限
+  keep_top_k: 5  # 各验证榜单保留数量，固定为 5
+
+optimizer:
+  type: Adam  # 优化器：Adam 或 AdamW
+  lr: 0.001  # 预热结束后的峰值学习率
+  betas: [0.9, 0.999]  # Adam 一阶和二阶动量系数
+  eps: 1.0e-08  # 数值稳定项
+  weight_decay: 0.0  # 权重衰减系数
+  amsgrad: false  # 是否启用 AMSGrad
+
+scheduler:
+  type: warmup_cosine  # 学习率调度：warmup_cosine 或 plateau
+  warmup_ratio: 0.1  # warmup 占总 optimizer step 数的比例
+  min_lr: 1.0e-06  # 最低学习率
+
+runtime:
+  device: auto  # 运行设备：auto、cpu 或 cuda
+  gpu_ids: [0]  # 可见 GPU 编号列表
+  cpu_processes: 1  # CPU/Gloo 训练进程数
+  cpu_threads: 4  # 每个进程的 CPU 计算线程数
+  num_workers: 4  # 每个进程的数据读取 worker 数
+  seed: 10  # 唯一根随机种子
+  deterministic: false  # 是否严格使用确定性算子
+  resume_path: null  # 完整续训实验目录；不续训时为 null
+  init_checkpoint: null  # 新实验初始化权重，与 resume_path 互斥
+  log_interval: 20  # 进度显示的 micro-batch step 间隔
+  tensorboard: true  # 是否保存 TensorBoard 曲线
+  auto_evaluate: true  # 完成训练后自动运行冻结的推理评估入口

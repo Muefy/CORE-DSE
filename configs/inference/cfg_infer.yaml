@@ -1,0 +1,58 @@
+experiment_dir: null  # 目标训练实验目录；冻结入口可保持 null
+
+mode: infer_evaluate  # infer、evaluate 或 infer_evaluate
+
+output_names: [model]  # 普通实验仅 model；Probe 工作流可选 probe_ce、probe_layer_1～6
+
+prediction_run: null  # evaluate 时填写已有 <底座权重stem>_outputs 根目录，原位更新评估
+
+checkpoint:
+  metric: loss  # 默认按 LOSS 榜选择权重，可选 loss、pesq、si_sdr
+  rank: 1  # 榜单名次，从 1 开始
+  file: null  # 显式权重文件；相对路径以实验 checkpoints 为基准，优先于榜单
+
+datasets:
+  - name: test  # 当前 run 中唯一的测试集名称
+    root: null  # 相对 CSV 路径的基准，null 使用实验目录
+    csv_path: auto  # auto 使用训练数据集的 test/test.csv；也可填写其他测试集 CSV
+    dimension: null  # 2 或 3；null 沿用训练方向维度
+    sample_rate: null  # null 沿用训练采样率，不隐式重采样
+    num_channels: null  # null 沿用模型输入通道数
+    target_channel: null  # 目标文件及混合比较通道，null 沿用训练设置，默认0
+    target_count: null  # 无标签时可固定输出数量；固定输出模型允许首次前向推导
+
+runtime:
+  device: auto  # auto、cpu 或 cuda；显式 cuda 不会回退到 CPU
+  gpu_ids: [0]  # 当前父进程可见 GPU 中的编号，每卡独立处理不同 mixture
+  cpu_threads: 4  # 每个推理 worker 的 CPU 线程数
+  metric_device: cpu  # 公共评估主进程使用 cpu 或可见第0张卡的 cuda
+  seed: 10  # 全部随机流的根种子
+  deterministic: false  # 是否强制确定性算子
+
+metrics:
+  signal:
+    snr: true  # SNR
+    snri: true  # 相对 mixture 参考通道的 SNR 改善量
+    si_snr: true  # SI-SNR
+    si_snri: true  # SI-SNR 改善量
+    sdr: true  # SDR
+    sdri: true  # SDR 改善量
+    si_sdr: true  # SI-SDR
+    si_sdri: true  # SI-SDR 改善量
+
+  perceptual:
+    pesq: true  # PESQ
+    stoi: true  # STOI
+    estoi: true  # ESTOI
+
+  separation:
+    sir: true  # SIR，仅真实多源分离参考适用
+    sar: true  # SAR，仅真实多源分离参考适用
+
+  non_intrusive:
+    dnsmos: true  # DNSMOS 的 OVRL、SIG、BAK、P808 四项
+    nisqa: true  # NISQA
+    srmr: true  # SRMR
+
+resources:
+  root: null  # null 读取原项目 utils/evaluation/pretrained；仅资源模型从该目录读取

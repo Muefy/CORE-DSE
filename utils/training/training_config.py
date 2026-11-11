@@ -1,0 +1,241 @@
+"""读取完整 YAML，先应用配置节替换和字段覆盖，再展开引用并校验任务与训练参数。"""
+
+import copy
+import inspect
+import math
+from pathlib import Path
+
+from omegaconf import OmegaConf
+from omegaconf.errors import OmegaConfBaseException
+
+
+def configuration_path(entry_path, default_path):
+    """让普通入口读取项目配置，让冻结入口读取实验根目录配置。"""
+    folder = Path(entry_path).resolve().parent
+    frozen = folder.parent / "config.yaml"
+    code_root = Path(__file__).resolve().parents[2]
+    return str(frozen if folder.name == "codes" and frozen.is_file() else code_root / default_path)
+
+
+def format_yaml_sections(text):
+    """在 YAML 顶层配置大类之间保留一个空行。"""
+    lines = []
+    for line in text.splitlines():
+        if line and not line[0].isspace() and not line.startswith(("#", "---")) and ":" in line:
+            if lines and lines[-1].strip():
+                lines.append("")
+        lines.append(line)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _read_config(path):
+    """只读取指定 YAML 文件，拒绝任何外部配置合并。"""
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"训练配置不存在：{path}")
+    loaded = OmegaConf.load(path)
+    if not OmegaConf.is_dict(loaded):
+        raise ValueError(f"配置必须是映射：{path}")
+    if "includes" in loaded:
+        raise ValueError("不再支持 includes，请将本次实验的完整参数写入同一个 YAML")
+    return loaded
+
+
+def _copy_mapping(value, label):
+    """复制普通字典或 OmegaConf 映射，并保留尚未展开的变量引用。"""
+    if OmegaConf.is_dict(value):
+        return OmegaConf.to_container(value, resolve=False)
+    if isinstance(value, dict):
+        return copy.deepcopy(value)
+    raise ValueError(f"{label} 必须是字典或 OmegaConf 映射")
+
+
+def apply_config_overrides(loaded, overrides=None, replace_sections=None):
+    """不修改输入，先整体替换指定顶层配置节，再递归合并字段覆盖。"""
+    config = OmegaConf.create(_copy_mapping(loaded, "训练配置"))
+    if replace_sections is not None:
+        replacements = _copy_mapping(replace_sections, "replace_sections")
+        for section, value in replacements.items():
+            if not isinstance(section, str) or not section or "." in section:
+                raise ValueError("replace_sections 的键必须是顶层配置节名称")
+            config[section] = value
+    if overrides is not None:
+        config = OmegaConf.merge(config, _copy_mapping(overrides, "overrides"))
+    if "includes" in config:
+        raise ValueError("不再支持 includes，请将本次实验的完整参数写入同一个 YAML")
+    return config
+
+
+def validate_constructor(component, options, label):
+    """在创建组件前检查未知参数和缺失必填参数。"""
+    if component is None:
+        raise ValueError(f"{label}尚未绑定，请在训练入口直接导入实际组件")
+    if not isinstance(options, dict):
+        raise ValueError(f"{label}参数必须是映射")
+    try:
+        signature = inspect.signature(component)
+        signature.bind(**options)
+    except TypeError as error:
+        raise ValueError(f"{label}构造参数错误：{error}") from error
+    if inspect.isclass(component) and any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in signature.parameters.values()
+    ):
+        accepted = set()
+        for base in component.__mro__:
+            parameters = inspect.signature(base).parameters
+            accepted.update(name for name, parameter in parameters.items() if parameter.kind in {
+                inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+            })
+            if not any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+                unknown = set(options) - accepted
+                if unknown:
+                    raise ValueError(f"{label}存在未知参数：{sorted(unknown)}")
+                break
+
+
+def _check_fields(config, section, allowed, required):
+    """检查一节配置的映射类型、未知字段和必填字段。"""
+    if not isinstance(config[section], dict):
+        raise ValueError(f"{section} 必须是映射")
+    unknown = set(config[section]) - allowed
+    missing = required - set(config[section])
+    if unknown:
+        raise ValueError(f"{section} 存在未知字段：{sorted(unknown)}")
+    if missing:
+        raise ValueError(f"{section} 缺少必填字段：{sorted(missing)}")
+
+
+def _resolve_path(value, project_root, label):
+    """按项目根目录解析显式路径，拒绝空路径或非字符串值。"""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} 必须是非空路径字符串")
+    path = Path(value).expanduser()
+    return str((path if path.is_absolute() else project_root / path).resolve())
+
+
+def _validate_finite_values(value, location="config"):
+    """递归拒绝非有限数值，避免NaN绕过范围判断。"""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _validate_finite_values(item, f"{location}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _validate_finite_values(item, f"{location}[{index}]")
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{location} 必须为有限数值")
+
+
+def load_training_config(
+    path, model_class, dataset_class, loss_class, expected_task,
+    overrides=None, replace_sections=None,
+):
+    """先替换配置节和覆盖字段，再注入任务、展开变量并校验实际训练参数。"""
+    if model_class is None:
+        raise ValueError("此入口尚未绑定实际模型，请先直接导入 Model 并填写 network_config")
+    if not isinstance(expected_task, str) or not expected_task:
+        raise ValueError("训练入口必须提供非空 expected_task")
+    loaded = apply_config_overrides(_read_config(path), overrides, replace_sections)
+    if "network" not in loaded:
+        raise ValueError("训练配置必须显式填写非空 network 名称")
+    if "task" in loaded and loaded["task"] != expected_task:
+        raise ValueError(f"配置元数据 task={loaded['task']} 与入口绑定 {expected_task} 不符")
+    loaded["task"] = expected_task
+    try:
+        config = OmegaConf.to_container(loaded, resolve=True, throw_on_missing=True)
+    except OmegaConfBaseException as error:
+        raise ValueError(f"训练配置变量展开失败，请检查同文件字段引用：{error}") from error
+    _validate_finite_values(config)
+    project_root = Path(__file__).resolve().parents[2]
+    allowed = {"network", "network_config", "task", "exp_info", "data_root", "trainer",
+               "runtime", "optimizer", "scheduler", "loss", "train_dataset", "validation_dataset"}
+    unknown = set(config) - allowed
+    missing = allowed - {"data_root"} - set(config)
+    if unknown:
+        raise ValueError(f"未知顶层配置：{sorted(unknown)}")
+    if missing:
+        raise ValueError(f"训练配置缺少必填大类：{sorted(missing)}")
+    if not isinstance(config["exp_info"], str):
+        raise ValueError("exp_info 必须为字符串，可使用 YAML 多行字符串")
+    if not isinstance(config["network"], str) or not config["network"].strip():
+        raise ValueError("network 必须是非空名称字符串，可与模型模块名不同")
+    schemas = {
+        "trainer": {"epochs", "exp_path", "global_batch_size", "micro_batch_size", "validation_batch_size", "samples_per_epoch", "clip_grad_norm", "keep_top_k"},
+        "runtime": {"device", "gpu_ids", "cpu_processes", "num_workers", "seed", "deterministic", "resume_path", "init_checkpoint", "log_interval", "tensorboard", "cpu_threads", "auto_evaluate"},
+        "scheduler": {"type", "warmup_ratio", "min_lr", "factor", "patience", "threshold", "threshold_mode", "cooldown", "eps"},
+    }
+    for section, keys in schemas.items():
+        if not isinstance(config[section], dict):
+            raise ValueError(f"{section} 必须是映射")
+        required = keys if section != "scheduler" else {"type", "min_lr"}
+        if section == "scheduler" and config[section].get("type") == "warmup_cosine":
+            required.add("warmup_ratio")
+        _check_fields(config, section, keys, required)
+    for section in ("network_config", "optimizer", "loss", "train_dataset", "validation_dataset"):
+        if not isinstance(config[section], dict):
+            raise ValueError(f"{section} 必须是映射")
+    if not {"type", "lr"} <= set(config["optimizer"]):
+        raise ValueError("optimizer 必须显式配置 type 和 lr")
+    for key in ("epochs", "global_batch_size", "micro_batch_size", "validation_batch_size", "samples_per_epoch", "keep_top_k"):
+        if type(config["trainer"][key]) is not int or config["trainer"][key] < 1:
+            raise ValueError(f"trainer.{key} 必须为正整数")
+    if config["trainer"]["keep_top_k"] != 5:
+        raise ValueError("首版检查点固定保留每榜前5")
+    runtime = config["runtime"]
+    for field in ("resume_path", "init_checkpoint"):
+        if runtime[field]:
+            runtime[field] = _resolve_path(runtime[field], project_root, f"runtime.{field}")
+    config["trainer"]["exp_path"] = _resolve_path(
+        config["trainer"]["exp_path"], project_root, "trainer.exp_path"
+    )
+    if runtime["resume_path"] and runtime["init_checkpoint"]:
+        raise ValueError("完整续训与权重初始化不能同时配置")
+    if runtime["device"] not in {"auto", "cpu", "cuda"}:
+        raise ValueError("runtime.device 必须是 auto、cpu 或 cuda")
+    for key in ("cpu_processes", "log_interval", "cpu_threads"):
+        if type(runtime[key]) is not int or runtime[key] < 1:
+            raise ValueError(f"runtime.{key} 必须为正整数")
+    if type(runtime["num_workers"]) is not int or runtime["num_workers"] < 0:
+        raise ValueError("runtime.num_workers 必须为非负整数")
+    if type(runtime["seed"]) is not int or not 0 <= runtime["seed"] < 2**32:
+        raise ValueError("runtime.seed 必须为[0,2^32)整数")
+    for field in ("deterministic", "tensorboard", "auto_evaluate"):
+        if not isinstance(runtime[field], bool):
+            raise ValueError(f"runtime.{field} 必须为布尔值")
+    if type(config["trainer"]["clip_grad_norm"]) not in (int, float) or config["trainer"]["clip_grad_norm"] <= 0:
+        raise ValueError("梯度裁剪阈值必须为正数")
+    schedule_type = config["scheduler"]["type"]
+    scheduler_allowed = {
+        "warmup_cosine": {"type", "warmup_ratio", "min_lr"},
+        "plateau": {"type", "min_lr", "factor", "patience", "threshold", "threshold_mode", "cooldown", "eps"},
+    }
+    if schedule_type not in scheduler_allowed or set(config["scheduler"]) - scheduler_allowed[schedule_type]:
+        raise ValueError("scheduler类型无效或包含其他调度类型的参数")
+    for name in ("patience", "cooldown"):
+        value = config["scheduler"].get(name, 0)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"scheduler.{name} 必须为非负整数")
+    if type(runtime["gpu_ids"]) is not list or any(type(item) is not int or item < 0 for item in runtime["gpu_ids"]):
+        raise ValueError("runtime.gpu_ids 必须是非负整数列表")
+    channels = config["network_config"].get("n_channels")
+    if type(channels) is not int or channels < 1:
+        raise ValueError("network_config.n_channels 必须显式为正整数")
+    validate_constructor(model_class, config["network_config"], "模型")
+    validate_constructor(loss_class, config["loss"], "损失")
+    for section, train in (("train_dataset", True), ("validation_dataset", False)):
+        options = config[section]
+        options.setdefault("seed", runtime["seed"])
+        options.setdefault("num_channels", channels)
+        options.setdefault("train", train)
+        if options["seed"] != runtime["seed"] or options["train"] != train:
+            raise ValueError(f"{section} 的 seed/train 必须与运行任务一致")
+        if not train and options.get("random_start_point", False):
+            raise ValueError("验证必须使用固定起点")
+        if options.get("csv_path"):
+            options["csv_path"] = _resolve_path(options["csv_path"], project_root, f"{section}.csv_path")
+        if options["num_channels"] != channels:
+            raise ValueError(f"{section} 通道数与模型不符")
+        validate_constructor(dataset_class, options, section)
+    if config["train_dataset"].get("sample_rate", 16000) != config["validation_dataset"].get("sample_rate", 16000):
+        raise ValueError("训练和验证采样率必须一致")
+    return config

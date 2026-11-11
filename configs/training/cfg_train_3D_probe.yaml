@@ -1,0 +1,115 @@
+exp_info: |  # 可自由填写多行实验说明
+  阶段一训练底座并选择LOSS-best。
+  阶段二冻结底座，仅优化Probe原生MSE。
+
+network: SpatialNet_CORE_Probe  # 自定义实验名称标签，不用于选择模型
+
+network_config:
+  stft_length: 512  # STFT窗长及FFT点数
+  stft_shift: 256  # STFT帧移采样点数
+  sample_rate: 16000  # 模型实际音频采样率Hz
+  n_channels: 6  # 输入麦克风通道数
+  use_spectral_branch: true  # 启用频谱CE分支
+  spectral_num_blocks: 1  # 频谱CE条件融合块数
+  spectral_ce_hidden_dim: 64  # 频谱CE隐藏通道数
+  use_ipd_branch: true  # 启用空间IPD分支
+  ipd_num_blocks: 1  # 空间IPD条件融合块数
+  ipd_ce_hidden_dim: 64  # 空间IPD分支隐藏通道数
+  encoding_type: spherical_harmonic  # 方向编码方式
+  one_hot_num_classes: 360  # one-hot方位角类别数
+  fourier_order: 16  # Fourier方向编码阶数
+  spherical_order: 5  # 球谐方向编码阶数
+  condition_fusion_type: tf_gca  # 方向条件融合类型
+  tf_gca_mode: standard_folded  # TF-GCA计算方式
+  num_heads: 4  # 方向注意力头数
+  use_lgm: true  # 启用局部门控模块
+  ffn_multiplier: 1  # 融合前馈通道倍率
+  conv_mode: T-GConv  # LGM卷积模式
+  conv_groups: 16  # 卷积分组数量
+  temporal_kernel_size: 5  # 时间卷积核大小
+  frequency_kernel_size: 3  # 频率卷积核大小
+  dropout: 0.0  # 模型Dropout概率
+  fe_projection_dim: null  # 主干输入投影通道数，null保持原维度
+  doa_injection_depth: 6  # 正确方向注入前缀层数K，仅K6训练Probe
+  layer_condition_fusion_mode: zero_condition  # 前缀后方向方式：zero_condition或remove
+
+data_root: /data/ssd1/yifei.yang/DataSets/SimMC/Hard_3D_ArrayA  # 三维阵列 A 数据集根目录
+
+train_dataset:
+  csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
+  dimension: 3  # 方向格式：2 为方位角，3 为方位角与仰角
+  sample_rate: 16000  # 音频采样率，单位 Hz
+  length_in_seconds: 4  # 截取片段长度，单位秒
+  random_start_point: false  # 训练是否随机裁剪；验证必须为 false
+  num_data_tot: 100000  # 从索引中使用的最大样本数
+
+validation_dataset:
+  csv_path: ${data_root}/valid/valid.csv  # 对应索引 CSV 路径
+  dimension: 3  # 方向格式：2 为方位角，3 为方位角与仰角
+  sample_rate: 16000  # 音频采样率，单位 Hz
+  length_in_seconds: 4  # 截取片段长度，单位秒
+  random_start_point: false  # 训练是否随机裁剪；验证必须为 false
+
+loss:
+  n_fft: 512  # 损失频谱的 FFT 点数
+  hop_len: 256  # 损失频谱的帧移采样点数
+  win_len: 512  # 损失频谱的窗长采样点数
+  compress_factor: 0.3  # 复频谱幅度压缩指数
+  eps: 1.0e-12  # 数值稳定项
+  lamda_ri: 30  # 实部与虚部损失权重
+  lamda_mag: 70  # 幅度谱损失权重
+
+trainer:
+  epochs: 250  # 完整训练 epoch 数
+  exp_path: ../../EXP_Results/SimMC/${network}  # 实验目录前缀，引用上方自定义 network 名称
+  global_batch_size: 8  # global batch size，按每次更新使用的 mixture 数计
+  micro_batch_size: 2  # 每个进程每次前向的 micro-batch size
+  validation_batch_size: 4  # 每个进程的 validation batch size
+  samples_per_epoch: 10000  # 每个 epoch 无放回抽取的 mixture 数
+  clip_grad_norm: 3.0  # 梯度范数裁剪上限
+  keep_top_k: 5  # 各验证榜单保留数量，固定为 5
+
+optimizer:
+  type: Adam  # 优化器：Adam 或 AdamW
+  lr: 0.001  # 预热结束后的峰值学习率
+  betas: [0.9, 0.999]  # Adam 一阶和二阶动量系数
+  eps: 1.0e-08  # 数值稳定项
+  weight_decay: 0.0  # 权重衰减系数
+  amsgrad: false  # 是否启用 AMSGrad
+
+scheduler:
+  type: warmup_cosine  # 学习率调度：warmup_cosine 或 plateau
+  warmup_ratio: 0.1  # warmup 占总 optimizer step 数的比例
+  min_lr: 1.0e-06  # 最低学习率
+
+runtime:
+  device: auto  # 运行设备：auto、cpu 或 cuda
+  gpu_ids: [0]  # 可见 GPU 编号列表
+  cpu_processes: 1  # CPU/Gloo 训练进程数
+  cpu_threads: 4  # 每个进程的 CPU 计算线程数
+  num_workers: 4  # 每个进程的数据读取 worker 数
+  seed: 10  # 唯一根随机种子
+  deterministic: false  # 是否严格使用确定性算子
+  resume_path: null  # 完整续训实验目录；不续训时为 null
+  init_checkpoint: null  # 新实验初始化权重，与 resume_path 互斥
+  log_interval: 20  # 进度显示的 micro-batch step 间隔
+  tensorboard: true  # 是否保存 TensorBoard 曲线
+  auto_evaluate: true  # 完成训练后自动运行冻结的推理评估入口
+
+probe:
+  epochs: 10  # 阶段二完整epoch数
+  optimizer:
+    type: Adam  # 优化器：Adam 或 AdamW
+    lr: 0.001  # 预热结束后的峰值学习率
+    betas: [0.9, 0.999]  # Adam 一阶和二阶动量系数
+    eps: 1.0e-08  # 数值稳定项
+    weight_decay: 0.0  # 权重衰减系数
+    amsgrad: false  # 是否启用 AMSGrad
+  scheduler:
+    type: warmup_cosine  # 学习率调度：warmup_cosine 或 plateau
+    warmup_ratio: 0.1  # warmup 占总 optimizer step 数的比例
+    min_lr: 1.0e-06  # 最低学习率
+  clip_grad_norm: 3.0  # 每个head独立梯度裁剪范数上限
+  loss:
+    kind: complex_spectrum  # 原生MSE监督类型
+  feature_names: [ce, layer_1, layer_2, layer_3, layer_4, layer_5, layer_6]  # 实际训练的内部特征名称
