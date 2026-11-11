@@ -14,7 +14,6 @@ CORE-DSE/
 │   ├── inference/          # 推理与评估入口
 │   └── visualization/      # Probe 可视化入口
 ├── utils/                  # 数据读取、损失和公共运行组件
-├── archive/legacy_datasets/ # 历史数据读取器源码
 └── requirements.txt
 ```
 
