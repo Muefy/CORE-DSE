@@ -1,0 +1,34 @@
+# Python 缓存与测试运行产物
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# 本机虚拟环境与私有配置
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+*.local.yaml
+*.local.yml
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 临时文件与运行输出
+*.tmp
+*.log
+/logs/
+/runs/
+/outputs/
+/results/
+/EXP_Results/
+/wandb/
