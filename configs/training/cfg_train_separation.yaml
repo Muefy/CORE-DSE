@@ -23,7 +23,7 @@ loss: {}  # 使用所选损失函数的默认参数
 
 trainer:
   epochs: 250  # 完整训练 epoch 数
-  exp_path: ../../EXP_Results/LibriSpeech/${network}  # 实验目录前缀，引用上方自定义 network 名称
+  exp_path: ../../EXP_Results/SimMC/${network}  # 实验目录前缀，引用上方自定义 network 名称
   global_batch_size: 8  # global batch size，按每次更新使用的 mixture 数计
   micro_batch_size: 2  # 每个进程每次前向的 micro-batch size
   validation_batch_size: 4  # 每个进程的 validation batch size

@@ -24,7 +24,7 @@ train_dataset:
   sample_rate: 16000  # 音频采样率，单位 Hz
   length_in_seconds: 4  # 截取片段长度，单位秒
   random_start_point: false  # 训练是否随机裁剪；验证必须为 false
-  num_data_tot: 60000  # 从索引中使用的最大样本数
+  num_data_tot: 100000  # 从索引中使用的最大样本数
 
 validation_dataset:
   csv_path: ${data_root}/valid/valid.csv  # 对应索引 CSV 路径
@@ -44,11 +44,11 @@ loss:
 
 trainer:
   epochs: 250  # 完整训练 epoch 数
-  exp_path: ../../EXP_Results/LibriSpeech/${network}  # 实验目录前缀，引用上方自定义 network 名称
+  exp_path: ../../EXP_Results/SimMC/${network}  # 实验目录前缀，引用上方自定义 network 名称
   global_batch_size: 8  # global batch size，按每次更新使用的 mixture 数计
   micro_batch_size: 2  # 每个进程每次前向的 micro-batch size
   validation_batch_size: 4  # 每个进程的 validation batch size
-  samples_per_epoch: 10000  # 每个 epoch 无放回抽取的 mixture 数
+  samples_per_epoch: 10000  # 每个 epoch 抽取的 mixture 数，默认 10 轮覆盖训练集
   clip_grad_norm: 3.0  # 梯度范数裁剪上限
   keep_top_k: 5  # 各验证榜单保留数量，固定为 5
 

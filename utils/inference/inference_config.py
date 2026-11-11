@@ -56,6 +56,22 @@ def read_inference_options(path, overrides=None, replace_sections=None):
     return apply_config_overrides(configuration, overrides=overrides, replace_sections=replace_sections)
 
 
+def resolve_auto_test_csv(options, experiment_dir, train=None):
+    """从实验记录的标准训练索引定位同一数据集的测试索引。"""
+    datasets = options.get("datasets")
+    if not OmegaConf.is_list(datasets):
+        return
+    for dataset in datasets:
+        if not OmegaConf.is_dict(dataset) or dataset.get("csv_path") != "auto":
+            continue
+        if train is None:
+            train = yaml.safe_load((Path(experiment_dir) / "config.yaml").read_text(encoding="utf-8"))
+        train_csv = Path(train.get("train_dataset", {}).get("csv_path") or "")
+        if not train_csv.is_absolute() or train_csv.parts[-2:] != ("train", "train.csv"):
+            raise ValueError("csv_path: auto 需要实验的训练索引位于 <数据集>/train/train.csv，请显式填写测试集 csv_path")
+        dataset["csv_path"] = str(train_csv.parent.parent / "test" / "test.csv")
+
+
 def load_inference_config(experiment_dir, path, expected_task, overrides=None, replace_sections=None):
     """严格校验运行配置，并用冻结训练参数补齐每个测试集的默认参数。"""
     experiment = Path(experiment_dir).expanduser().resolve()
@@ -67,6 +83,7 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     if loaded.get("experiment_dir") and absolute_path(loaded.experiment_dir, Path(path).resolve().parent) != experiment:
         raise ValueError("推理配置 experiment_dir 与冻结实验目录不一致")
     loaded["experiment_dir"] = str(experiment)
+    resolve_auto_test_csv(loaded, experiment, train)
     config = OmegaConf.to_container(loaded, resolve=True, throw_on_missing=True)
     allowed = {"experiment_dir", "mode", "output_names", "prediction_run", "checkpoint", "datasets", "runtime", "metrics", "resources"}
     if set(config) != allowed:

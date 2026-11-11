@@ -26,6 +26,7 @@ Thumbs.db
 # 临时文件与运行输出
 *.tmp
 *.log
+/experiments/
 /logs/
 /runs/
 /outputs/

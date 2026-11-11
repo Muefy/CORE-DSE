@@ -13,6 +13,7 @@ import torch
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
+from models.JNF_CORE import CORE as Model
 from utils.data.dataloader_extraction import ExtractionDataset as Dataset
 from utils.losses.loss_hybrid import HybridLoss as Loss
 from utils.tasks.task_extraction import ExtractionTask as Task
@@ -25,8 +26,6 @@ from utils.training.random_seed import seed_worker
 from utils.training.training_config import configuration_path, load_training_config
 from utils.training.training_engine import TrainingEngine
 from utils.training.training_launcher import launch_training, training_process
-
-from models.JNF_CORE import CORE as Model
 
 args = {
     "config_path": configuration_path(__file__, "configs/training/cfg_train_2D.yaml"),  # 本次实验的完整配置路径。
@@ -45,6 +44,7 @@ def run(rank, config, world_size, port):
             train_dataset, trainer["global_batch_size"], trainer["micro_batch_size"],
             rank=rank, world_size=world_size,
             samples_per_epoch=trainer["samples_per_epoch"], seed=runtime["seed"],
+            cover_all_samples=True,
         )
         valid_sampler = ValidationBatchSampler(
             valid_dataset, trainer["validation_batch_size"], rank, world_size,

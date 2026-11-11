@@ -13,7 +13,7 @@ from pathlib import Path
 import psutil
 from omegaconf import OmegaConf
 
-from utils.inference.inference_config import absolute_path, read_inference_options, read_json, write_yaml
+from utils.inference.inference_config import absolute_path, read_inference_options, read_json, resolve_auto_test_csv, write_yaml
 
 
 def process_identity(process):
@@ -243,6 +243,8 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
         if reuse_completed_predictions and (tool != "inference" or options.get("mode") != "infer_evaluate" or list(options.get("output_names", [])) != ["model"]):
             raise ValueError("自动原始输出复用只适用于 infer_evaluate 且 output_names=[model]")
         options["experiment_dir"] = str(experiment)
+        if tool == "inference":
+            resolve_auto_test_csv(options, experiment)
         tokens, execution = _device_options(options, device_context)
         with tempfile.TemporaryDirectory(prefix="core_dse_inference_") as temporary:
             folder = Path(temporary)

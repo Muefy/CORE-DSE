@@ -14,7 +14,7 @@ CORE-DSE/
 │   ├── inference/          # 推理与评估入口
 │   └── visualization/      # Probe 可视化入口
 ├── utils/                  # 数据读取、损失和公共运行组件
-├── archive/legacy_datasets/ # 历史数据读取器源码
+├── archive/legacy_datasets/ # dev-local 上的历史数据读取器源码
 └── requirements.txt
 ```
 
@@ -45,7 +45,7 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 卷积前还会检查源在当前响应及输出截窗下的实际可达区间，防止仅位于被截掉尾部的声音通过 FFT 舍入残差伪装成有效能量；此类问题在输出重试上限内只重选对应语音或点噪声素材。
 
-全局 `seed` 保持不变，各阶段由划分、样本编号及重试编号派生独立子种子，失败重试不会推进后续样本或其他阶段的随机流。正常候选仍使用 `retry=0`；最终来源计划及注册清单记录成功种子、拒绝候选、重试次数和波形哈希。在相同代码、配置、外部素材与运行依赖下，可复现同样的选择及重试过程。
+每次合成使用配置指定的全局 `seed`，各阶段由划分、样本编号及重试编号派生独立子种子，失败重试不会推进后续样本或其他阶段的随机流。正常候选仍使用 `retry=0`；最终来源计划及注册清单记录成功种子、拒绝候选、重试次数和波形哈希。在相同代码、配置、外部素材与运行依赖下，可复现同样的选择及重试过程。
 
 每条样本的混合及全部目标先暂存、回读验证，再发布；可捕获的发布异常会撤销本次文件，不覆盖已有音频。`generation_info.json` 在主进程推进或等待 worker 时约每两秒更新心跳及 `progress`，区分 worker 完成数 `completed` 和清单登记数 `written`。只有完整划分成功后才发布最终 CSV；输出目录仍要求新建，不支持旧任务续跑。
 
@@ -55,7 +55,7 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 ### 推理与评估
 
-在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录和 `datasets` 中的测试集 `csv_path`，运行 [与训练任务对应的推理脚本](scripts/inference/)。`mode: infer` 只生成预测，可使用无参考清单。启用 DNSMOS 或 NISQA 时，按 [评估权重说明](utils/evaluation/pretrained/README.md) 准备权重。训练后自动评估也使用这份配置。
+在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。DNSMOS 和 NISQA 权重随项目提供，来源和校验值见 [评估权重说明](utils/evaluation/pretrained/README.md)。训练后自动评估也使用这份配置。
 
 ### Probe 可视化
 
