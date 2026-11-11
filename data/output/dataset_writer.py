@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,6 +15,21 @@ from data.mixing.target_signal import selected_target_types
 
 
 CSV_FIELDS = ("sample_id", "mixture_path", "target_paths", "speaker_doas_deg", "num_speakers", "target_index")
+
+
+class QuantizedSilenceError(ValueError):
+    """非静音浮点波形经指定编码后变为静音，可以重选素材后重新混合。"""
+
+    def __init__(self, message, *, speaker_index=None, target_type=None):
+        super().__init__(message)
+        self.speaker_index = speaker_index
+        self.target_type = target_type
+
+
+def _publish_wave(temporary, path):
+    """在同一文件系统独占发布已校验音频，不覆盖并发创建的目标。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.link(temporary, path)
 
 
 def json_value(value):
@@ -107,10 +123,15 @@ def _validate_signal(signal):
 
 def _write_wave(path, audio, config, *, timings=None, quantization_snr=True):
     """先写独占临时 WAV，回读校验后发布，返回量化诊断信息。"""
+    path = Path(path)
+    audio = np.asarray(audio)
+    _validate_signal(audio)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         raise FileExistsError(f"拒绝覆盖已有音频：{path}")
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    os.close(descriptor)
+    temporary = Path(name)
     try:
         started = time.perf_counter()
         sf.write(str(temporary), audio, int(config["sample_rate"]), subtype=config["wav_subtype"], format="WAV")
@@ -127,7 +148,10 @@ def _write_wave(path, audio, config, *, timings=None, quantization_snr=True):
         reference = decoded[:, 0]
         power = float(np.mean(reference * reference))
         if power <= 0:
-            raise ValueError(f"写入回读后的 Mic 0 全静音：{path}")
+            source_reference = audio if audio.ndim == 1 else audio[:, 0]
+            if np.any(source_reference != 0):
+                raise QuantizedSilenceError(f"指定编码 {config['wav_subtype']} 后的 Mic 0 全静音：{path}")
+            raise ValueError(f"写入前的 Mic 0 已全静音：{path}")
         stats = {"peak": float(np.max(np.abs(decoded))), "rms_dbfs": float(10 * np.log10(power))}
         if quantization_snr:
             expected = np.asarray(audio, dtype=np.float64).reshape(shape)
@@ -143,7 +167,7 @@ def _write_wave(path, audio, config, *, timings=None, quantization_snr=True):
         if timings is not None:
             timings["wav_readback"] += time.perf_counter() - started
         started = time.perf_counter()
-        os.replace(temporary, path)
+        _publish_wave(temporary, path)
         if timings is not None:
             timings["wav_write"] += time.perf_counter() - started
         return stats
@@ -161,6 +185,8 @@ def write_enrollment_sample(split_root, record, audio, config):
     fields = ("enrollment_id", "speaker_id", "utterance_id", "start_sample", "num_samples", "sample_rate",
               "transcript", "words")
     row = {key: record[key] for key in fields}
+    provenance_fields = ("enrollment_retry", "rejected_candidates", "seed", "segments", "waveform_sha256")
+    row.update({key: record[key] for key in provenance_fields if key in record})
     frames, rate = row["num_samples"], row["sample_rate"]
     audio = np.asarray(audio)
     if (audio.shape != (frames,) or rate != config["sample_rate"]
@@ -176,7 +202,7 @@ def write_enrollment_sample(split_root, record, audio, config):
 
 
 def write_audio_sample(root, split, sample_id, mixture, targets, directions, config, *, timings=None):
-    """写出一条混合和所选参考类型，返回主清单、统计与各类路径。"""
+    """完整暂存并核验一条样本，再独占发布，失败时撤销本次发布。"""
     sample_id = str(sample_id)
     if not sample_id or Path(sample_id).name != sample_id or any(char in sample_id for char in ("/", "\\", ":")):
         raise ValueError("sample_id 必须为单个安全文件名")
@@ -191,20 +217,59 @@ def write_audio_sample(root, split, sample_id, mixture, targets, directions, con
             raise ValueError(f"{kind} 参考的数量或长度与混合及 DOA 不符")
         for target in waveforms:
             _validate_signal(target)
+    formatted_directions = format_doas(directions)
     split_root = Path(root) / split
     mixture_relative = f"mixture/{sample_id}.wav"
-    mixture_stats = _write_wave(split_root / mixture_relative, mixture.T, config, timings=timings)
-    target_paths, target_stats = {}, {}
-    for kind, waveforms in targets.items():
-        target_paths[kind], target_stats[kind] = [], []
-        for index, target in enumerate(waveforms):
-            relative = f"targets/{kind}/speaker_{index:02d}/{sample_id}.wav"
-            target_stats[kind].append(_write_wave(split_root / relative, target, config, timings=timings))
-            target_paths[kind].append(relative)
+    staging_parent = split_root / ".staging"
+    staging_parent.mkdir(parents=True, exist_ok=True)
+    target_paths = {
+        kind: [f"targets/{kind}/speaker_{index:02d}/{sample_id}.wav" for index in range(len(waveforms))]
+        for kind, waveforms in targets.items()
+    }
+    relative_paths = [mixture_relative, *(relative for paths in target_paths.values() for relative in paths)]
+    for relative in relative_paths:
+        if (split_root / relative).exists():
+            raise FileExistsError(f"拒绝覆盖已有音频：{split_root / relative}")
+    with tempfile.TemporaryDirectory(prefix=f"{sample_id}.", dir=staging_parent) as directory:
+        staging_root = Path(directory)
+        try:
+            mixture_stats = _write_wave(staging_root / mixture_relative, mixture.T, config, timings=timings)
+        except QuantizedSilenceError as error:
+            error.target_type = "mixture"
+            raise
+        target_stats = {}
+        for kind, waveforms in targets.items():
+            target_stats[kind] = []
+            for index, target in enumerate(waveforms):
+                try:
+                    stats = _write_wave(staging_root / target_paths[kind][index], target, config, timings=timings)
+                except QuantizedSilenceError as error:
+                    error.speaker_index, error.target_type = index, kind
+                    raise
+                target_stats[kind].append(stats)
+        published = []
+        started = time.perf_counter()
+        try:
+            for relative in relative_paths:
+                staged, destination = staging_root / relative, split_root / relative
+                published.append((staged, destination))
+                _publish_wave(staged, destination)
+        except BaseException:
+            for staged, destination in reversed(published):
+                # 只撤销仍指向本次暂存 inode 的文件，保护外部替换的内容。
+                try:
+                    if os.path.samestat(staged.stat(), destination.lstat()):
+                        destination.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
+        finally:
+            if timings is not None:
+                timings["wav_write"] += time.perf_counter() - started
     row = {
         "sample_id": sample_id, "mixture_path": mixture_relative,
         "target_paths": json.dumps(target_paths[kinds[0]], ensure_ascii=False),
-        "speaker_doas_deg": format_doas(directions), "num_speakers": len(directions), "target_index": 0,
+        "speaker_doas_deg": formatted_directions, "num_speakers": len(directions), "target_index": 0,
     }
     return row, {"mixture": mixture_stats, "targets": target_stats}, target_paths
 

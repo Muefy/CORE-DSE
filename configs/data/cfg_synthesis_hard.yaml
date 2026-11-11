@@ -1,7 +1,7 @@
 paths:
   librispeech_root: /data/ssd1/wentao.hua/DataSet/LibriSpeech
   noise_root: /data/ssd1/wentao.hua/DataSet/DNS3_Noise
-  save_root: /data/ssd1/yifei.yang/DataSets/SimMC/${scene.name}  # 运行时追加 _3D_ArrayA
+  save_root: /data/ssd1/yifei.yang/Datasets/SimMC/${scene.name}  # 运行时追加 _3D_ArrayA
 
 dataset:
   splits: [train, valid, test]  # 仅生成测试集时改为 [test]
@@ -64,21 +64,25 @@ annotation:
   target_tail_guard_ms: 50.0  # 混合语音最后一个完整词后的保护量
   max_tail_padding_ms: 250.0  # 混合语音末尾允许补零的上限
   speech_max_retries: 32  # 同一说话人的词级片段重试上限
+  noise_max_retries: 32  # 实际噪声窗口静音时确定性重选
+  enrollment_max_retries: 32  # 每条注册录音的可用窗口检查上限
 
 runtime:
-  seed: 0
+  seed: 10
   num_workers: 32
   threads_per_worker: 1
   scene_max_trials: 25
   direction_max_trials: 2000
   sample_max_retries: 10
+  diffuse_max_retries: 10  # 保留素材与场景，仅重试扩散噪声渲染
+  output_max_retries: 10  # 量化或到达保护失败时重选对应说话人片段
 
 train:
   paths:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-100.csv
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/train-clean-360.csv
-    word_timestamps: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/train.words.jsonl
+    word_timestamps: /data/ssd1/yifei.yang/Datasets/SimMC/word_timestamps/train.words.jsonl
   dataset:
     sample_count: 100000
     duration: 4.0  # 混合与监督波形时长，单位秒
@@ -89,7 +93,7 @@ valid:
   paths:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/dev-clean.csv
-    word_timestamps: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/valid.words.jsonl
+    word_timestamps: /data/ssd1/yifei.yang/Datasets/SimMC/word_timestamps/valid.words.jsonl
   dataset:
     sample_count: 1000
     duration: 4.0
@@ -100,7 +104,7 @@ test:
   paths:
     speech_csvs:
       - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/test-clean.csv
-    word_timestamps: /data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/test.words.jsonl
+    word_timestamps: /data/ssd1/yifei.yang/Datasets/SimMC/word_timestamps/test.words.jsonl
   dataset:
     sample_count: 1000
     duration: 10.0

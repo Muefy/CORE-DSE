@@ -182,23 +182,39 @@ def _prepare_jobs(options, gpu_count):
         definition = OmegaConf.to_container(merged, resolve=False)
         if not isinstance(definition, dict):
             raise ValueError("覆盖后的任务配置必须是映射")
-        for node in ast.parse(entry.read_text(encoding="utf-8-sig")).body:
-            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "WORKFLOW_KIND" for target in node.targets):
-                kind = ast.literal_eval(node.value)
-                if kind not in {"jnf_probe", "spatial_probe"}:
-                    raise ValueError("入口 WORKFLOW_KIND 不受支持")
-                definition["workflow_kind"] = kind
+        entry_tree = ast.parse(entry.read_text(encoding="utf-8-sig"))
+        probe_loaders = {
+            alias.asname or alias.name
+            for node in entry_tree.body
+            if isinstance(node, ast.ImportFrom) and node.module == "utils.training.probe_training_config"
+            for alias in node.names if alias.name == "load_probe_training_config"
+        }
+        probe_entry = any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in probe_loaders
+            for node in ast.walk(entry_tree)
+        )
         effective = OmegaConf.create(_gpu_configuration(definition, gpu_count))
+        kind = OmegaConf.select(effective, "workflow_kind", default=None)
+        if "workflow_kind" in definition:
+            if not isinstance(kind, str) or kind not in {"jnf_probe", "spatial_probe"}:
+                raise ValueError(f"任务 {name} 的 workflow_kind 必须为 jnf_probe 或 spatial_probe")
+            if entry.parent == TRAINING_ENTRY_DIR and entry.name in BUILTIN_ENTRY_NAMES and not probe_entry:
+                raise ValueError(f"任务 {name} 的普通训练入口不能配置 Probe workflow_kind")
+        elif probe_entry:
+            raise ValueError(f"任务 {name} 的 Probe YAML 必须提供 workflow_kind")
         # 只展开资源预检使用的节点，task 等入口元数据稍后由实际入口注入。
         epochs = OmegaConf.select(effective, "trainer.epochs", default=None)
         batch = OmegaConf.select(effective, "trainer.global_batch_size", default=None)
         micro = OmegaConf.select(effective, "trainer.micro_batch_size", default=None)
         if type(epochs) is not int or epochs < 1:
             raise ValueError(f"任务 {name} 的 trainer.epochs 必须为正整数")
-        if definition.get("workflow_kind"):
-            enabled = definition["workflow_kind"] != "spatial_probe" or OmegaConf.select(effective, "network_config.doa_injection_depth", default=6) == 6
+        if kind is not None:
+            enabled = kind != "spatial_probe" or OmegaConf.select(effective, "network_config.doa_injection_depth", default=6) == 6
             if enabled:
-                epochs += int(OmegaConf.select(effective, "probe.epochs"))
+                probe_epochs = OmegaConf.select(effective, "probe.epochs", default=None)
+                if type(probe_epochs) is not int or probe_epochs < 1:
+                    raise ValueError(f"任务 {name} 的 probe.epochs 必须为正整数")
+                epochs += probe_epochs
         if type(batch) is not int or type(micro) is not int or min(batch, micro) < 1 or batch % (gpu_count * micro):
             raise ValueError(f"任务 {name} 的 global_batch_size 必须能被 GPU 数 × micro_batch_size 整除")
         fingerprint = {

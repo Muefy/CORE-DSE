@@ -29,9 +29,10 @@ CONFIG_SECTIONS = {
     "acoustics": {"rir_mode", "target_type", "early_ms", "significant_threshold", "sound_speed", "hybrid_max_order"},
     "mixing": {"snr_db", "sir_db", "rms_dbfs", "peak_limit"},
     "annotation": {"enrollment_count", "enrollment_duration", "word_guard_ms",
-                   "target_tail_guard_ms", "max_tail_padding_ms", "speech_max_retries"},
+                   "target_tail_guard_ms", "max_tail_padding_ms", "speech_max_retries",
+                   "noise_max_retries", "enrollment_max_retries"},
     "runtime": {"seed", "num_workers", "threads_per_worker", "scene_max_trials",
-                "direction_max_trials", "sample_max_retries"},
+                "direction_max_trials", "sample_max_retries", "diffuse_max_retries", "output_max_retries"},
 }
 SPLIT_SECTIONS = {name: fields - GLOBAL_FIELDS for name, fields in CONFIG_SECTIONS.items()}
 SPLIT_SECTIONS["paths"] = {"speech_csvs", "word_timestamps"}
@@ -68,10 +69,10 @@ def _defaults():
         "valid_csv": f"{corpus}/metadata/LibriSpeech/dev-clean.csv",
         "test_csv": f"{corpus}/metadata/LibriSpeech/test-clean.csv",
         "noise_root": "/data/ssd1/wentao.hua/DataSet/DNS3_Noise",
-        "save_root": "/data/ssd1/yifei.yang/DataSets/SimMC/Synthesis",
+        "save_root": "/data/ssd1/yifei.yang/Datasets/SimMC/Synthesis",
         "splits": list(SPLITS),
         "sample_counts": {"train": 100000, "valid": 1000, "test": 1000},
-        "sample_rate": 16000, "duration": 10.0, "seed": 0,
+        "sample_rate": 16000, "duration": 10.0, "seed": 10,
         "num_workers": 32, "threads_per_worker": 1,
         "dimension": "3D", "array_id": "B",
         "microphone_positions_m": None,
@@ -87,9 +88,11 @@ def _defaults():
         "min_speaker_angle_deg": 5.0, "elevation_deg": None, "diffuse_probability": 0.1,
         "rir_mode": "ism", "sound_speed": 343.0, "hybrid_max_order": 3,
         "scene_max_trials": 25, "direction_max_trials": 2000, "sample_max_retries": 10,
+        "diffuse_max_retries": 10, "output_max_retries": 10,
         "split_overrides": {}, "word_timestamp_paths": {},
         "enrollment_count": 3, "enrollment_duration": 5.0, "word_guard_ms": 10.0,
         "target_tail_guard_ms": 50.0, "max_tail_padding_ms": 250.0, "speech_max_retries": 32,
+        "noise_max_retries": 32, "enrollment_max_retries": 32,
     }
 
 
@@ -227,7 +230,8 @@ def _validate_effective(config):
     """检查一个划分实际使用的声学、来源及输出参数。"""
     if config["dimension"] not in DIMENSIONS:
         raise ValueError("dimension 必须为 2D 或 3D")
-    for key in ("sample_rate", "num_workers", "threads_per_worker", "scene_max_trials", "direction_max_trials", "sample_max_retries"):
+    for key in ("sample_rate", "num_workers", "threads_per_worker", "scene_max_trials", "direction_max_trials",
+                "sample_max_retries", "diffuse_max_retries", "output_max_retries"):
         config[key] = _integer(config[key], key)
     config["seed"] = _integer(config["seed"], "seed", minimum=0)
     config["hybrid_max_order"] = _integer(config["hybrid_max_order"], "hybrid_max_order", minimum=0)
@@ -296,7 +300,7 @@ def _validate_effective(config):
 
 def _validate_annotation(config):
     """检查注册数量和词级保护区是否能容纳完整词。"""
-    for key in ("enrollment_count", "speech_max_retries"):
+    for key in ("enrollment_count", "speech_max_retries", "noise_max_retries", "enrollment_max_retries"):
         config[key] = _integer(config[key], key)
     config["enrollment_duration"] = _number(
         config["enrollment_duration"], "enrollment_duration", minimum=0.0, strict_minimum=True,

@@ -18,13 +18,14 @@ from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
 from data.acoustics.rir_rendering import AcousticSamplingError, render_rir
-from data.audio.audio_plan import plan_audio
+from data.audio.aligned_audio import plan_aligned_speech
+from data.audio.audio_plan import _plan_noise_audio, _segment, plan_audio
 from data.audio.corpus_index import prepare_indexes
-from data.audio.waveform_preparation import prepare_waveforms, read_enrollment_waveform
-from data.mixing.mixture_builder import build_mixture
+from data.audio.waveform_preparation import prepare_waveforms, read_enrollment_waveform, read_speech_waveform
+from data.mixing.mixture_builder import UnusableRenderedAudioError, build_mixture
 from data.mixing.target_signal import first_significant_index
 from data.output.dataset_writer import (
-    append_metadata, atomic_json, json_value, validate_words,
+    QuantizedSilenceError, append_metadata, atomic_json, json_value, validate_words,
     write_audio_sample, write_enrollment_sample, write_jsonl_manifest, write_split_manifest,
 )
 from data.output.synthesis_snapshot import create_snapshot, file_sha256, verify_data_imports, verify_snapshot
@@ -37,12 +38,44 @@ _WORKER = {}
 _TIMING_STAGES = ("audio_plan_and_read", "scene_and_rir", "convolution_and_mixing", "wav_write", "wav_readback")
 
 
+class _StateWriter:
+    """主进程定期原子发布阶段和计数，完成数与清单登记数分别记录。"""
+
+    def __init__(self, path, information, interval=2.0):
+        self.path, self.information = Path(path), information
+        self.interval, self.last_write = interval, float("-inf")
+
+    def __call__(self, progress=None, *, force=False):
+        now = time.perf_counter()
+        if not force and now - self.last_write < self.interval:
+            return
+        information = self.information
+        information["heartbeat_utc"] = datetime.now(timezone.utc).isoformat()
+        if progress is not None:
+            elapsed = max(0.0, now - progress.started)
+            rate = progress.completed / elapsed if elapsed > 0 else 0.0
+            information["progress"] = {
+                "phase": information.get("active_phase", progress.label), "split": information.get("current_split"),
+                "status": information["status"], "total": progress.total,
+                "completed": progress.completed, "written": progress.written if progress.ordered else None,
+                "last_written_sample_id": f"{progress.written:06d}" if progress.ordered and progress.written else None,
+                "elapsed_seconds": elapsed, "samples_per_second": rate,
+                "eta_seconds": max(0, progress.total - progress.completed) / rate
+                if progress.total is not None and rate > 0 else None,
+            }
+        elif "progress" in information:
+            information["progress"]["status"] = information["status"]
+        atomic_json(self.path, information)
+        self.last_write = now
+
+
 class _Progress:
     """在主进程显示阶段计数，重定向时按固定间隔输出文本。"""
 
-    def __init__(self, label, total=None, *, ordered=False):
+    def __init__(self, label, total=None, *, ordered=False, on_update=None):
         """开始一个阶段并记下进度计时起点。"""
         self.label, self.total, self.ordered = label, total, ordered
+        self.on_update = on_update
         self.completed = self.written = 0
         self.started = time.perf_counter()
         self.last_report = self.started
@@ -60,6 +93,8 @@ class _Progress:
     def refresh(self, *, force=False):
         """定期报告速度与剩余时间，即使暂时没有新结果。"""
         now = time.perf_counter()
+        if self.on_update is not None:
+            self.on_update(self, force=force)
         interval = 2 if self.bar is not None else 10
         if not force and now - self.last_report < interval:
             return
@@ -100,6 +135,14 @@ def _initialize_worker(context):
     pra.constants.set("num_threads", int(context["config"]["threads_per_worker"]))
 
 
+class _SpeechArrivalError(AcousticSamplingError):
+    """固定场景中末词保护不足，应重选该说话人而不是重复同一几何渲染。"""
+
+    def __init__(self, message, speaker_index, delay):
+        super().__init__(message)
+        self.speaker_index, self.delay = speaker_index, delay
+
+
 def _sample_annotation(audio_plan, rir, config):
     """核验各麦到达的完整词区间，并生成参考麦坐标下的标注。"""
     speakers, frames = [], audio_plan["frames"]
@@ -110,7 +153,7 @@ def _sample_annotation(audio_plan, rir, config):
         delays = [first_significant_index(response, config["significant_threshold"]) for response in rir[:, slot]]
         mic0 = delays[0]
         if words[-1]["end_sample"] + max(delays) > frames:
-            raise AcousticSamplingError(f"{label} 的末词到达区间超出混合长度")
+            raise _SpeechArrivalError(f"{label} 的末词到达区间超出混合长度", slot, max(delays))
         speakers.append({
             "speaker_index": slot, "speaker_id": record["speaker_id"], "enrollment_id": record["enrollment_id"],
             "transcript": transcript, "words": [
@@ -122,8 +165,54 @@ def _sample_annotation(audio_plan, rir, config):
     return {"sample_id": audio_plan["sample_id"], "speakers": speakers}
 
 
+def _mix_with_retries(speaker_audio, noise, rir, scene, config, index, array_positions, noise_type):
+    """扩散失败仅重试其专用随机流，每次从相同的电平随机流开始。"""
+    failures = []
+    attempts = config.get("diffuse_max_retries", 10) if noise_type == "diffuse" else 1
+    for retry in range(attempts):
+        try:
+            result = build_mixture(
+                speaker_audio, noise, rir, scene, config,
+                make_rng(config["seed"], config["split"], index, "mixture_levels"), array_positions,
+                noise_type=noise_type,
+                diffuse_rng=make_rng(config["seed"], config["split"], index, "diffuse_noise", retry=retry)
+                if noise_type == "diffuse" else None,
+            )
+        except AcousticSamplingError as error:
+            if noise_type != "diffuse":
+                raise
+            failures.append({"retry": retry, "type": type(error).__name__, "reason": str(error)})
+        else:
+            return result, retry, failures
+    raise RuntimeError(f"扩散噪声重试耗尽：{failures}")
+
+
+def _replace_speaker(context, audio_plan, speaker_audio, config, index, slot, *, delay=None):
+    """在同一说话人的专用随机流内推进，不改变其他素材、场景或电平设置。"""
+    previous = audio_plan["speaker_audio"][slot]
+    speaker_id = previous["speaker_id"]
+    speech_index = context["indexes"]["speech"][config["split"]]
+    candidate_config = dict(config)
+    if delay is not None:
+        # 多留一个采样点，避免毫秒换算在边界处向下舍入。
+        candidate_config["target_tail_guard_ms"] = max(
+            config["target_tail_guard_ms"], (delay + 1) * 1000.0 / config["sample_rate"],
+        )
+    candidate_config["target_tail_guard_ms"] = max(
+        candidate_config["target_tail_guard_ms"], previous.get("tail_guard_samples", 0) * 1000.0 / config["sample_rate"],
+    )
+    record = plan_aligned_speech(
+        speech_index["files"][speaker_id], speech_index["word_timestamps"], speaker_id, slot,
+        speech_index["enrollment_ids"][speaker_id], candidate_config, index, audio_plan["frames"], _segment,
+        retry_start=int(previous.get("speech_retry", 0)) + 1,
+    )
+    waveform = read_speech_waveform(record, config["sample_rate"], audio_plan["frames"])
+    audio_plan["speaker_audio"][slot] = record
+    speaker_audio[slot] = waveform
+
+
 def _process_sample(index):
-    """固定素材和摆位，只对同一场景的声学渲染进行有界重试。"""
+    """对素材、声学及输出采用独立的有界重试，固定说话人与场景。"""
     context = _WORKER
     config = dict(context["config"])
     split, seed = config["split"], config["seed"]
@@ -148,7 +237,6 @@ def _process_sample(index):
     for retry in range(config["sample_max_retries"]):
         try:
             rir, acoustic_metadata = render_rir(scene, config, make_rng(seed, split, index, "room_response", retry=retry))
-            annotation = _sample_annotation(audio_plan, rir, config)
         except AcousticSamplingError as error:
             failures.append({"retry": retry, "type": type(error).__name__, "reason": str(error)})
             continue
@@ -156,17 +244,47 @@ def _process_sample(index):
     else:
         raise RuntimeError(f"同一场景的声学重试耗尽：{failures}")
     timings["scene_and_rir"] = time.perf_counter() - started
-    started = time.perf_counter()
-    result = build_mixture(
-        speaker_audio, noise, rir, scene, config, make_rng(seed, split, index, "mixture_levels"),
-        context["array_positions"], noise_type=noise_type,
-        diffuse_rng=make_rng(seed, split, index, "diffuse_noise") if noise_type == "diffuse" else None,
-    )
-    timings["convolution_and_mixing"] = time.perf_counter() - started
-    row, decoded_stats, target_paths = write_audio_sample(
-        context["root"], split, audio_plan["sample_id"], result["mixture"], result["targets"],
-        scene["speaker_doas_deg"], config, timings=timings,
-    )
+    output_failures, diffuse_failures = [], []
+    for output_retry in range(config.get("output_max_retries", 10)):
+        try:
+            annotation = _sample_annotation(audio_plan, rir, config)
+            started = time.perf_counter()
+            try:
+                result, diffuse_retry, current_failures = _mix_with_retries(
+                    speaker_audio, noise, rir, scene, config, index, context["array_positions"], noise_type,
+                )
+                diffuse_failures.extend({**failure, "output_retry": output_retry} for failure in current_failures)
+            finally:
+                timings["convolution_and_mixing"] += time.perf_counter() - started
+            row, decoded_stats, target_paths = write_audio_sample(
+                context["root"], split, audio_plan["sample_id"], result["mixture"], result["targets"],
+                scene["speaker_doas_deg"], config, timings=timings,
+            )
+        except (_SpeechArrivalError, QuantizedSilenceError, UnusableRenderedAudioError) as error:
+            slot = error.speaker_index
+            noise_failure = isinstance(error, UnusableRenderedAudioError) and error.source_kind == "noise"
+            output_failures.append({
+                "retry": output_retry, "type": type(error).__name__, "reason": str(error),
+                "speaker_index": slot, "source_kind": "noise" if noise_failure else "speech" if slot is not None else "mixture",
+                "rejected_audio": copy.deepcopy(audio_plan["noise_audio"] if noise_failure
+                                                else audio_plan["speaker_audio"][slot]) if slot is not None or noise_failure else None,
+            })
+            if slot is None and not noise_failure:
+                raise RuntimeError("混合在所选 WAV 编码下全静音，请提高 rms_dbfs 或选择更高精度 wav_subtype") from error
+            if output_retry + 1 == config.get("output_max_retries", 10):
+                raise RuntimeError(f"输出质量重试耗尽，请检查素材、电平和 WAV 编码：{output_failures}") from error
+            started = time.perf_counter()
+            if noise_failure:
+                audio_plan["noise_audio"] = _plan_noise_audio(
+                    context["indexes"]["noise"][split], config, index, audio_plan["frames"],
+                    retry_start=int(audio_plan["noise_audio"].get("noise_retry", 0)) + 1,
+                )
+                _, noise = prepare_waveforms(audio_plan, config)
+            else:
+                _replace_speaker(context, audio_plan, speaker_audio, config, index, slot, delay=getattr(error, "delay", None))
+            timings["audio_plan_and_read"] += time.perf_counter() - started
+        else:
+            break
     annotation["target_paths_by_type"] = target_paths
     stages = ["noise_field", "room_parameters", "scene_geometry", "room_response", "mixture_levels"]
     if noise_type == "diffuse":
@@ -177,7 +295,10 @@ def _process_sample(index):
         "noise_type": noise_type,
         "scene": scene, "acoustics": acoustic_metadata, "mixing": result["metadata"],
         "written_audio": decoded_stats, "retry": retry, "acoustic_failures": failures,
-        "random_seeds": {stage: stage_seed(seed, split, index, stage, retry=retry if stage == "room_response" else 0)
+        "diffuse_retry": diffuse_retry, "diffuse_failures": diffuse_failures,
+        "output_retry": output_retry, "output_failures": output_failures,
+        "random_seeds": {stage: stage_seed(seed, split, index, stage,
+                                          retry=retry if stage == "room_response" else diffuse_retry if stage == "diffuse_noise" else 0)
                          for stage in stages},
     }
     return {"row": row, "detail": json_value(detail), "annotation": annotation, "timings": timings}
@@ -281,7 +402,8 @@ def _run_prepared_generation(config, scene_sampler, root, information, expected_
     information["status"] = "indexing"
     timing = information["timings"] = {"splits": {}}
     info_path = root / "generation_info.json"
-    atomic_json(info_path, information)
+    state_writer = _StateWriter(info_path, information)
+    state_writer(force=True)
     index_progress = None
 
     def report_index(label, count, total=None):
@@ -291,7 +413,7 @@ def _run_prepared_generation(config, scene_sampler, root, information, expected_
         if index_progress is None or index_progress.label != label:
             if index_progress is not None:
                 index_progress.close()
-            index_progress = _Progress(label, total)
+            index_progress = _Progress(label, total, on_update=state_writer)
         index_progress.set_completed(count)
 
     try:
@@ -306,25 +428,26 @@ def _run_prepared_generation(config, scene_sampler, root, information, expected_
             raise ValueError("复现输入与快照记录的语料、词级时间戳或注册池身份不一致")
         information["input_identity"] = indexes["identity"]
         information["status"] = "running"
-        atomic_json(info_path, information)
+        state_writer(force=True)
         with (root / "synthesis_metadata.jsonl").open("x", encoding="utf-8", newline="\n") as details:
             for split in config["splits"]:
-                _generate_split(config, scene_sampler, root, indexes, split, details, information)
-                atomic_json(info_path, information)
+                _generate_split(config, scene_sampler, root, indexes, split, details, information, state_writer=state_writer)
+                state_writer(force=True)
         information["status"] = "completed"
         information.pop("active_phase", None)
+        information.pop("current_split", None)
     except BaseException as error:
         information["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
         information["error"] = {"type": type(error).__name__, "message": str(error)}
         raise
     finally:
         information["finished_utc"] = datetime.now(timezone.utc).isoformat()
-        atomic_json(info_path, information)
+        state_writer(force=True)
     print(f"合成完成：{root}", flush=True)
     return str(root)
 
 
-def _generate_split(config, scene_sampler, root, indexes, split, details, information):
+def _generate_split(config, scene_sampler, root, indexes, split, details, information, *, state_writer=None):
     """写出注册池，流式核验样本及标注，并汇总划分耗时。"""
     effective = resolve_split(config, split)
     positions = get_array_positions(effective)
@@ -332,8 +455,9 @@ def _generate_split(config, scene_sampler, root, indexes, split, details, inform
     split_root.mkdir()
     stats = information["timings"]["splits"][split] = {}
     records = indexes["enrollment"][split]
+    information["current_split"] = split
     information["active_phase"] = f"{split} 注册池写入"
-    progress = _Progress(information["active_phase"], len(records))
+    progress = _Progress(information["active_phase"], len(records), on_update=state_writer)
     try:
         owners = _write_enrollment_pool(split_root, records, effective, progress)
     finally:
@@ -346,7 +470,7 @@ def _generate_split(config, scene_sampler, root, indexes, split, details, inform
     count = effective["num_samples"]
     print(f"[{split}] 数量={count}，通道={len(positions)}，目标={effective['target_type']}，进程={effective['num_workers']}", flush=True)
     information["active_phase"] = f"{split} 样本生成"
-    progress = _Progress(information["active_phase"], count, ordered=True)
+    progress = _Progress(information["active_phase"], count, ordered=True, on_update=state_writer)
     stage_totals = stats["worker_stage_seconds_sum"] = dict.fromkeys(_TIMING_STAGES, 0.0)
 
     def on_completed(result):
@@ -382,6 +506,8 @@ def _generate_split(config, scene_sampler, root, indexes, split, details, inform
                      samples_per_second=progress.completed / elapsed if elapsed > 0 else 0.0)
         progress.close()
     information["completed_counts"][split] = progress.written
+    if state_writer is not None:
+        state_writer(progress, force=True)
     print(f"[{split}] 已校验并发布清单，共 {progress.written} 条", flush=True)
 
 
@@ -474,10 +600,10 @@ def run_generation(config, *, entry_path):
         raise ValueError("输出目录不能位于递归扫描的原始噪声库内")
     root.mkdir(parents=True, exist_ok=False)
     information = {
-        "schema_version": 5, "random_rule_version": RANDOM_RULE_VERSION,
+        "schema_version": 6, "random_rule_version": RANDOM_RULE_VERSION,
         "status": "preparing", "started_utc": datetime.now(timezone.utc).isoformat(),
         "args": copy.deepcopy(config), "dimension": config["dimension"], "arrays": arrays,
-        "audio_rule": "word_safe_enrollment_v1",
+        "audio_rule": "word_safe_content_checked_v2",
         "completed_counts": {},
         "angle_convention": {"azimuth_deg": "[0,360), +Y=0, +X=90", "elevation_deg": "[-90,90], +Z positive"},
         "level_rule": "mixture_mic0_rms_then_joint_peak_limit",

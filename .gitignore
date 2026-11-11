@@ -1,10 +1,35 @@
-# Python缓存及运行产物。
+# Python 缓存与测试运行产物
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# 本机虚拟环境与私有配置
 .venv/
-/experiments/
+venv/
+.env
+.env.*
+!.env.example
+*.local.yaml
+*.local.yml
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 临时文件与运行输出
 *.tmp
-# 评估模型共享资源留在原项目，不进入 Git 或实验快照。
-/utils/evaluation/pretrained/**/*.onnx
-/utils/evaluation/pretrained/**/*.tar
+*.log
+/experiments/
+/logs/
+/runs/
+/outputs/
+/results/
+/EXP_Results/
+/wandb/

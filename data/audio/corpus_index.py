@@ -260,7 +260,8 @@ def prepare_indexes(config, *, progress=None):
             "enrollment_index_sha256": _json_sha256([
                 {**{key: entry[key] for key in ("speaker_id", "enrollment_id", "utterance_id",
                                                 "start_sample", "num_samples", "words")},
-                 "relative_path": entry["segments"][0]["relative_path"]}
+                 "relative_path": entry["segments"][0]["relative_path"],
+                 "waveform_sha256": entry["waveform_sha256"]}
                 for entry in entries
             ]),
         })
@@ -273,9 +274,10 @@ def prepare_indexes(config, *, progress=None):
     return {
         "speech": speech, "noise": noise, "enrollment": enrollment,
         "identity": {
-            "version": 2, "random_rule_version": RANDOM_RULE_VERSION,
+            "version": 3, "random_rule_version": RANDOM_RULE_VERSION,
+            "quality_rule": "nonzero_candidates_and_encoded_enrollment_v1",
             "speech": speech_identity, "noise": noise_identity,
-            "audio_identity_scope": "relative_path_header_size_mtime_not_full_content",
+            "audio_identity_scope": "relative_path_header_size_mtime_plus_enrollment_waveforms",
             "speech_disjointness_checked_splits": list(config["splits"]),
         },
     }

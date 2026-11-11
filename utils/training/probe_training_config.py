@@ -29,17 +29,19 @@ def effective_stage_config(config, stage):
 
 
 def load_probe_training_config(path, model_class, dataset_class, loss_class, probe_class,
-                               probe_loss_class, expected_task, workflow_kind,
+                               probe_loss_class, expected_task,
                                overrides=None, replace_sections=None):
-    """保留根训练参数作为 stage1，严格验证原生 Probe 阶段和实际组件。"""
-    if workflow_kind not in WORKFLOW_KINDS:
-        raise ValueError("未知 Probe workflow_kind")
+    """从覆盖后的 YAML 读取工作流，保留根参数作为 stage1 并校验两阶段组件。"""
     raw = apply_config_overrides(OmegaConf.load(Path(path)), overrides, replace_sections)
-    if "workflow_kind" in raw and raw["workflow_kind"] != workflow_kind:
-        raise ValueError("Probe 配置与训练入口的 workflow_kind 不一致")
+    workflow_kind = raw.get("workflow_kind")
+    if not isinstance(workflow_kind, str) or workflow_kind not in WORKFLOW_KINDS:
+        raise ValueError("Probe YAML 必须显式填写 workflow_kind: jnf_probe 或 spatial_probe")
+    workflow_task = {"jnf_probe": "extraction_2d", "spatial_probe": "extraction_3d"}[workflow_kind]
+    if workflow_task != expected_task:
+        raise ValueError(f"YAML workflow_kind={workflow_kind!r} 要求任务 {workflow_task}，与入口 {expected_task} 不一致")
     if "task" in raw and raw["task"] != expected_task:
         raise ValueError("Probe 配置 task 与入口绑定任务不一致")
-    raw["workflow_kind"], raw["task"] = workflow_kind, expected_task
+    raw["task"] = expected_task
     loaded = OmegaConf.to_container(raw, resolve=True, throw_on_missing=True)
     if not isinstance(loaded.get("probe"), dict):
         raise ValueError("Probe 配置必须提供 probe 参数节")

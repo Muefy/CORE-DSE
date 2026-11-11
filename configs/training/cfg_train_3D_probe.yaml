@@ -2,6 +2,8 @@ exp_info: |  # 可自由填写多行实验说明
   阶段一训练底座并选择LOSS-best。
   阶段二冻结底座，仅优化Probe原生MSE。
 
+workflow_kind: spatial_probe  # 两阶段训练流程类型
+
 network: SpatialNet_CORE_Probe  # 自定义实验名称标签，不用于选择模型
 
 network_config:
@@ -33,7 +35,7 @@ network_config:
   doa_injection_depth: 6  # 正确方向注入前缀层数K，仅K6训练Probe
   layer_condition_fusion_mode: zero_condition  # 前缀后方向方式：zero_condition或remove
 
-data_root: /data/ssd1/yifei.yang/DataSets/SimMC/Hard_3D_ArrayA  # 三维阵列 A 数据集根目录
+data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA  # 三维阵列 A 数据集根目录
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径

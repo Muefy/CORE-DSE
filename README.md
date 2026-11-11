@@ -14,7 +14,7 @@ CORE-DSE/
 │   ├── inference/          # 推理与评估入口
 │   └── visualization/      # Probe 可视化入口
 ├── utils/                  # 数据读取、损失和公共运行组件
-├── archive/legacy_datasets/ # 历史数据读取器源码
+├── archive/legacy_datasets/ # dev-local 上的历史数据读取器源码
 └── requirements.txt
 ```
 
@@ -32,14 +32,22 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 ### 数据合成
 
-准备 LibriSpeech、噪声库和各划分的语音索引 CSV。语音索引包含 `speaker_ID`、`subset` 和 `origin_path`。通过 [prepare_word_timestamps.py](data/audio/prepare_word_timestamps.py) 调用 Montreal Forced Aligner（MFA）或导入 TextGrid，将各划分的词级时间戳写入 `/data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/`，供两个场景通过 `paths.word_timestamps` 读取。
+准备 LibriSpeech、噪声库和各划分的语音索引 CSV。语音索引包含 `speaker_ID`、`subset` 和 `origin_path`。通过 [prepare_word_timestamps.py](data/audio/prepare_word_timestamps.py) 调用 Montreal Forced Aligner（MFA）或导入 TextGrid，将各划分的词级时间戳写入 `/data/ssd1/yifei.yang/Datasets/SimMC/word_timestamps/`，供两个场景通过 `paths.word_timestamps` 读取。
 
 | 合成配置 | 默认输出目录 | 摆位与房间 |
 |---|---|---|
 | [Easy](configs/data/cfg_synthesis_easy.yaml) | `Easy_2D_ArrayA` | 二维同高，2～5 人，矩形房间 |
 | [Hard](configs/data/cfg_synthesis_hard.yaml) | `Hard_3D_ArrayA` | 三维摆位，1～5 人，小、中、大房型等概率 |
 
-核对 YAML 中的素材路径，在 [generate.py](data/generate.py) 顶部用 `config_path` 选择场景后运行。合成结果保存到 `/data/ssd1/yifei.yang/DataSets/SimMC/` 下对应的输出目录。各划分的 CSV 通过相对路径指向混合和目标音频，注册语音与词级标注另有索引。
+核对 YAML 中的素材路径，在 [generate.py](data/generate.py) 顶部用 `config_path` 选择场景后运行。合成结果保存到 `/data/ssd1/yifei.yang/Datasets/SimMC/` 下对应的输出目录。各划分的 CSV 通过相对路径指向混合和目标音频，注册语音与词级标注另有索引。
+
+素材选择会检查实际读取窗口。噪声窗口静音时由 `annotation.noise_max_retries` 限制重选次数；混合语音在同一说话人内用 `speech_max_retries` 重选完整词窗口；注册窗口用 `enrollment_max_retries` 检查真实内容及所选 WAV 编码后的能量，仍保持注册录音与混合录音互斥。`runtime.sample_max_retries` 只处理既定场景的 RIR 渲染，`diffuse_max_retries` 独立处理扩散噪声渲染；`output_max_retries` 处理目标量化静音或末词到达越界，只重选对应说话人的片段。重试耗尽会明确失败，文件身份变化、解码错误、配置错误及写盘错误不会作为静音候选跳过。
+
+卷积前还会检查源在当前响应及输出截窗下的实际可达区间，防止仅位于被截掉尾部的声音通过 FFT 舍入残差伪装成有效能量；此类问题在输出重试上限内只重选对应语音或点噪声素材。
+
+每次合成使用配置指定的全局 `seed`，各阶段由划分、样本编号及重试编号派生独立子种子，失败重试不会推进后续样本或其他阶段的随机流。正常候选仍使用 `retry=0`；最终来源计划及注册清单记录成功种子、拒绝候选、重试次数和波形哈希。在相同代码、配置、外部素材与运行依赖下，可复现同样的选择及重试过程。
+
+每条样本的混合及全部目标先暂存、回读验证，再发布；可捕获的发布异常会撤销本次文件，不覆盖已有音频。`generation_info.json` 在主进程推进或等待 worker 时约每两秒更新心跳及 `progress`，区分 worker 完成数 `completed` 和清单登记数 `written`。只有完整划分成功后才发布最终 CSV；输出目录仍要求新建，不支持旧任务续跑。
 
 ### 训练
 
@@ -47,7 +55,7 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 ### 推理与评估
 
-在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。启用 DNSMOS 或 NISQA 时，按 [评估权重说明](utils/evaluation/pretrained/README.md) 准备权重。训练后自动评估也使用这份配置。
+在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。DNSMOS 和 NISQA 权重随项目提供，来源和校验值见 [评估权重说明](utils/evaluation/pretrained/README.md)。训练后自动评估也使用这份配置。
 
 ### Probe 可视化
 

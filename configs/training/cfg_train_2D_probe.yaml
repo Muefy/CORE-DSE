@@ -1,8 +1,9 @@
 exp_info: |  # 可自由填写多行实验说明
-  阶段一训练底座并选择LOSS-best。
-  阶段二冻结底座，仅优化Probe原生MSE。
+  数据集：Easy_2D_ArrayA；模型：JNF_CORE_v1_probe
 
-network: JNF_CORE_Probe  # 自定义实验名称标签，不用于选择模型
+workflow_kind: jnf_probe  # 两阶段训练流程类型
+
+network: JNF_CORE_v1_probe  # 自定义实验名称标签，不用于选择模型
 
 network_config:
   stft_length: 512  # STFT窗长及FFT点数
@@ -19,7 +20,7 @@ network_config:
   one_hot_num_classes: 360  # one-hot方位角类别数
   fourier_order: 16  # Fourier方向编码阶数
   spherical_order: 5  # 球谐方向编码阶数
-  tf_gca_mode: swapped_explicit  # TF-GCA计算方式
+  tf_gca_mode: standard_folded  # TF-GCA计算方式
   num_heads: 4  # 方向注意力头数
   ffn_multiplier: 1  # 融合前馈通道倍率
   conv_mode: T-GConv  # LGM卷积模式
@@ -29,7 +30,7 @@ network_config:
   dropout: 0.0  # 模型Dropout概率
   fe_projection_dim: null  # 主干输入投影通道数，null保持原维度
 
-data_root: /data/ssd1/yifei.yang/DataSets/SimMC/Easy_2D_ArrayA  # 二维阵列 A 数据集根目录
+data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Easy_2D_ArrayA  # 二维阵列 A 数据集根目录
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
@@ -61,7 +62,7 @@ trainer:
   global_batch_size: 8  # global batch size，按每次更新使用的 mixture 数计
   micro_batch_size: 2  # 每个进程每次前向的 micro-batch size
   validation_batch_size: 4  # 每个进程的 validation batch size
-  samples_per_epoch: 10000  # 每阶段每个 epoch 抽取的 mixture 数，默认 10 轮覆盖训练集
+  samples_per_epoch: 10000  # 每个 epoch 抽取的 mixture 数，默认 10 轮覆盖训练集
   clip_grad_norm: 3.0  # 梯度范数裁剪上限
   keep_top_k: 5  # 各验证榜单保留数量，固定为 5
 
@@ -79,8 +80,8 @@ scheduler:
   min_lr: 1.0e-06  # 最低学习率
 
 runtime:
-  device: auto  # 运行设备：auto、cpu 或 cuda
-  gpu_ids: [0]  # 可见 GPU 编号列表
+  device: cuda  # 运行设备：auto、cpu 或 cuda
+  gpu_ids: [2,3]  # 可见 GPU 编号列表
   cpu_processes: 1  # CPU/Gloo 训练进程数
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 4  # 每个进程的数据读取 worker 数
@@ -93,7 +94,7 @@ runtime:
   auto_evaluate: true  # 完成训练后自动运行冻结的推理评估入口
 
 probe:
-  epochs: 10  # 阶段二完整epoch数
+  epochs: 20  # 阶段二完整epoch数
   optimizer:
     type: Adam  # 优化器：Adam 或 AdamW
     lr: 0.001  # 预热结束后的峰值学习率

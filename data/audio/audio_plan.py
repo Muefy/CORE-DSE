@@ -3,6 +3,8 @@
 import math
 
 from data.audio.aligned_audio import plan_aligned_speech
+from data.audio.audio_quality import UnusableAudioError, require_audio_energy
+from data.audio.waveform_preparation import _read_segments, _waveform_sha256
 from data.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
 
 
@@ -28,32 +30,49 @@ def _speaker_count(config, index):
     return int(rng.choice(list(range(lower, upper + 1)), p=config.get("speaker_probabilities")))
 
 
-def _plan_noise_audio(records, config, index, frames):
-    """冻结噪声文件和起点，用最多两个读取区间描述一个循环周期。"""
+def _plan_noise_audio(records, config, index, frames, *, retry_start=0):
+    """按独立重试流检查实际候选，最终冻结非静音噪声区间与内容哈希。"""
     if not records:
         raise ValueError(f"{config['split']} 的噪声池为空")
-    rng = make_rng(config["seed"], config["split"], index, "noise_audio")
-    record = records[int(rng.randint(len(records)))]
-    file_frames = int(record["frames"])
-    if file_frames <= 0:
-        raise ValueError(f"噪声索引长度无效：{record['path']}")
-    start = int(rng.randint(file_frames))
-    template_frames = min(file_frames, frames)
-    first = min(template_frames, file_frames - start)
-    segments = [_segment(record, start, first)]
-    if first < template_frames:
-        segments.append(_segment(record, 0, template_frames - first))
-    return {
-        "channel": 0, "sample_rate": int(config["sample_rate"]), "frames": int(frames),
-        "seed": stage_seed(config["seed"], config["split"], index, "noise_audio"),
-        "segments": segments,
-        "loop": {
-            "method": "circular_repeat", "start_frame": start, "period_frames": file_frames,
-            "template_frames": template_frames, "output_frames": int(frames),
-            "repetitions": int(math.ceil(frames / template_frames)),
-            "file_wrap_count": int((start + frames - 1) // file_frames), "crossfade_frames": 0,
-        },
-    }
+    if type(retry_start) is not int or retry_start < 0:
+        raise ValueError("噪声 retry_start 必须为非负整数")
+    failures = []
+    for retry in range(retry_start, retry_start + config.get("noise_max_retries", 32)):
+        rng = make_rng(config["seed"], config["split"], index, "noise_audio", retry=retry)
+        record = records[int(rng.randint(len(records)))]
+        file_frames = int(record["frames"])
+        if file_frames <= 0:
+            raise ValueError(f"噪声索引长度无效：{record['path']}")
+        start = int(rng.randint(file_frames))
+        template_frames = min(file_frames, frames)
+        first = min(template_frames, file_frames - start)
+        segments = [_segment(record, start, first)]
+        if first < template_frames:
+            segments.append(_segment(record, 0, template_frames - first))
+        candidate = {
+            "channel": 0, "sample_rate": int(config["sample_rate"]), "frames": int(frames),
+            "seed": stage_seed(config["seed"], config["split"], index, "noise_audio", retry=retry),
+            "noise_retry": retry, "segments": segments,
+            "loop": {
+                "method": "circular_repeat", "start_frame": start, "period_frames": file_frames,
+                "template_frames": template_frames, "output_frames": int(frames),
+                "repetitions": int(math.ceil(frames / template_frames)),
+                "file_wrap_count": int((start + frames - 1) // file_frames), "crossfade_frames": 0,
+            },
+        }
+        template = _read_segments(candidate, config["sample_rate"], {})
+        try:
+            require_audio_energy(template, f"{config['split']}/{index + 1:06d} 噪声候选")
+        except UnusableAudioError as error:
+            failures.append({"retry": retry, "seed": candidate["seed"],
+                             "segments": segments, "reason": str(error)})
+            continue
+        candidate["template_sha256"] = _waveform_sha256(template)
+        candidate["rejected_candidates"] = failures
+        return candidate
+    raise UnusableAudioError(f"{config['split']}/{index + 1:06d} 在 "
+                             f"{config.get('noise_max_retries', 32)} 次内无法选择非静音噪声；"
+                             f"最后候选：{failures[-3:]}")
 
 
 def plan_audio(indexes, split_config, index):
@@ -84,7 +103,7 @@ def plan_audio(indexes, split_config, index):
         for slot, speaker_id in enumerate(selected)
     ]
     return {
-        "version": 3, "random_rule_version": RANDOM_RULE_VERSION,
+        "version": 4, "random_rule_version": RANDOM_RULE_VERSION,
         "split": split, "index": int(index), "sample_id": f"{index + 1:06d}",
         "sample_rate": int(split_config["sample_rate"]), "frames": frames,
         "num_speakers": int(speaker_count), "speaker_ids": selected, "target_index": 0,

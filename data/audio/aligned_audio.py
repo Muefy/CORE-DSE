@@ -3,6 +3,8 @@
 from bisect import bisect_right
 from pathlib import PurePosixPath, PureWindowsPath
 
+from data.audio.audio_quality import UnusableAudioError, require_audio_energy
+from data.audio.waveform_preparation import read_enrollment_waveform, read_speech_waveform
 from data.audio.word_timestamps import read_word_timestamps
 from data.runtime.random_seed import make_rng, stage_seed
 
@@ -63,6 +65,57 @@ def _safe_speaker_id(speaker_id):
         raise ValueError(f"说话人 ID 不能用于注册文件名：{speaker_id!r}")
 
 
+def _plan_enrollments(options, word_timestamps, speaker_id, config, segment_record, rng):
+    """验证每条注册的实际窗口，保留独立原录音并有界重选无效内容。"""
+    split, sample_rate = config["split"], config["sample_rate"]
+    frames = round(config["enrollment_duration"] * sample_rate)
+    remaining = [(record, windows) for record, windows in options if windows]
+    required = config["enrollment_count"]
+    if len(remaining) < required:
+        raise UnusableAudioError(f"只有 {len(remaining)} 个可用的独立注册文件，要求 {required}")
+    selected = []
+    for slot in range(required):
+        failures = []
+        for retry in range(config.get("enrollment_max_retries", 32)):
+            # 第一次保持原先文件顺序和窗口抽样；内容失败才使用独立流。
+            option_index = retry % len(remaining)
+            record, windows = remaining[option_index]
+            if retry == 0:
+                window_rng = rng
+                seed = stage_seed(config["seed"], split, 0, f"enrollment_pool:{speaker_id}")
+            else:
+                stage = f"enrollment_content:{speaker_id}"
+                window_rng = make_rng(config["seed"], split, 0, stage, slot, retry)
+                seed = stage_seed(config["seed"], split, 0, stage, slot, retry)
+            start, end, first, stop = windows[int(window_rng.randint(len(windows)))]
+            words = []
+            _attach_words(words, read_word_timestamps(record, word_timestamps), first, stop, start, 0)
+            candidate = {
+                "speaker_id": speaker_id, "enrollment_id": f"{speaker_id}_{slot:02d}",
+                "utterance_id": PurePosixPath(record["relative_path"]).stem, "start_sample": start,
+                "num_samples": frames, "sample_rate": sample_rate, "transcript": _transcript(words),
+                "words": words, "segments": [segment_record(record, start, end - start)], "channel": 0,
+                "enrollment_retry": retry, "seed": seed,
+            }
+            try:
+                audio = read_enrollment_waveform(candidate, sample_rate)
+                require_audio_energy(audio, f"注册语音 {candidate['enrollment_id']}",
+                                     wav_subtype=config.get("wav_subtype", "PCM_16"))
+            except UnusableAudioError as error:
+                failures.append({"retry": retry, "seed": seed,
+                                 "segments": candidate["segments"], "reason": str(error)})
+                continue
+            candidate["rejected_candidates"] = failures
+            selected.append((record, candidate))
+            remaining.pop(option_index)
+            break
+        else:
+            raise UnusableAudioError(f"注册 {speaker_id}_{slot:02d} 在 "
+                                     f"{config.get('enrollment_max_retries', 32)} 次内无有效窗口；"
+                                     f"最后候选：{failures[-3:]}")
+    return selected
+
+
 def build_enrollment_pool(speech_index, word_timestamps, config, segment_record, *, progress=None):
     """为每位说话人预制独立注册，保留可拼接的混合候选和筛查统计。"""
     split, sample_rate = config["split"], config["sample_rate"]
@@ -90,11 +143,12 @@ def build_enrollment_pool(speech_index, word_timestamps, config, segment_record,
             windows = list(_windows(record, words, enrollment_frames, guard))
             options.append((record, windows))
         required = config["enrollment_count"]
-        selected = [record for record, windows in options if windows][:required]
-        if len(selected) < required:
-            problems.append(f"{speaker_id}: 只有 {len(selected)} 个可用的独立注册文件，要求 {required}")
+        try:
+            selected = _plan_enrollments(options, word_timestamps, speaker_id, config, segment_record, rng)
+        except UnusableAudioError as error:
+            problems.append(f"{speaker_id}: {error}")
             continue
-        excluded = {record["relative_path"] for record in selected}
+        excluded = {record["relative_path"] for record, _ in selected}
         mix_records = []
         for record in files:
             if record["relative_path"] not in excluded:
@@ -109,23 +163,13 @@ def build_enrollment_pool(speech_index, word_timestamps, config, segment_record,
             plan_aligned_speech(
                 mix_records, word_timestamps, speaker_id, 0, enrollment_ids, config, 0, mix_frames, segment_record,
             )
-        except ValueError as error:
+        except UnusableAudioError as error:
             problems.append(f"{speaker_id}: 保留 {len(mix_records)} 个混合文件，{error}")
             continue
         mix_files[speaker_id] = mix_records
         mix_file_count += len(mix_records)
-        selected_options = [(record, windows) for record, windows in options if record["relative_path"] in excluded]
         ids_by_speaker[speaker_id] = enrollment_ids
-        for enrollment_id, (record, windows) in zip(enrollment_ids, selected_options):
-            start, end, first, stop = windows[int(rng.randint(len(windows)))]
-            words = []
-            _attach_words(words, read_word_timestamps(record, word_timestamps), first, stop, start, 0)
-            entries.append({
-                "speaker_id": speaker_id, "enrollment_id": enrollment_id,
-                "utterance_id": PurePosixPath(record["relative_path"]).stem, "start_sample": start,
-                "num_samples": enrollment_frames, "sample_rate": sample_rate, "transcript": _transcript(words),
-                "words": words, "segments": [segment_record(record, start, end - start)], "channel": 0,
-            })
+        entries.extend(candidate for _, candidate in selected)
     if progress is not None:
         progress(len(speech_index["speaker_ids"]))
     if problems:
@@ -135,14 +179,20 @@ def build_enrollment_pool(speech_index, word_timestamps, config, segment_record,
     return mix_files, ids_by_speaker, entries, mix_file_count
 
 
-def plan_aligned_speech(records, word_timestamps, speaker_id, slot, ids, config, index, frames, segment_record):
-    """同说话人内有界重抽完整词窗口，并保留最后一个词的保护区。"""
+def plan_aligned_speech(records, word_timestamps, speaker_id, slot, ids, config, index, frames, segment_record,
+                        *, retry_start=0):
+    """同说话人内有界重抽完整词与非静音内容，保留最后一个词的保护区。"""
+    if not records or not ids:
+        raise ValueError("语音候选和注册标识均不能为空")
+    if type(retry_start) is not int or retry_start < 0:
+        raise ValueError("语音 retry_start 必须为非负整数")
     split = config["split"]
     guard = _samples(config, "word_guard_ms")
     tail_guard = _samples(config, "target_tail_guard_ms")
     max_padding = _samples(config, "max_tail_padding_ms")
     stage = "speaker_word_audio"
-    for retry in range(config["speech_max_retries"]):
+    failures = []
+    for retry in range(retry_start, retry_start + config["speech_max_retries"]):
         rng = make_rng(config["seed"], split, index, stage, slot, retry)
         segments, words = [], []
         offset = 0
@@ -157,13 +207,21 @@ def plan_aligned_speech(records, word_timestamps, speaker_id, slot, ids, config,
                 _attach_words(words, original_words, first, stop, start, offset)
                 padding = frames - (offset + end - start)
                 enrollment_rng = make_rng(config["seed"], split, index, "speaker_enrollment", slot)
-                return {
+                candidate = {
                     "speaker_id": speaker_id, "speaker_index": slot, "channel": 0, "frames": frames,
                     "sample_rate": config["sample_rate"], "seed": stage_seed(config["seed"], split, index, stage, slot, retry),
                     "speech_retry": retry, "segments": segments, "words": words, "transcript": _transcript(words),
                     "enrollment_id": ids[int(enrollment_rng.randint(len(ids)))],
                     "tail_padding": padding, "tail_guard_samples": tail_guard,
                 }
+                try:
+                    read_speech_waveform(candidate, config["sample_rate"], frames)
+                except UnusableAudioError as error:
+                    failures.append({"retry": retry, "seed": candidate["seed"],
+                                     "segments": segments, "reason": str(error)})
+                    break
+                candidate["rejected_candidates"] = failures
+                return candidate
             # 中间窗应给最后一个完整词及其保护区保留空间。
             available = remaining - max(1, tail_guard + 2 * guard)
             middle = list(_windows(record, original_words, available, guard, final=False))
@@ -173,5 +231,6 @@ def plan_aligned_speech(records, word_timestamps, speaker_id, slot, ids, config,
             segments.append(segment_record(record, start, end - start))
             _attach_words(words, original_words, first, stop, start, offset)
             offset += end - start
-    raise ValueError(f"{split}/{index + 1:06d} 说话人 {speaker_id!r} 在 "
-                     f"{config['speech_max_retries']} 次内无法拼接 {frames} 个采样点的完整词语音")
+    raise UnusableAudioError(f"{split}/{index + 1:06d} 说话人 {speaker_id!r} 在 "
+                             f"{config['speech_max_retries']} 次内无法拼接 {frames} 个采样点的非静音完整词语音；"
+                             f"最后拒绝候选：{failures[-3:]}")

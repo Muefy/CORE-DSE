@@ -36,7 +36,7 @@ args = {
     "split": "train",  # 每次准备 train、valid 或 test 的索引
     "speech_csvs": None,  # 可填语音索引路径列表；None 时扫描该划分的全部 FLAC
     "sample_rate": 16000,  # 原始音频与输出词级坐标的采样率
-    "output_path": "/data/ssd1/yifei.yang/DataSets/SimMC/word_timestamps/train.words.jsonl",  # 文件名应与 split 对应
+    "output_path": "/data/ssd1/yifei.yang/Datasets/SimMC/word_timestamps/train.words.jsonl",  # 文件名应与 split 对应
     "textgrid_root": None,  # 已有对齐结果目录；None 时在临时工作目录运行 MFA
     "mfa_executable": "mfa",  # MFA 可执行文件，须安装在运行环境中
     "mfa_version": None,  # 导入已有 TextGrid 时填写实际生成所用的 MFA 版本
