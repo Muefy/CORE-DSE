@@ -9,7 +9,6 @@ CODE_ROOT = _ENTRY_PATH.parent if _ENTRY_PATH.parent.name == "codes" else _ENTRY
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from models.JNF_CORE_v1_probe import CORE as Model
 from models.FeatureProbe import CRMProbe as Probe
 from utils.data.dataloader_extraction import ExtractionDataset as Dataset
 from utils.losses.loss_hybrid import HybridLoss as Loss
@@ -20,6 +19,8 @@ from utils.training.training_config import configuration_path
 from utils.training.probe_training_config import load_probe_training_config
 from utils.training.probe_workflow import run_probe_stages
 from utils.training.training_launcher import launch_training
+
+from models.JNF_CORE_v1_probe import CORE as Model
 
 WORKFLOW_KIND = "jnf_probe"
 
