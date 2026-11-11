@@ -1,4 +1,4 @@
-"""在固定 GPU 组内顺序执行普通或两阶段训练，默认预览一个 SpatialNet K6 Probe 任务。"""
+"""在固定 GPU 组内顺序执行训练，将调度记录保存到数据盘，默认预览 SpatialNet K6 Probe 任务。"""
 
 import sys
 from pathlib import Path
@@ -12,7 +12,7 @@ from utils.training.training_queue import run_training_queue
 
 args = {
     "gpu_ids": [0],  # 父进程可见设备中的 GPU 编号，该组内任务依次执行。
-    "state_dir": "../../EXP_Results/schedules/queue_training",  # 独立调度状态与每次尝试的日志目录。
+    "state_dir": "/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training",  # 数据盘上的独立调度状态与任务日志目录。
     "dry_run": True,  # True 只校验和显示，False 才启动训练。
     "jobs": [  # 每项任务复用完整 YAML，只填写该任务的参数差异。
         {

@@ -51,7 +51,7 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 ### 训练
 
-在 [训练入口](scripts/training/) 选择脚本，例如 `train_2D.py`、`train_3D.py` 或 `train_doa_separation.py`。修改 [对应的 YAML](configs/training/) 中的 `data_root`、通道数和实验输出路径，再运行脚本。增强和盲分离入口需要接入模型。
+在 [训练入口](scripts/training/) 选择脚本，例如 `train_2D.py`、`train_3D.py` 或 `train_doa_separation.py`。修改 [对应的 YAML](configs/training/) 中的 `data_root`、`exp_root` 和通道数，再运行脚本。`exp_root` 使用项目目录之外的绝对路径，服务器默认值为 `/data/ssd1/yifei.yang/EXP_Results/SimMC`；`trainer.exp_path` 通过 `${exp_root}/${network}` 生成实验目录前缀，启动时自动追加时间戳。训练队列的独立状态与日志默认保存到 `/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training`。增强和盲分离入口需要接入模型。
 
 ### 推理与评估
 

@@ -1,4 +1,4 @@
-"""在固定 GPU 组内依次训练和自动评估，分别恢复训练进度与后处理状态。"""
+"""预检外部实验路径，在固定 GPU 组内依次训练和自动评估，分别恢复训练与后处理状态。"""
 
 import copy
 import ast
@@ -21,7 +21,7 @@ import psutil
 import yaml
 from omegaconf import OmegaConf
 
-from utils.training.training_config import apply_config_overrides, format_yaml_sections
+from utils.training.training_config import apply_config_overrides, format_yaml_sections, resolve_experiment_paths
 from utils.training.automatic_evaluation import (
     MANAGED_ENV, load_completed_training, run_automatic_evaluation, validate_completed_resume,
     reconcile_completed_training,
@@ -29,7 +29,7 @@ from utils.training.automatic_evaluation import (
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_STATE_DIR = "../../EXP_Results/schedules/queue_training"
+DEFAULT_STATE_DIR = "/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training"
 TRAINING_ENTRY_DIR = PROJECT_ROOT / "scripts" / "training"
 BUILTIN_ENTRY_NAMES = {
     "train_2D.py", "train_3D.py", "train_2D_probe.py", "train_3D_probe.py",
@@ -194,6 +194,10 @@ def _prepare_jobs(options, gpu_count):
             for node in ast.walk(entry_tree)
         )
         effective = OmegaConf.create(_gpu_configuration(definition, gpu_count))
+        paths = {"trainer": {"exp_path": OmegaConf.select(effective, "trainer.exp_path", default=None)}}
+        if "exp_root" in definition:
+            paths["exp_root"] = OmegaConf.select(effective, "exp_root")
+        resolve_experiment_paths(paths, PROJECT_ROOT)
         kind = OmegaConf.select(effective, "workflow_kind", default=None)
         if "workflow_kind" in definition:
             if not isinstance(kind, str) or kind not in {"jnf_probe", "spatial_probe"}:
