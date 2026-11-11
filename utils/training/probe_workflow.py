@@ -194,7 +194,8 @@ def _loaders(config, Dataset, rank, world_size, device):
     train, valid = Dataset(**config["train_dataset"]), Dataset(**config["validation_dataset"])
     trainer, runtime = config["trainer"], config["runtime"]
     sampler = GlobalBatchSampler(train, trainer["global_batch_size"], trainer["micro_batch_size"], rank=rank,
-                                 world_size=world_size, samples_per_epoch=trainer["samples_per_epoch"], seed=runtime["seed"])
+                                 world_size=world_size, samples_per_epoch=trainer["samples_per_epoch"], seed=runtime["seed"],
+                                 cover_all_samples=config["task"] == "extraction_2d")
     validation = ValidationBatchSampler(valid, trainer["validation_batch_size"], rank, world_size)
     options = {"num_workers": runtime["num_workers"], "collate_fn": collate_batch, "worker_init_fn": seed_worker,
                "persistent_workers": False, "pin_memory": device.type == "cuda"}

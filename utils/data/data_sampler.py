@@ -1,8 +1,9 @@
-"""按global batch size 和监督目标数规划无放回训练抽样，并提供无补齐验证切分。"""
+"""按监督目标数和 global batch size 规划训练抽样，支持跨 epoch 覆盖和无补齐验证切分。"""
 
 import hashlib
 import random
 from collections import defaultdict
+from math import gcd
 from numbers import Integral
 
 from torch.utils.data import Sampler
@@ -29,6 +30,8 @@ class GlobalBatchSampler(Sampler):
         world_size=1,
         samples_per_epoch=10000,
         seed=10,
+        *,
+        cover_all_samples=False,
     ):
         """验证 batch 可整除性，并按固定目标数量配额规划每轮更新数。"""
         self.dataset = dataset
@@ -55,6 +58,10 @@ class GlobalBatchSampler(Sampler):
             if int(count) != count or int(count) <= 0:
                 raise ValueError(f"第 {index} 条样本的监督目标数不合法：{count}")
             self.groups[int(count)].append(index)
+        if cover_all_samples and len(self.groups) != 1:
+            raise ValueError("跨 epoch 覆盖采样要求所有训练样本的监督目标数一致")
+        self.cover_all_samples = cover_all_samples
+        self.random_rule_version = 2 if cover_all_samples else 1
         # 固定目标数量配额避免每轮随机分组的尾数改变optimizer step总数。
         self.quotas = {
             count: self.selected_count * len(indices) // len(dataset)
@@ -74,6 +81,20 @@ class GlobalBatchSampler(Sampler):
         self._batches = []
         self.set_epoch(0)
 
+    def _coverage_indices(self, group):
+        """从完整训练集的随机排列中循环取本轮索引。"""
+        size = len(group)
+        used = self.updates_per_epoch * self.global_batch_size
+        # 只有 epoch 起点与整组覆盖边界重合时才重排，以免遗漏尾部样本。
+        epochs_per_shuffle = size // gcd(size, used)
+        cycle, offset = divmod(max(0, self.epoch - 1), epochs_per_shuffle)
+        token = f"{self.seed}:{cycle}:global_batch_coverage_v2".encode("utf-8")
+        seed = int.from_bytes(hashlib.blake2b(token, digest_size=8).digest(), "little")
+        order = random.Random(seed).sample(group, size)
+        start = (offset * used) % size
+        stop = start + used
+        return order[start:stop] + order[:max(0, stop - size)]
+
     def set_epoch(self, epoch):
         """使用独立随机流重建global batch，再切分为各 rank 的累积micro-batch。"""
         self.epoch = _integer(epoch, "epoch", minimum=0)
@@ -82,7 +103,10 @@ class GlobalBatchSampler(Sampler):
         rng = random.Random(stream_seed)
         global_batches = []
         for count in sorted(self.groups):
-            indices = rng.sample(self.groups[count], self.quotas[count])
+            if self.cover_all_samples:
+                indices = self._coverage_indices(self.groups[count])
+            else:
+                indices = rng.sample(self.groups[count], self.quotas[count])
             stop = len(indices) - len(indices) % self.global_batch_size
             global_batches.extend(
                 indices[start:start + self.global_batch_size]
@@ -99,11 +123,11 @@ class GlobalBatchSampler(Sampler):
 
     def state_dict(self):
         """保存可重建本轮数据计划的种子、epoch 与规则版本。"""
-        return {"seed": self.seed, "epoch": self.epoch, "random_rule_version": 1}
+        return {"seed": self.seed, "epoch": self.epoch, "random_rule_version": self.random_rule_version}
 
     def load_state_dict(self, state):
         """校验采样随机规则后恢复本轮数据计划。"""
-        if state.get("seed") != self.seed or state.get("random_rule_version") != 1:
+        if state.get("seed") != self.seed or state.get("random_rule_version") != self.random_rule_version:
             raise ValueError("采样器的 seed 或随机规则与断点不一致")
         self.set_epoch(state["epoch"])
 

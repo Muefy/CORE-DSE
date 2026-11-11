@@ -44,6 +44,7 @@ def run(rank, config, world_size, port):
             train_dataset, trainer["global_batch_size"], trainer["micro_batch_size"],
             rank=rank, world_size=world_size,
             samples_per_epoch=trainer["samples_per_epoch"], seed=runtime["seed"],
+            cover_all_samples=True,
         )
         valid_sampler = ValidationBatchSampler(
             valid_dataset, trainer["validation_batch_size"], rank, world_size,
