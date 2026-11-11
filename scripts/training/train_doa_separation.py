@@ -13,7 +13,6 @@ import torch
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
-from models.SpatialNet_CORE import CORE as Model
 from utils.data.dataloader_separation import SeparationDataset as Dataset
 from utils.losses.loss_hybrid import HybridLoss as Loss
 from utils.tasks.task_doa_separation import DOASeparationTask as Task
@@ -26,6 +25,8 @@ from utils.training.random_seed import seed_worker
 from utils.training.training_config import configuration_path, load_training_config
 from utils.training.training_engine import TrainingEngine
 from utils.training.training_launcher import launch_training, training_process
+
+from models.SpatialNet_CORE import CORE as Model
 
 args = {
     "config_path": configuration_path(__file__, "configs/training/cfg_train_doa_separation.yaml"),  # 本次实验的完整配置路径。
