@@ -233,9 +233,57 @@ def parse_dataset_row(row, csv_path, task, *, require_targets=True, target_count
     return result
 
 
+def _read_annotated_targets(path, sample_ids, target_type):
+    """按样本编号从逐行标注中保留本次使用的目标路径。"""
+    if not path.is_file():
+        raise FileNotFoundError(f"选择 target_type={target_type!r} 需要标注清单：{path}")
+    targets = {}
+    with path.open("r", encoding="utf-8-sig") as stream:
+        for line_number, line in enumerate(stream, start=1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict) or not isinstance(row.get("sample_id"), str):
+                    raise ValueError("每行必须是带 sample_id 的 JSON 对象")
+                sample_id = row["sample_id"]
+                if sample_id not in sample_ids:
+                    continue
+                if sample_id in targets:
+                    raise ValueError(f"sample_id 重复：{sample_id!r}")
+                by_type = row.get("target_paths_by_type")
+                if not isinstance(by_type, dict) or target_type not in by_type:
+                    raise ValueError(f"样本 {sample_id!r} 未生成 {target_type!r} 目标")
+                targets[sample_id] = parse_json_list(by_type[target_type], f"target_paths_by_type.{target_type}")
+            except ValueError as error:
+                raise ValueError(f"{path} 第 {line_number} 行：{error}") from error
+    missing = sample_ids - targets.keys()
+    if missing:
+        raise ValueError(f"{path} 缺少 {len(missing)} 条样本标注，例如 {min(missing)!r}")
+    return targets
+
+
+def _select_annotated_targets(row, csv_path, target_type, targets, path_cache):
+    """核验目标候选数量和说话人槽位，再交给常规任务解析。"""
+    sample_id = row.get("sample_id")
+    if not isinstance(sample_id, str) or not sample_id.strip():
+        raise ValueError("sample_id 必须为非空字符串")
+    sample_id = sample_id.strip()
+    paths = targets[sample_id]
+    primary = parse_json_list(row.get("target_paths"), "target_paths")
+    if len(paths) != len(primary):
+        raise ValueError(f"样本 {sample_id!r} 的 {target_type!r} 目标数量与主 CSV 不一致")
+    for index, value in enumerate(paths):
+        path = _relative_audio_path(value, csv_path, f"target_paths_by_type.{target_type}", path_cache)
+        expected = ("targets", target_type, f"speaker_{index:02d}", f"{sample_id}.wav")
+        if not path.is_relative_to(csv_path.parent) or path.relative_to(csv_path.parent).parts != expected:
+            raise ValueError(f"样本 {sample_id!r} 的 {target_type!r} 目标路径与说话人槽位 {index} 不一致：{path}")
+    row["target_paths"] = paths
+
+
 def read_metadata(csv_path, task, *, require_targets=True, target_count=None, num_data_tot=None,
-                  progress_callback=None):
-    """优先读取本次任务索引，否则流式校验指定样本并按间隔报告进度。"""
+                  progress_callback=None, target_type=None):
+    """读取指定目标类型的任务索引，按间隔报告元数据准备进度。"""
     started = time.monotonic()
     last_report, completed, path = started, 0, csv_path
     stats = {"resolve_calls": 0, "file_checks": 0, "cache_hits": 0}
@@ -258,9 +306,12 @@ def read_metadata(csv_path, task, *, require_targets=True, target_count=None, nu
         path = Path(csv_path).expanduser().resolve()
         if num_data_tot is not None:
             num_data_tot = _positive_integer(num_data_tot, "num_data_tot")
+        if target_type is not None and target_type not in ("dry", "early_reb"):
+            raise ValueError("target_type 必须为 dry、early_reb 或 null")
         from utils.data.metadata_cache import load_prepared_metadata
         prepared = load_prepared_metadata(path, task, require_targets=require_targets,
-                                          target_count=target_count, num_data_tot=num_data_tot)
+                                          target_count=target_count, num_data_tot=num_data_tot,
+                                          target_type=target_type)
         if prepared is not None:
             completed = len(prepared)
             report("complete", source="prepared")
@@ -278,10 +329,19 @@ def read_metadata(csv_path, task, *, require_targets=True, target_count=None, nu
             if missing:
                 raise ValueError(f"统一 CSV 缺少必需列 {sorted(missing)}：{path}")
             rows = reader if num_data_tot is None else islice(reader, num_data_tot)
+            targets = None
+            if target_type is not None:
+                sample_ids = {row["sample_id"].strip() for row in rows if row["sample_id"]}
+                targets = _read_annotated_targets(path.parent / "annotations.jsonl", sample_ids, target_type)
+                stream.seek(0)
+                reader = csv.DictReader(stream)
+                rows = reader if num_data_tot is None else islice(reader, num_data_tot)
             for line, row in enumerate(rows, start=2):
                 try:
                     if None in row:
                         raise ValueError("CSV 行的字段数量超过表头")
+                    if targets is not None:
+                        _select_annotated_targets(row, path, target_type, targets, path_cache)
                     sample = parse_dataset_row(
                         row, path, task, require_targets=require_targets, target_count=target_count,
                         _path_cache=path_cache,

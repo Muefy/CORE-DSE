@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader
 
 from utils.data.batch_adapter import collate_batch
 from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler
-from utils.data.metadata_cache import prepared_csv_sha256, prepared_training_metadata
+from utils.data.metadata_cache import prepared_csv_sha256, prepared_training_metadata, target_annotation_sha256
 from utils.training.atomic_io import read_json
 from utils.training.checkpoint_manager import CheckpointManager, load_model_weights
 from utils.training.distributed_training import rank_zero_call
@@ -39,20 +39,40 @@ def probe_total_epochs(config):
     return config["trainer"]["epochs"] + (config["probe"]["epochs"] if enabled else 0)
 
 
-def workflow_identity(config, components, index_sha256=None):
-    """记录研究语义、实际组件和索引身份，允许设备、worker及数据根迁移。"""
+def workflow_identity(config, components, index_sha256=None, *, annotations_sha256=None):
+    """记录研究语义、实际组件、索引和所选标注身份，允许设备、worker及数据根迁移。"""
     data = {}
     for name in ("train_dataset", "validation_dataset"):
         options = config[name]
         data[name] = {"rules": {key: value for key, value in options.items() if key != "csv_path"},
                       "csv_sha256": index_sha256[name] if index_sha256 is not None else (
                           prepared_csv_sha256(options["csv_path"]) or file_sha256(options["csv_path"]))}
+        if options.get("target_type") is not None:
+            data[name]["annotations_sha256"] = (
+                annotations_sha256[name] if annotations_sha256 is not None
+                else target_annotation_sha256(options["csv_path"], options["target_type"])
+            )
     definition = {"schema": 1, "workflow_kind": config["workflow_kind"], "components": components,
                   "task": config["task"], "network_config": config["network_config"], "probe": config["probe"],
                   "trainer": {key: value for key, value in config["trainer"].items() if key not in {"exp_path", "micro_batch_size", "validation_batch_size"}},
                   "optimizer": config["optimizer"], "scheduler": config["scheduler"], "loss": config["loss"],
                   "runtime": {key: config["runtime"][key] for key in ("seed", "deterministic")}, "data": data}
     return hashlib.sha256(json.dumps(definition, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _saved_workflow_identity(config, information):
+    """从快照的索引及标注指纹重建工作流身份，保留旧快照的索引读取方式。"""
+    indices = information.get("data_indices", {})
+    splits = (("train_dataset", "train"), ("validation_dataset", "validation"))
+    saved_indices = {section: indices[split]["sha256"] for section, split in splits} if {"train", "validation"} <= set(indices) else None
+    annotations = {}
+    for section, split in splits:
+        if config[section].get("target_type") is not None:
+            digest = indices.get(split, {}).get("annotations", {}).get("sha256")
+            if not digest:
+                raise ValueError(f"Probe workflow 快照缺少 {split} 目标标注指纹")
+            annotations[section] = digest
+    return workflow_identity(config, information["components"], saved_indices, annotations_sha256=annotations)
 
 
 def _workflow_file(directory):
@@ -91,9 +111,7 @@ def inspect_probe_workflow(experiment_dir, repair=False):
     information = read_json(directory / "codes" / "experiment_info.json")
     if not is_probe_workflow(config):
         raise ValueError("不是受支持的 Probe workflow")
-    indices = information.get("data_indices", {})
-    saved_indices = {section: indices[split]["sha256"] for section, split in (("train_dataset", "train"), ("validation_dataset", "validation"))} if {"train", "validation"} <= set(indices) else None
-    identity = workflow_identity(config, information["components"], saved_indices)
+    identity = _saved_workflow_identity(config, information)
     location = _workflow_file(directory)
     state = read_json(location) if location.is_file() else _initial_state(config, identity)
     if state.get("identity") != identity or state.get("workflow_kind") != config["workflow_kind"]:
@@ -165,9 +183,7 @@ def validate_probe_resume(experiment_dir, config, components=None):
     info = read_json(directory / "codes" / "experiment_info.json")
     expected = components or info["components"]
     original = __import__("yaml").safe_load((directory / "config.yaml").read_text(encoding="utf-8"))
-    indices = info.get("data_indices", {})
-    saved_indices = {section: indices[split]["sha256"] for section, split in (("train_dataset", "train"), ("validation_dataset", "validation"))} if {"train", "validation"} <= set(indices) else None
-    if workflow_identity(original, info["components"], saved_indices) != workflow_identity(config, expected):
+    if _saved_workflow_identity(original, info) != workflow_identity(config, expected):
         raise ValueError("Probe 恢复改变了阶段、模型、损失、数据或调度，请新建实验")
     validate_resume_code(directory, directory / "codes")
 

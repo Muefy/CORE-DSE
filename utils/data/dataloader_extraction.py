@@ -27,7 +27,7 @@ class OfflineWaveDataset(Dataset):
 
     def __init__(self, csv_path, length_in_seconds=4, sample_rate=16000,
                  random_start_point=False, train=True, seed=10, num_channels=6,
-                 num_data_tot=None, target_channel=0):
+                 num_data_tot=None, target_channel=0, target_type=None):
         """配置统一索引及同步波形读取参数。"""
         self.csv_path = Path(csv_path).expanduser().resolve()
         self.sample_rate = _integer(sample_rate, "sample_rate", 1)
@@ -44,13 +44,14 @@ class OfflineWaveDataset(Dataset):
         self.seed = _integer(seed, "seed")
         self.num_channels = _integer(num_channels, "num_channels", 1)
         self.target_channel = _integer(target_channel, "target_channel")
+        self.target_type = target_type
         self.epoch = 0
         self.samples = self._load_metadata(num_data_tot)
         self.target_counts = [sample["target_count"] for sample in self.samples]
 
     def _load_metadata(self, num_data_tot):
         """解析当前任务的统一元数据。"""
-        return read_metadata(self.csv_path, self.TASK, num_data_tot=num_data_tot)
+        return read_metadata(self.csv_path, self.TASK, num_data_tot=num_data_tot, target_type=self.target_type)
 
     def set_epoch(self, epoch):
         """切换独立裁剪流所属轮次，保持同样本在同轮可复现。"""

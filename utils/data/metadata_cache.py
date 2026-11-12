@@ -1,4 +1,4 @@
-"""在单次训练任务内准备和共享严格校验后的 CSV 索引，退出后结束缓存生命周期。"""
+"""在单次训练任务内校验和共享 CSV 索引及所选目标标注，退出后清理缓存。"""
 
 import hashlib
 import json
@@ -12,10 +12,12 @@ METADATA_CACHE_ENV = "CORE_DSE_METADATA_CACHE_MANIFEST"
 _VERSION = 1
 
 
-def _key(csv_path, task, require_targets, target_count, num_data_tot):
+def _key(csv_path, task, require_targets, target_count, num_data_tot, target_type=None):
     """将实际索引根位置及读取规则编码为稳定的缓存键。"""
-    return json.dumps([str(Path(csv_path).expanduser().resolve()), task, require_targets,
-                       target_count, num_data_tot], ensure_ascii=False, separators=(",", ":"))
+    fields = [str(Path(csv_path).expanduser().resolve()), task, require_targets, target_count, num_data_tot]
+    if target_type is not None:
+        fields.append(target_type)
+    return json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
 
 
 def _source_state(path):
@@ -49,11 +51,29 @@ def _read_manifest():
 
 
 def _validate_source(entry, path):
-    """核对缓存绑定的真实根目录及源索引状态。"""
+    """核对缓存绑定的数据根、CSV 及所选目标的标注状态。"""
     if entry["csv_path"] != str(path) or entry["root"] != str(path.parent):
         raise ValueError("索引缓存绑定的数据根目录不符")
     if entry["source_state"] != _source_state(path):
         raise ValueError(f"本次任务期间 CSV 已改变：{path}")
+    if entry.get("target_type") is not None:
+        annotations = entry["annotations"]
+        annotation_path = path.parent / "annotations.jsonl"
+        if annotations["path"] != str(annotation_path) or annotations["source_state"] != _source_state(annotation_path):
+            raise ValueError(f"本次任务期间目标标注已改变：{annotation_path}")
+
+
+def _validate_snapshot_identity(entry, saved):
+    """核对原实验记录的 CSV 与目标标注指纹。"""
+    if saved is None:
+        return
+    path = Path(entry["csv_path"])
+    if saved["sha256"] != entry["csv_sha256"]:
+        raise ValueError(f"CSV 内容与实验快照不一致：{path}")
+    recorded = saved.get("annotations", {}).get("sha256")
+    actual = entry.get("annotations", {}).get("sha256")
+    if recorded != actual:
+        raise ValueError(f"目标标注与实验快照不一致：{path.parent / 'annotations.jsonl'}")
 
 
 def prepared_csv_sha256(csv_path):
@@ -73,7 +93,29 @@ def prepared_csv_sha256(csv_path):
         raise RuntimeError(f"索引缓存身份核验失败：{path}：{error}") from error
 
 
-def load_prepared_metadata(csv_path, task, *, require_targets=True, target_count=None, num_data_tot=None):
+def target_annotation_sha256(csv_path, target_type):
+    """显式选择目标时返回标注指纹，优先复用本次已核验的缓存。"""
+    if target_type is None:
+        return None
+    path = Path(csv_path).expanduser().resolve()
+    loaded = _read_manifest()
+    if loaded is None:
+        return _sha256(path.parent / "annotations.jsonl")
+    try:
+        entries = [entry for entry in loaded[1]["entries"].values()
+                   if entry["csv_path"] == str(path) and entry.get("target_type") == target_type]
+        fingerprints = {entry["annotations"]["sha256"] for entry in entries}
+        if len(fingerprints) != 1:
+            raise ValueError("任务缓存未提供唯一的目标标注指纹")
+        for entry in entries:
+            _validate_source(entry, path)
+        return fingerprints.pop()
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise RuntimeError(f"目标标注身份核验失败：{path.parent / 'annotations.jsonl'}：{error}") from error
+
+
+def load_prepared_metadata(csv_path, task, *, require_targets=True, target_count=None, num_data_tot=None,
+                           target_type=None):
     """读取并恢复已发布的元数据，启用缓存后任何异常都明确失败。"""
     loaded = _read_manifest()
     if loaded is None:
@@ -86,7 +128,7 @@ def load_prepared_metadata(csv_path, task, *, require_targets=True, target_count
     with startup_span("索引缓存读取", rank, csv_path=str(path)):
         try:
             manifest_path, manifest = loaded
-            entry = manifest["entries"][_key(path, task, require_targets, target_count, num_data_tot)]
+            entry = manifest["entries"][_key(path, task, require_targets, target_count, num_data_tot, target_type)]
             _validate_source(entry, path)
             filename = entry["file"]
             if not isinstance(filename, str) or Path(filename).name != filename:
@@ -129,7 +171,7 @@ def prepared_training_metadata(config, directory):
     try:
         with tempfile.TemporaryDirectory(prefix="core_dse_metadata_", dir="/tmp" if os.name == "posix" else None) as temporary:
             folder = Path(temporary)
-            entries, fingerprints = {}, {}
+            entries, fingerprints, annotation_fingerprints = {}, {}, {}
             information = Path(directory) / "codes" / "experiment_info.json"
             indices = json.loads(information.read_text(encoding="utf-8")).get("data_indices", {}) if information.is_file() else {}
             with startup_span("数据索引准备"):
@@ -137,10 +179,11 @@ def prepared_training_metadata(config, directory):
                     options = config[section]
                     path = Path(options["csv_path"]).expanduser().resolve()
                     task, limit = config["task"], options.get("num_data_tot")
-                    key = _key(path, task, True, None, limit)
+                    target_type = options.get("target_type")
+                    key = _key(path, task, True, None, limit, target_type)
+                    saved = indices.get(split)
                     if key in entries:
-                        if split in indices and indices[split]["sha256"] != entries[key]["csv_sha256"]:
-                            raise ValueError(f"CSV 内容与实验快照不一致：{path}")
+                        _validate_snapshot_identity(entries[key], saved)
                         _validate_source(entries[key], path)
                         startup_event("索引准备结果复用", dataset=section, csv_path=str(path))
                         continue
@@ -149,24 +192,41 @@ def prepared_training_metadata(config, directory):
                         if str(path) not in fingerprints:
                             fingerprints[str(path)] = _sha256(path)
                         fingerprint = fingerprints[str(path)]
-                    if split in indices and indices[split]["sha256"] != fingerprint:
-                        raise ValueError(f"CSV 内容与实验快照不一致：{path}")
+                    entry = {"csv_path": str(path), "root": str(path.parent), "source_state": before,
+                             "task": task, "require_targets": True, "target_count": None,
+                             "num_data_tot": limit, "csv_sha256": fingerprint}
+                    annotations = None
+                    if target_type is not None:
+                        annotation_path = path.parent / "annotations.jsonl"
+                        annotation_state = _source_state(annotation_path)
+                        if annotation_path not in annotation_fingerprints:
+                            with startup_span("目标标注指纹计算", dataset=section, path=str(annotation_path)):
+                                annotation_fingerprints[annotation_path] = {
+                                    "path": str(annotation_path), "source_state": annotation_state,
+                                    "sha256": _sha256(annotation_path),
+                                }
+                        annotations = annotation_fingerprints[annotation_path]
+                        if annotations["source_state"] != annotation_state:
+                            raise ValueError(f"准备索引期间目标标注已改变：{annotation_path}")
+                        entry.update(target_type=target_type, annotations=annotations)
+                    _validate_snapshot_identity(entry, saved)
 
                     def progress(record):
                         """将公共解析器的节流进度送入独立启动日志。"""
                         details = {key: value for key, value in record.items() if key != "event"}
                         startup_event("路径校验", dataset=section, status=record["event"], **details)
 
-                    samples = read_metadata(path, task, num_data_tot=limit, progress_callback=progress)
+                    samples = read_metadata(path, task, num_data_tot=limit, progress_callback=progress,
+                                            target_type=target_type)
                     if _source_state(path) != before:
                         raise ValueError(f"准备索引期间 CSV 已改变：{path}")
+                    if annotations is not None and _source_state(annotation_path) != annotations["source_state"]:
+                        raise ValueError(f"准备索引期间目标标注已改变：{annotation_path}")
                     filename = f"index_{len(entries)}.json"
                     with startup_span("索引发布", dataset=section, samples=len(samples)):
                         payload_sha256 = _publish(folder / filename, samples)
-                    entries[key] = {"csv_path": str(path), "root": str(path.parent), "source_state": before,
-                                    "task": task, "require_targets": True, "target_count": None,
-                                    "num_data_tot": limit, "csv_sha256": fingerprint,
-                                    "file": filename, "payload_sha256": payload_sha256, "count": len(samples)}
+                    entry.update(file=filename, payload_sha256=payload_sha256, count=len(samples))
+                    entries[key] = entry
                 manifest_path = folder / "manifest.json"
                 _publish(manifest_path, {"version": _VERSION, "entries": entries})
             os.environ[METADATA_CACHE_ENV] = str(manifest_path)

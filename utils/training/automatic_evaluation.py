@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from utils.data.metadata_cache import target_annotation_sha256
 from utils.training.atomic_io import replace_file, read_json
 
 import psutil
@@ -179,6 +180,8 @@ def validate_completed_resume(completed, config, code_root, model_class=None, lo
         index = Path(options["csv_path"])
         if not index.is_file() or saved.get("rules") != rules or saved.get("csv_sha256") != hashlib.sha256(index.read_bytes()).hexdigest():
             raise ValueError(f"终轮续训数据身份已改变或索引不可用：{section}")
+        if saved.get("annotations_sha256") != target_annotation_sha256(index, options.get("target_type")):
+            raise ValueError(f"终轮续训目标标注身份已改变：{index.parent / 'annotations.jsonl'}")
     from utils.training.experiment_snapshot import validate_resume_code
 
     validate_resume_code(directory, code_root)
