@@ -1,4 +1,4 @@
-"""统一训练文本日志、动态终端、逐轮 CSV 与可选 TensorBoard 标量。"""
+"""统一展示训练进度、保存完整历史，并按类别和优先级记录 TensorBoard 标量。"""
 
 import csv
 import json
@@ -15,6 +15,24 @@ from statistics import median
 from utils.progress_display import ProgressDisplay, completion_time, duration_hms, phase_fields
 
 from utils.training.atomic_io import replace_file
+
+
+# 仅映射展示标签，原始历史、CSV 和检查点继续使用训练字段。
+_TENSORBOARD_LAYOUT_VERSION = 1
+_TENSORBOARD_TAGS = {
+    "valid_loss": "01_Loss/01_valid_loss",
+    "train_loss": "01_Loss/02_train_loss",
+    "si_sdr": "02_Quality/01_si_sdr",
+    "pesq": "02_Quality/02_pesq",
+    "lr": "04_Optimization/01_lr",
+    "grad_norm": "04_Optimization/02_grad_norm",
+    "epoch_seconds": "06_Timing/01_epoch_seconds",
+    "train_seconds": "06_Timing/02_train_seconds",
+    "validation_seconds": "06_Timing/03_validation_seconds",
+}
+_TENSORBOARD_HEADS = ("ce", "layer_1", "layer_2", "layer_3", "layer_4", "layer_5", "layer_6")
+_TENSORBOARD_BREAKDOWNS = {"by_num_speakers": "01_num_speakers", "by_target_count": "02_target_count"}
+_TENSORBOARD_GROUP_METRICS = ("loss", "si_sdr", "pesq")
 
 
 def _plain_value(value):
@@ -49,6 +67,60 @@ def _numeric_items(record, prefix=""):
         elif isinstance(value, (float, int)) and not isinstance(value, bool):
             if math.isfinite(float(value)):
                 yield name, value
+
+
+def _tensorboard_tag(name, probe=False):
+    """将白名单指标映射为稳定分组标签，忽略计数和未识别字段。"""
+    if name in _TENSORBOARD_TAGS:
+        tag = _TENSORBOARD_TAGS[name]
+        if probe and name in {"valid_loss", "train_loss"}:
+            tag = tag.replace("valid_loss", "valid_mse_total").replace("train_loss", "train_mse_total")
+        return tag
+    parts = name.split("/")
+    if len(parts) != 3:
+        return None
+    group, identity, metric = parts
+    if group == "heads" and identity in _TENSORBOARD_HEADS:
+        head = f"{_TENSORBOARD_HEADS.index(identity) + 1:02d}_{identity}"
+        if metric in {"valid_mse", "train_mse"}:
+            priority = "01" if metric == "valid_mse" else "02"
+            return f"03_Probe/{head}/{priority}_{metric}"
+        if metric in {"lr", "grad_norm"}:
+            priority = "01" if metric == "lr" else "02"
+            return f"04_Optimization/03_heads/{head}/{priority}_{metric}"
+    if group in _TENSORBOARD_BREAKDOWNS and metric in _TENSORBOARD_GROUP_METRICS:
+        if identity == "unknown":
+            label = "unknown"
+        elif identity.isdecimal() and int(identity) > 0 and str(int(identity)) == identity:
+            label = f"{int(identity):04d}"
+        else:
+            return None
+        priority = _TENSORBOARD_GROUP_METRICS.index(metric) + 1
+        return f"05_Breakdown/{_TENSORBOARD_BREAKDOWNS[group]}/{label}/{priority:02d}_{metric}"
+    return None
+
+
+def _tensorboard_items(record):
+    """筛选有限的主要指标并按标签优先级排序，不修改完整训练记录。"""
+    probe = isinstance(record.get("heads"), dict)
+    selected = []
+    for name, value in _numeric_items(record):
+        tag = _tensorboard_tag(name, probe)
+        if tag is not None:
+            selected.append((tag, value))
+    return sorted(selected)
+
+
+def _tensorboard_layout_version(experiment_dir):
+    """按实验冻结的布局版本写入标签，旧快照缺省沿用原始标签。"""
+    path = Path(experiment_dir) / "codes" / "experiment_info.json"
+    if not path.is_file():
+        return _TENSORBOARD_LAYOUT_VERSION
+    information = json.loads(path.read_text(encoding="utf-8"))
+    version = information.get("tensorboard_layout_version", 0)
+    if type(version) is not int or version not in {0, _TENSORBOARD_LAYOUT_VERSION}:
+        raise ValueError(f"不支持的 TensorBoard 布局版本：{version!r}")
+    return version
 
 
 def _median_seconds(records, key):
@@ -99,10 +171,13 @@ class TrainingLogger:
     """仅在主进程显示进度并保存同源日志和逐轮指标。"""
 
     def __init__(
-        self, experiment_dir, rank=0, tensorboard=False, resume_epoch=None, log_dir=None, stage=None
+        self, experiment_dir, rank=0, tensorboard=False, log_interval=5, resume_epoch=None,
+        log_dir=None, stage=None
     ):
         """建立主进程日志和逐轮监督目标统计的写出状态。"""
         self.rank = int(rank)
+        self.log_interval = max(1, int(log_interval))
+        self.tensorboard_layout_version = _TENSORBOARD_LAYOUT_VERSION
         self.stage = stage
         self.writer = None
         self.display = None
@@ -117,6 +192,8 @@ class TrainingLogger:
         self.closed = False
         if self.rank != 0:
             return
+        if tensorboard:
+            self.tensorboard_layout_version = _tensorboard_layout_version(experiment_dir)
         self.directory = Path(log_dir).resolve() if log_dir is not None else Path(experiment_dir).resolve() / "logs"
         self.directory.mkdir(parents=True, exist_ok=True)
         self.history_path = self.directory / "history.csv"
@@ -255,14 +332,16 @@ class TrainingLogger:
         return row
 
     def _write_tensorboard(self, record):
-        """将确认过的同源逐轮标量写入 TensorBoard。"""
+        """按稳定的分类标签写入主要标量，完整逐轮字段仍保留在历史中。"""
         if self.writer is None:
             return
         record = _plain_value(record)
         epoch = int(record["epoch"])
-        for name, value in _numeric_items(record):
-            if name != "epoch":
-                self.writer.add_scalar(name, value, epoch)
+        items = _tensorboard_items(record) if self.tensorboard_layout_version else (
+            (name, value) for name, value in _numeric_items(record) if name != "epoch"
+        )
+        for name, value in items:
+            self.writer.add_scalar(name, value, epoch)
         self.writer.flush()
 
     def restore_history(self, records):

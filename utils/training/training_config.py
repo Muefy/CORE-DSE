@@ -1,4 +1,4 @@
-"""读取完整 YAML，先应用配置节替换和字段覆盖，再展开引用并校验任务与训练参数。"""
+"""读取完整 YAML，展开覆盖参数并校验任务、训练参数及项目之外的实验输出路径。"""
 
 import copy
 import inspect
@@ -114,6 +114,30 @@ def _resolve_path(value, project_root, label):
     return str((path if path.is_absolute() else project_root / path).resolve())
 
 
+def resolve_experiment_paths(config, project_root):
+    """规范化实验根目录和输出前缀，禁止实验结果写入项目源码目录。"""
+    project_root = Path(project_root).resolve()
+    root = None
+    # 旧冻结配置仍可沿用显式 exp_path，新配置通过 exp_root 统一管理。
+    if "exp_root" in config:
+        value = config["exp_root"]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("exp_root 必须是非空绝对路径字符串")
+        root = Path(value).expanduser()
+        if not root.is_absolute():
+            raise ValueError("exp_root 必须使用服务器硬盘的绝对路径")
+        root = root.resolve()
+        if root.is_relative_to(project_root):
+            raise ValueError("exp_root 必须位于项目目录之外")
+        config["exp_root"] = str(root)
+    exp_path = Path(_resolve_path(config["trainer"]["exp_path"], project_root, "trainer.exp_path"))
+    if exp_path.is_relative_to(project_root):
+        raise ValueError("trainer.exp_path 必须位于项目目录之外")
+    if root is not None and (exp_path == root or not exp_path.is_relative_to(root)):
+        raise ValueError("trainer.exp_path 必须位于 exp_root 之下")
+    config["trainer"]["exp_path"] = str(exp_path)
+
+
 def _validate_finite_values(value, location="config"):
     """递归拒绝非有限数值，避免NaN绕过范围判断。"""
     if isinstance(value, dict):
@@ -147,10 +171,10 @@ def load_training_config(
         raise ValueError(f"训练配置变量展开失败，请检查同文件字段引用：{error}") from error
     _validate_finite_values(config)
     project_root = Path(__file__).resolve().parents[2]
-    allowed = {"network", "network_config", "task", "exp_info", "data_root", "trainer",
+    allowed = {"network", "network_config", "task", "exp_info", "data_root", "exp_root", "trainer",
                "runtime", "optimizer", "scheduler", "loss", "train_dataset", "validation_dataset"}
     unknown = set(config) - allowed
-    missing = allowed - {"data_root"} - set(config)
+    missing = allowed - {"data_root", "exp_root"} - set(config)
     if unknown:
         raise ValueError(f"未知顶层配置：{sorted(unknown)}")
     if missing:
@@ -188,9 +212,7 @@ def load_training_config(
     for field in ("resume_path", "init_checkpoint"):
         if runtime[field]:
             runtime[field] = _resolve_path(runtime[field], project_root, f"runtime.{field}")
-    config["trainer"]["exp_path"] = _resolve_path(
-        config["trainer"]["exp_path"], project_root, "trainer.exp_path"
-    )
+    resolve_experiment_paths(config, project_root)
     if runtime["resume_path"] and runtime["init_checkpoint"]:
         raise ValueError("完整续训与权重初始化不能同时配置")
     if runtime["resume_path"]:

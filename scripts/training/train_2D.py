@@ -1,4 +1,4 @@
-"""组装二维 DOA 目标提取的训练组件，支持配置覆盖的单文件 YAML 训练。"""
+"""组装二维 DOA 目标提取的训练组件，支持单文件 YAML 配置及公共启动计时。"""
 
 import sys
 from pathlib import Path
@@ -13,7 +13,6 @@ import torch
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
-from models.JNF_CORE import CORE as Model
 from utils.data.dataloader_extraction import ExtractionDataset as Dataset
 from utils.losses.loss_hybrid import HybridLoss as Loss
 from utils.tasks.task_extraction import ExtractionTask as Task
@@ -26,6 +25,9 @@ from utils.training.random_seed import seed_worker
 from utils.training.training_config import configuration_path, load_training_config
 from utils.training.training_engine import TrainingEngine
 from utils.training.training_launcher import launch_training, training_process
+from utils.training.startup_logger import startup_span
+
+from models.JNF_CORE import CORE as Model
 
 args = {
     "config_path": configuration_path(__file__, "configs/training/cfg_train_2D.yaml"),  # 本次实验的完整配置路径。
@@ -66,14 +68,16 @@ def run(rank, config, world_size, port):
         )
 
         # 设备与随机流已初始化，模型和任务在本进程内创建。
-        model = Model(**config["network_config"]).to(device)
-        if runtime["init_checkpoint"]:
-            model.load_state_dict(load_model_weights(runtime["init_checkpoint"]), strict=True)
+        with startup_span("模型初始化", rank):
+            model = Model(**config["network_config"]).to(device)
+            if runtime["init_checkpoint"]:
+                model.load_state_dict(load_model_weights(runtime["init_checkpoint"]), strict=True)
         loss = Loss(**config["loss"]).to(device)
         task = Task(model, loss, dimension=2).to(device)
-        wrapped_task = DistributedDataParallel(
-            task, device_ids=[device.index] if device.type == "cuda" else None,
-        ) if world_size > 1 else task
+        with startup_span("DDP包装", rank):
+            wrapped_task = DistributedDataParallel(
+                task, device_ids=[device.index] if device.type == "cuda" else None,
+            ) if world_size > 1 else task
         optimizer = create_optimizer(model.parameters(), config["optimizer"])
         scheduler = OptimizerScheduler(
             optimizer, config["scheduler"], trainer["epochs"] * train_sampler.updates_per_epoch,
