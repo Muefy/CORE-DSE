@@ -725,63 +725,66 @@ class SCFusionJNF(nn.Module):
         return self._get_istft(estimated_stft, original_length)
 
 
-_COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+class _ComplexityReport:
+    """设置复杂度报告的列宽、数值单位和显示格式。"""
 
+    _COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
 
-def _print_table(title, columns, rows):
-    """统一左对齐行名、右对齐统计值。"""
-    widths = [
-        max(minimum, len(heading), *(len(row[index]) for row in rows))
-        for index, (heading, minimum) in enumerate(columns)
-    ]
+    @staticmethod
+    def _print_table(title, columns, rows):
+        """统一左对齐行名、右对齐统计值。"""
+        widths = [
+            max(minimum, len(heading), *(len(row[index]) for row in rows))
+            for index, (heading, minimum) in enumerate(columns)
+        ]
 
-    def format_row(row):
-        """按列宽补齐一行。"""
-        label, *values = row
-        return " | ".join([
-            label.ljust(widths[0]),
-            *(value.rjust(width) for value, width in zip(values, widths[1:])),
-        ])
+        def format_row(row):
+            """按列宽补齐一行。"""
+            label, *values = row
+            return " | ".join([
+                label.ljust(widths[0]),
+                *(value.rjust(width) for value, width in zip(values, widths[1:])),
+            ])
 
-    header = format_row([heading for heading, _ in columns])
-    rule = "-+-".join("-" * width for width in widths)
-    print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+        header = format_row([heading for heading, _ in columns])
+        rule = "-+-".join("-" * width for width in widths)
+        print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
 
+    @staticmethod
+    def _format_count(value, scale):
+        """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+        return "N/A" if value is None else f"{value / scale:.3f}"
 
-def _format_count(value, scale):
-    """按指定单位保留三位小数，缺失统计显示为 N/A。"""
-    return "N/A" if value is None else f"{value / scale:.3f}"
+    @staticmethod
+    def _format_share(value, total):
+        """按未舍入的统计值计算占比。"""
+        return "N/A" if value is None or not total else f"{value / total:.1%}"
 
-
-def _format_share(value, total):
-    """按未舍入的统计值计算占比。"""
-    return "N/A" if value is None or not total else f"{value / total:.1%}"
-
-
-def _print_complexity_table(title, stats, rows, *, total_key):
-    """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
-    total_macs = stats[f"{total_key}_macs"]
-    total_params = stats[f"{total_key}_params"]
-    formatted = []
-    for label, key in rows:
-        macs = stats.get(f"{key}_macs")
-        params = stats.get(f"{key}_params")
-        if macs is None and params is None:
-            raise KeyError(f"缺少模块 {key} 的复杂度统计")
-        formatted.append((
-            label,
-            _format_count(macs, 1e9),
-            _format_count(params, 1e6),
-            _format_share(macs, total_macs),
-            _format_share(params, total_params),
-        ))
-    columns = (
-        ("Module", 24),
-        *_COUNT_COLUMNS,
-        ("MACs (%)", 10),
-        ("Params (%)", 10),
-    )
-    _print_table(title, columns, formatted)
+    @classmethod
+    def print_breakdown(cls, title, stats, rows, *, total_key):
+        """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
+        total_macs = stats[f"{total_key}_macs"]
+        total_params = stats[f"{total_key}_params"]
+        formatted = []
+        for label, key in rows:
+            macs = stats.get(f"{key}_macs")
+            params = stats.get(f"{key}_params")
+            if macs is None and params is None:
+                raise KeyError(f"缺少模块 {key} 的复杂度统计")
+            formatted.append((
+                label,
+                cls._format_count(macs, 1e9),
+                cls._format_count(params, 1e6),
+                cls._format_share(macs, total_macs),
+                cls._format_share(params, total_params),
+            ))
+        columns = (
+            ("Module", 24),
+            *cls._COUNT_COLUMNS,
+            ("MACs (%)", 10),
+            ("Params (%)", 10),
+        )
+        cls._print_table(title, columns, formatted)
 
 
 class SCFusionJNFComplexityProfiler:
@@ -994,7 +997,7 @@ class SCFusionJNFComplexityProfiler:
             spatial_rows = (("SPIN Outer Product", "spin_outer_product"),)
         elif self.model.spatial_feature_mode == "ipd":
             spatial_rows = (("IPD Feature (excluded)", "ipd"),)
-        _print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "Frontend Breakdown",
             stats,
             (
@@ -1009,7 +1012,7 @@ class SCFusionJNFComplexityProfiler:
             ),
             total_key="frontend",
         )
-        _print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "Total Complexity (ptflops)",
             stats,
             (("Frontend", "frontend"), ("FE", "fe"), ("Total", "total")),

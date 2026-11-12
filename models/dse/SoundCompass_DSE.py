@@ -785,42 +785,51 @@ class DeepASA(nn.Module):
         return feature
 
 
-_COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+class _ComplexityReport:
+    """集中格式化并打印模型的复杂度报告。"""
 
+    _COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
 
-def _print_table(title, columns, rows):
-    """统一左对齐行名、右对齐统计值。"""
-    widths = [
-        max(minimum, len(heading), *(len(row[index]) for row in rows))
-        for index, (heading, minimum) in enumerate(columns)
-    ]
+    @staticmethod
+    def _print_table(title, columns, rows):
+        """统一左对齐行名、右对齐统计值。"""
+        widths = [
+            max(minimum, len(heading), *(len(row[index]) for row in rows))
+            for index, (heading, minimum) in enumerate(columns)
+        ]
 
-    def format_row(row):
-        """按列宽补齐一行。"""
-        label, *values = row
-        return " | ".join([
-            label.ljust(widths[0]),
-            *(value.rjust(width) for value, width in zip(values, widths[1:])),
-        ])
+        def format_row(row):
+            """按列宽补齐一行。"""
+            label, *values = row
+            return " | ".join([
+                label.ljust(widths[0]),
+                *(value.rjust(width) for value, width in zip(values, widths[1:])),
+            ])
 
-    header = format_row([heading for heading, _ in columns])
-    rule = "-+-".join("-" * width for width in widths)
-    print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+        header = format_row([heading for heading, _ in columns])
+        rule = "-+-".join("-" * width for width in widths)
+        print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
 
+    @staticmethod
+    def _format_count(value, scale):
+        """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+        return "N/A" if value is None else f"{value / scale:.3f}"
 
-def _format_count(value, scale):
-    """按指定单位保留三位小数，缺失统计显示为 N/A。"""
-    return "N/A" if value is None else f"{value / scale:.3f}"
+    @classmethod
+    def print_comparison(cls, title, methods):
+        """用相同列宽比较不同统计方法的 MACs 和参数量。"""
+        rows = [
+            (label, cls._format_count(macs, 1e9), cls._format_count(params, 1e6))
+            for label, macs, params in methods
+        ]
+        columns = (("Method", 24), *cls._COUNT_COLUMNS)
+        cls._print_table(title, columns, rows)
 
-
-def _print_complexity_comparison(title, methods):
-    """用相同列宽比较不同统计方法的 MACs 和参数量。"""
-    rows = [
-        (label, _format_count(macs, 1e9), _format_count(params, 1e6))
-        for label, macs, params in methods
-    ]
-    columns = (("Method", 24), *_COUNT_COLUMNS)
-    _print_table(title, columns, rows)
+    @staticmethod
+    def print_unavailable(errors):
+        """打印无法完成统计的工具及原因。"""
+        if errors:
+            print("Unavailable profiler(s): " + " | ".join(errors))
 
 
 class SoundCompassDSEComplexityProfiler:
@@ -1272,7 +1281,7 @@ class SoundCompassDSEComplexityProfiler:
                 "torchinfo_params": ti_params,
             }
         )
-        _print_complexity_comparison(
+        _ComplexityReport.print_comparison(
             "Total Complexity",
             (
                 ("ptflops", pt_macs, pt_params),
@@ -1285,8 +1294,7 @@ class SoundCompassDSEComplexityProfiler:
             errors.append(f"ptflops: {pt_error}")
         if ti_error is not None:
             errors.append(f"torchinfo: {ti_error}")
-        if errors:
-            print("Unavailable profiler(s): " + " | ".join(errors))
+        _ComplexityReport.print_unavailable(errors)
         return stats
 
 

@@ -2053,63 +2053,80 @@ class CORE(nn.Module):
         )
 
 
-_COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+class _ComplexityReport:
+    """集中格式化并打印模型的复杂度报告。"""
 
+    _COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
 
-def _print_table(title, columns, rows):
-    """统一左对齐行名、右对齐统计值。"""
-    widths = [
-        max(minimum, len(heading), *(len(row[index]) for row in rows))
-        for index, (heading, minimum) in enumerate(columns)
-    ]
+    @staticmethod
+    def _print_table(title, columns, rows):
+        """统一左对齐行名、右对齐统计值。"""
+        widths = [
+            max(minimum, len(heading), *(len(row[index]) for row in rows))
+            for index, (heading, minimum) in enumerate(columns)
+        ]
 
-    def format_row(row):
-        """按列宽补齐一行。"""
-        label, *values = row
-        return " | ".join([
-            label.ljust(widths[0]),
-            *(value.rjust(width) for value, width in zip(values, widths[1:])),
-        ])
+        def format_row(row):
+            """按列宽补齐一行。"""
+            label, *values = row
+            return " | ".join([
+                label.ljust(widths[0]),
+                *(value.rjust(width) for value, width in zip(values, widths[1:])),
+            ])
 
-    header = format_row([heading for heading, _ in columns])
-    rule = "-+-".join("-" * width for width in widths)
-    print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+        header = format_row([heading for heading, _ in columns])
+        rule = "-+-".join("-" * width for width in widths)
+        print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
 
+    @staticmethod
+    def _format_count(value, scale):
+        """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+        return "N/A" if value is None else f"{value / scale:.3f}"
 
-def _format_count(value, scale):
-    """按指定单位保留三位小数，缺失统计显示为 N/A。"""
-    return "N/A" if value is None else f"{value / scale:.3f}"
+    @staticmethod
+    def _format_share(value, total):
+        """按未舍入的统计值计算占比。"""
+        return "N/A" if value is None or not total else f"{value / total:.1%}"
 
+    @classmethod
+    def print_breakdown(cls, title, stats, rows, *, total_key):
+        """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
+        total_macs = stats[f"{total_key}_macs"]
+        total_params = stats[f"{total_key}_params"]
+        formatted = []
+        for label, key in rows:
+            macs = stats.get(f"{key}_macs")
+            params = stats.get(f"{key}_params")
+            if macs is None and params is None:
+                raise KeyError(f"缺少模块 {key} 的复杂度统计")
+            formatted.append((
+                label,
+                cls._format_count(macs, 1e9),
+                cls._format_count(params, 1e6),
+                cls._format_share(macs, total_macs),
+                cls._format_share(params, total_params),
+            ))
+        columns = (
+            ("Module", 24),
+            *cls._COUNT_COLUMNS,
+            ("MACs (%)", 10),
+            ("Params (%)", 10),
+        )
+        cls._print_table(title, columns, formatted)
 
-def _format_share(value, total):
-    """按未舍入的统计值计算占比。"""
-    return "N/A" if value is None or not total else f"{value / total:.1%}"
-
-
-def _print_complexity_table(title, stats, rows, *, total_key):
-    """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
-    total_macs = stats[f"{total_key}_macs"]
-    total_params = stats[f"{total_key}_params"]
-    formatted = []
-    for label, key in rows:
-        macs = stats.get(f"{key}_macs")
-        params = stats.get(f"{key}_params")
-        if macs is None and params is None:
-            raise KeyError(f"缺少模块 {key} 的复杂度统计")
-        formatted.append((
-            label,
-            _format_count(macs, 1e9),
-            _format_count(params, 1e6),
-            _format_share(macs, total_macs),
-            _format_share(params, total_params),
-        ))
-    columns = (
-        ("Module", 24),
-        *_COUNT_COLUMNS,
-        ("MACs (%)", 10),
-        ("Params (%)", 10),
-    )
-    _print_table(title, columns, formatted)
+    @staticmethod
+    def print_causality(stats, causal):
+        """按固定格式打印频域逐帧因果性验证结果。"""
+        print("======================= 因果性验证 ============================")
+        print(f"CE 因果模式：     {'开启' if causal else '关闭'}")
+        print(f"未来扰动起始帧：   {stats['causality_t_cut']}")
+        print(f"历史输出最大差异： {stats['causality_difference']:.8e}")
+        print(f"判定阈值：         {stats['causality_tolerance']:.1e}")
+        if stats["is_causal"]:
+            print("验证结果：固定 DOA 条件下，模型满足频域逐帧因果性。")
+        else:
+            print("验证结果：模型存在未来信息依赖，不满足频域逐帧因果性。")
+        print("===============================================================\n")
 
 
 class COREComplexityProfiler:
@@ -2491,7 +2508,7 @@ class COREComplexityProfiler:
         """打印各模块的复杂度表并返回原始统计。"""
         stats = self.profile()
         stats.update(self.check_causality())
-        _print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "CE Breakdown",
             stats,
             (
@@ -2503,22 +2520,13 @@ class COREComplexityProfiler:
             ),
             total_key="ce",
         )
-        _print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "Total Complexity (ptflops)",
             stats,
             (("CE", "ce"), ("FE", "fe"), ("Total", "total")),
             total_key="total",
         )
-        print("======================= 因果性验证 ============================")
-        print(f"CE 因果模式：     {'开启' if self.model.causal else '关闭'}")
-        print(f"未来扰动起始帧：   {stats['causality_t_cut']}")
-        print(f"历史输出最大差异： {stats['causality_difference']:.8e}")
-        print(f"判定阈值：         {stats['causality_tolerance']:.1e}")
-        if stats["is_causal"]:
-            print("验证结果：固定 DOA 条件下，模型满足频域逐帧因果性。")
-        else:
-            print("验证结果：模型存在未来信息依赖，不满足频域逐帧因果性。")
-        print("===============================================================\n")
+        _ComplexityReport.print_causality(stats, self.model.causal)
         return stats
 
 
