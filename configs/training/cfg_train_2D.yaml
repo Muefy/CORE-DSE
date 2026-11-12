@@ -47,7 +47,7 @@ trainer:
   epochs: 250  # 完整训练 epoch 数
   exp_path: ${exp_root}/${network}  # 实验目录前缀，引用实验根目录和 network 名称
   global_batch_size: 8  # global batch size，按每次更新使用的 mixture 数计
-  micro_batch_size: 2  # 每个进程每次前向的 micro-batch size
+  micro_batch_size: 4  # 每个进程每次前向的 micro-batch size
   validation_batch_size: 4  # 每个进程的 validation batch size
   samples_per_epoch: 10000  # 每个 epoch 抽取的 mixture 数，默认 10 轮覆盖训练集
   clip_grad_norm: 3.0  # 梯度范数裁剪上限
