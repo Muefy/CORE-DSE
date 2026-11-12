@@ -1799,64 +1799,31 @@ class COREComplexityProfiler:
         }
 
     def print_report(self) -> dict[str, float | int | bool]:
-        """执行复杂度与因果性统计，打印中文报告并返回原始结果。"""
+        """打印各模块的复杂度表并返回原始统计。"""
+        if __package__:
+            from .complexity_report import print_complexity_table
+        else:
+            from complexity_report import print_complexity_table
+
         stats = self.profile()
         stats.update(self.check_causality())
-        print("===================== CE 粗提取器计算量 ==========================")
-        print(
-            "输入投影：          "
-            f"{stats['input_projection_macs'] / 1e9:.3f} GMACs "
-            f"({stats['input_projection_macs_ratio'] * 100:.1f}%)"
+        print_complexity_table(
+            "CE Breakdown",
+            stats,
+            (
+                ("Input Projection", "input_projection"),
+                ("TF-GCA", "tf_gca"),
+                ("LGM", "lgm"),
+                ("CE", "ce"),
+            ),
+            total_key="ce",
         )
-        print(
-            "TF-GCA：            "
-            f"{stats['tf_gca_macs'] / 1e9:.3f} GMACs "
-            f"({stats['tf_gca_macs_ratio'] * 100:.1f}%)"
+        print_complexity_table(
+            "Total Complexity (ptflops)",
+            stats,
+            (("CE", "ce"), ("FE", "fe"), ("Total", "total")),
+            total_key="total",
         )
-        print(
-            "LGM：         "
-            f"{stats['lgm_macs'] / 1e9:.3f} GMACs "
-            f"({stats['lgm_macs_ratio'] * 100:.1f}%)"
-        )
-        print(f"粗提取器合计：          {stats['ce_macs'] / 1e9:.3f} GMACs")
-        print("===============================================================\n")
-
-        print("===================== CE 粗提取器参数量 ==========================")
-        print(
-            "输入投影：          "
-            f"{stats['input_projection_params'] / 1e6:.3f} M "
-            f"({stats['input_projection_params_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "TF-GCA：            "
-            f"{stats['tf_gca_params'] / 1e6:.3f} M "
-            f"({stats['tf_gca_params_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "LGM：         "
-            f"{stats['lgm_params'] / 1e6:.3f} M "
-            f"({stats['lgm_params_ratio'] * 100:.1f}%)"
-        )
-        print(f"粗提取器合计：          {stats['ce_params'] / 1e6:.3f} M")
-        print("===============================================================\n")
-
-        print("=================== 总复杂度（ptflops）=======================")
-        print(
-            "粗提取器计算量：      "
-            f"{stats['ce_macs'] / 1e9:.3f} GMACs "
-            f"({stats['ce_macs_ratio'] * 100:.1f}%)"
-        )
-        print(f"主干计算量：      {stats['fe_macs'] / 1e9:.3f} GMACs")
-        print(f"总计算量：        {stats['total_macs'] / 1e9:.3f} GMACs")
-        print(
-            "粗提取器参数量：      "
-            f"{stats['ce_params'] / 1e6:.3f} M "
-            f"({stats['ce_params_ratio'] * 100:.1f}%)"
-        )
-        print(f"主干参数量：      {stats['fe_params'] / 1e6:.3f} M")
-        print(f"总参数量：        {stats['total_params'] / 1e6:.3f} M")
-        print("===============================================================\n")
-
         print("======================= 因果性验证 ============================")
         print(f"CE 因果模式：     {'开启' if self.model.causal else '关闭'}")
         print(f"未来扰动起始帧：   {stats['causality_t_cut']}")

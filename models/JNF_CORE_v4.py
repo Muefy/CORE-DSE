@@ -608,24 +608,28 @@ class COREComplexityProfiler:
         }
 
     def print_report(self) -> dict[str, float | int]:
-        """打印复杂度统计结果并返回原始统计字典。"""
+        """打印各模块的复杂度表并返回原始统计。"""
+        if __package__:
+            from .complexity_report import print_complexity_table
+        else:
+            from complexity_report import print_complexity_table
+
         stats = self.profile()
-        print("==================== v4 Feature Fusion MACs ========================")
-        print(f"FE Input Proj.: {stats['fe_projection_macs'] / 1e9:.3f} GMACs")
-        print(f"Feature Fusion:       {stats['feature_fusion_macs'] / 1e9:.3f} GMACs")
-        print("===============================================================\n")
-        print("==================== v4 Feature Fusion Params ======================")
-        print(f"FE Input Proj.: {stats['fe_projection_params'] / 1e6:.3f} M")
-        print(f"Feature Fusion:       {stats['feature_fusion_params'] / 1e6:.3f} M")
-        print("===============================================================\n")
-        print("==================== v4 Total Complexity =====================")
-        print(f"Feature Fusion MACs:  {stats['feature_fusion_macs'] / 1e9:.3f} GMACs")
-        print(f"FE MACs:  {stats['fe_macs'] / 1e9:.3f} GMACs")
-        print(f"Total MACs:     {stats['total_macs'] / 1e9:.3f} GMACs")
-        print(f"Feature Fusion Params:{stats['feature_fusion_params'] / 1e6:.3f} M")
-        print(f"FE Params:{stats['fe_params'] / 1e6:.3f} M")
-        print(f"Total Params:   {stats['total_params'] / 1e6:.3f} M")
-        print("===============================================================")
+        print_complexity_table(
+            "Feature Fusion Breakdown",
+            stats,
+            (
+                ("FE Input Projection", "fe_projection"),
+                ("Feature Fusion", "feature_fusion"),
+            ),
+            total_key="feature_fusion",
+        )
+        print_complexity_table(
+            "Total Complexity (ptflops)",
+            stats,
+            (("Feature Fusion", "feature_fusion"), ("FE", "fe"), ("Total", "total")),
+            total_key="total",
+        )
         return stats
 
 

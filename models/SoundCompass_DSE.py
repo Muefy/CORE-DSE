@@ -1209,12 +1209,13 @@ class SoundCompassDSEComplexityProfiler:
         except Exception as error:
             return None, None, str(error)
 
-    @staticmethod
-    def _format_complexity(value: int | None, scale: float) -> str:
-        return "N/A" if value is None else f"{value / scale:.3f}"
-
     def print_report(self) -> dict[str, int | float | None]:
-        """并列打印 ptflops、torchinfo 和解析式总复杂度。"""
+        """打印三种复杂度统计方法的对照表并返回原始统计。"""
+        if __package__:
+            from .complexity_report import print_complexity_comparison
+        else:
+            from complexity_report import print_complexity_comparison
+
         stats: dict[str, int | float | None] = self.profile()
         tool_model, owns_tool_model = self._external_profile_model()
         was_training = tool_model.training
@@ -1244,22 +1245,14 @@ class SoundCompassDSEComplexityProfiler:
                 "torchinfo_params": ti_params,
             }
         )
-        headers = ("ptflops", "torchinfo", "Analytical")
-        print("================ Model Complexity ================")
-        print(f"{'Metric':<14}{headers[0]:>13}{headers[1]:>13}{headers[2]:>13}")
-        print(
-            f"{'MACs (G)':<14}"
-            f"{self._format_complexity(pt_macs, 1e9):>13}"
-            f"{self._format_complexity(ti_macs, 1e9):>13}"
-            f"{self._format_complexity(int(stats['total_macs']), 1e9):>13}"
+        print_complexity_comparison(
+            "Total Complexity",
+            (
+                ("ptflops", pt_macs, pt_params),
+                ("torchinfo", ti_macs, ti_params),
+                ("Analytical", stats["total_macs"], stats["total_params"]),
+            ),
         )
-        print(
-            f"{'Params (M)':<14}"
-            f"{self._format_complexity(pt_params, 1e6):>13}"
-            f"{self._format_complexity(ti_params, 1e6):>13}"
-            f"{self._format_complexity(int(stats['total_params']), 1e6):>13}"
-        )
-        print("==================================================")
         errors = []
         if pt_error is not None:
             errors.append(f"ptflops: {pt_error}")
