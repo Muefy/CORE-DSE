@@ -1,4 +1,4 @@
-"""训练冻结底座上的独立 Probe，按 head 分别更新 Adam、调度和梯度裁剪并保存完整进度。"""
+"""记录 Probe 首批等待，按 head 独立更新优化器并保存冻结底座上的完整训练进度。"""
 
 import contextlib
 import time
@@ -12,6 +12,7 @@ from utils.training.distributed_training import gather_objects, rank_zero_call, 
 from utils.training.probe_checkpoint_manager import ProbeCheckpointManager
 from utils.training.random_seed import capture_random_state, restore_random_state
 from utils.training.training_engine import _dataset_identity
+from utils.training.startup_logger import first_batch_event
 from utils.training.training_logger import TrainingLogger
 
 
@@ -33,6 +34,7 @@ class ProbeTrainingEngine:
         self.optimizers, self.schedulers = optimizers, schedulers
         self.base_artifact = dict(base_artifact)
         self.rank, self.world_size, self.device = rank, world_size, device
+        self._first_batch_reported = False
         self.names = list(task.feature_names)
         self.trainer, self.runtime = config["trainer"], config["runtime"]
         self.accumulation = self.trainer["global_batch_size"] // (world_size * self.trainer["micro_batch_size"])
@@ -113,6 +115,9 @@ class ProbeTrainingEngine:
             optimizer.zero_grad(set_to_none=True)
         started = time.perf_counter()
         for step, raw in enumerate(self.train_loader, 1):
+            if not self._first_batch_reported:
+                first_batch_event(time.perf_counter() - started, self.rank)
+                self._first_batch_reported = True
             batch = to_device(raw, self.device)
             update = step % self.accumulation == 0
             context = self.wrapped.no_sync() if self.world_size > 1 and not update else contextlib.nullcontext()

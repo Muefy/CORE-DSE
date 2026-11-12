@@ -53,6 +53,8 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 在 [训练入口](scripts/training/) 选择脚本，例如 `train_2D.py`、`train_3D.py` 或 `train_doa_separation.py`。修改 [对应的 YAML](configs/training/) 中的 `data_root`、`exp_root` 和通道数，再运行脚本。`exp_root` 使用项目目录之外的绝对路径，服务器默认值为 `/data/ssd1/yifei.yang/EXP_Results/SimMC`；`trainer.exp_path` 通过 `${exp_root}/${network}` 生成实验目录前缀，启动时自动追加时间戳。训练队列的独立状态与日志默认保存到 `/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training`。增强和盲分离入口需要接入模型。
 
+训练会在启动 GPU worker 前统一校验训练、验证 CSV 及全部候选音频路径，并在本机临时目录准备索引。各 GPU 进程和 Probe 两阶段复用本次结果，无须新增配置；每次重新启动任务都会重新校验。任务执行期间应保持 CSV、WAV 和符号链接不变。协调进度与耗时见实验的 `logs/startup.log`，各进程初始化及首批等待见 `logs/startup/rank_<rank>.log`。这些临时索引不进入检查点身份，也不会用于后续自动推理。
+
 ### 推理与评估
 
 在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。DNSMOS 和 NISQA 权重随项目提供，来源和校验值见 [评估权重说明](utils/evaluation/pretrained/README.md)。训练后自动评估也使用这份配置。

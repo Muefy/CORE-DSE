@@ -1,4 +1,4 @@
-"""接收训练入口组装的组件，执行公共循环、全局统计及完整 epoch 恢复。"""
+"""接收训练组件和共享数据身份，记录首批等待并执行公共循环及完整 epoch 恢复。"""
 
 import contextlib
 import hashlib
@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 from utils.data.batch_adapter import to_device
 from utils.data.data_contract import get_target_count
+from utils.data.metadata_cache import prepared_csv_sha256
 from utils.training.checkpoint_manager import CheckpointManager
 from utils.training.automatic_evaluation import capture_execution_device
 from utils.training.distributed_training import (
@@ -19,6 +20,7 @@ from utils.training.experiment_snapshot import (
 )
 from utils.training.random_seed import capture_random_state, restore_random_state
 from utils.training.training_logger import TrainingLogger
+from utils.training.startup_logger import first_batch_event
 
 
 def _dataset_identity(dataset, options):
@@ -26,7 +28,7 @@ def _dataset_identity(dataset, options):
     rules = {key: value for key, value in options.items() if key != "csv_path"}
     return {"class": f"{type(dataset).__module__}.{type(dataset).__qualname__}",
             "count": len(dataset), "rules": rules,
-            "csv_sha256": hashlib.sha256(Path(options["csv_path"]).read_bytes()).hexdigest()}
+            "csv_sha256": prepared_csv_sha256(options["csv_path"]) or hashlib.sha256(Path(options["csv_path"]).read_bytes()).hexdigest()}
 
 
 def _qualified_mean(records, key):
@@ -46,6 +48,7 @@ class TrainingEngine:
                  device=torch.device("cpu"), stage=None, workflow_identity=None):
         """接收入口创建的对象，校验关联后初始化实验记录与恢复状态。"""
         self.config, self.rank, self.world_size, self.device = config, rank, world_size, device
+        self._first_batch_reported = False
         self.trainer, self.runtime = config["trainer"], config["runtime"]
         self.task, self.wrapped = task, wrapped_task
         self.train_loader, self.valid_loader = train_loader, valid_loader
@@ -144,6 +147,9 @@ class TrainingEngine:
         gradient_norm, used_lr = 0.0, self.optimizer.param_groups[0]["lr"]
         started = time.perf_counter()
         for step, batch in enumerate(self.train_loader, 1):
+            if not self._first_batch_reported:
+                first_batch_event(time.perf_counter() - started, self.rank)
+                self._first_batch_reported = True
             batch = to_device(batch, self.device)
             update = step % self.accumulation == 0
             context = self.wrapped.no_sync() if self.world_size > 1 and not update else contextlib.nullcontext()

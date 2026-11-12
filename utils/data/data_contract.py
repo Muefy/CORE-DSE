@@ -1,9 +1,13 @@
-"""解析统一训练与推理元数据，严格区分监督目标和实际场景说话人。"""
+"""流式解析统一元数据，复用路径校验与任务索引，并报告准备进度。"""
 
 import csv
+import errno
 import json
 import math
+import stat
+import time
 from collections.abc import Mapping
+from itertools import islice
 from numbers import Integral
 from pathlib import Path, PureWindowsPath
 
@@ -92,17 +96,84 @@ def parse_speaker_directions(value, speaker_count=None):
     return result
 
 
-def _relative_audio_path(value, csv_path, field):
+class _MetadataPathCache:
+    """在单次索引构建中复用规范路径和文件检查，不跨任务保留状态。"""
+
+    def __init__(self, directory, stats):
+        """接收已规范化的 CSV 目录及本次构建的统计容器。"""
+        self.directory, self.stats = directory, stats
+        self.resolved, self.files = {}, {}
+        self.directories = {Path("."): directory}
+        self.stats.setdefault("directory_resolves", 0)
+        self.stats.setdefault("leaf_lstat_calls", 0)
+
+    def _resolve_original(self, path):
+        """对符号链接或特殊路径保留原有完整路径解析过程。"""
+        self.stats["resolve_calls"] += 1
+        return (self.directory / path).resolve()
+
+    def resolve(self, path):
+        """复用公共父目录，普通文件只检查叶节点并保留链接语义。"""
+        if path in self.resolved:
+            self.stats["cache_hits"] += 1
+            return self.resolved[path]
+        if not path.name or path.name == "..":
+            result = self._resolve_original(path)
+        else:
+            parent = path.parent
+            if parent not in self.directories:
+                self.stats["resolve_calls"] += 1
+                self.stats["directory_resolves"] += 1
+                try:
+                    self.directories[parent] = (self.directory / parent).resolve()
+                except (OSError, RuntimeError):
+                    result = self._resolve_original(path)
+                    self.resolved[path] = result
+                    return result
+            else:
+                self.stats["cache_hits"] += 1
+            result = self.directories[parent] / path.name
+            self.stats["leaf_lstat_calls"] += 1
+            try:
+                information = result.lstat()
+            except OSError as error:
+                if error.errno in {errno.ENOENT, errno.ENOTDIR}:
+                    self.files[result] = False
+                else:
+                    result = self._resolve_original(path)
+            else:
+                if stat.S_ISLNK(information.st_mode):
+                    result = self._resolve_original(path)
+                else:
+                    self.files[result] = stat.S_ISREG(information.st_mode)
+        self.resolved[path] = result
+        return result
+
+    def is_file(self, path):
+        """对规范化后的同一文件只进行一次存在性检查。"""
+        if path in self.files:
+            self.stats["cache_hits"] += 1
+            return self.files[path]
+        self.stats["file_checks"] += 1
+        result = path.is_file()
+        self.files[path] = result
+        return result
+
+
+def _relative_audio_path(value, csv_path, field, path_cache=None):
     """按 CSV 所在目录解析显式相对音频路径。"""
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} 必须为非空路径字符串")
     path = Path(value.replace("\\", "/"))
     if path.is_absolute() or PureWindowsPath(value).drive:
         raise ValueError(f"{field} 必须为相对 CSV 所在目录的路径")
+    if path_cache is not None:
+        return path_cache.resolve(path)
     return (Path(csv_path).resolve().parent / path).resolve()
 
 
-def parse_dataset_row(row, csv_path, task, *, require_targets=True, target_count=None):
+def parse_dataset_row(row, csv_path, task, *, require_targets=True, target_count=None,
+                      _path_cache=None):
     """按任务解析一行元数据；无参考推理不检查目标文件，也不虚构场景人数。"""
     if task not in TASKS:
         raise ValueError(f"未知数据任务：{task!r}")
@@ -111,13 +182,14 @@ def parse_dataset_row(row, csv_path, task, *, require_targets=True, target_count
     sample_id = row.get("sample_id")
     if not isinstance(sample_id, str) or not sample_id.strip():
         raise ValueError("sample_id 必须为非空字符串")
-    mixture = _relative_audio_path(row.get("mixture_path"), csv_path, "mixture_path")
-    if not mixture.is_file():
+    is_file = _path_cache.is_file if _path_cache is not None else Path.is_file
+    mixture = _relative_audio_path(row.get("mixture_path"), csv_path, "mixture_path", _path_cache)
+    if not is_file(mixture):
         raise FileNotFoundError(f"混合音频不存在：{mixture}")
     paths = []
     if _present(row.get("target_paths")):
         values = parse_json_list(row["target_paths"], "target_paths")
-        paths = [_relative_audio_path(value, csv_path, "target_paths") for value in values]
+        paths = [_relative_audio_path(value, csv_path, "target_paths", _path_cache) for value in values]
         if len(set(paths)) != len(paths):
             raise ValueError("target_paths 不得重复引用同一文件")
         if mixture in paths:
@@ -146,7 +218,7 @@ def parse_dataset_row(row, csv_path, task, *, require_targets=True, target_count
         raise ValueError("num_speakers 不能小于实际监督目标数")
     if require_targets:
         for path in paths:
-            if not path.is_file():
+            if not is_file(path):
                 raise FileNotFoundError(f"目标音频不存在：{path}")
     selected = [index] if single else list(range(count or candidate_count or 0))
     result = {
@@ -161,37 +233,74 @@ def parse_dataset_row(row, csv_path, task, *, require_targets=True, target_count
     return result
 
 
-def read_metadata(csv_path, task, *, require_targets=True, target_count=None, num_data_tot=None):
-    """读取并校验完整 CSV，训练和全长推理共用唯一的元数据解释。"""
-    path = Path(csv_path).expanduser().resolve()
-    if not path.is_file():
-        raise FileNotFoundError(f"CSV 不存在：{path}")
-    if num_data_tot is not None:
-        num_data_tot = _positive_integer(num_data_tot, "num_data_tot")
-    with path.open("r", encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream)
-        if not reader.fieldnames or len(reader.fieldnames) != len(set(reader.fieldnames)):
-            raise ValueError(f"CSV 表头为空或包含重复列：{path}")
-        missing = {"sample_id", "mixture_path"} - set(reader.fieldnames)
-        if missing:
-            raise ValueError(f"统一 CSV 缺少必需列 {sorted(missing)}：{path}")
-        rows = list(reader)
-    if num_data_tot is not None:
-        rows = rows[:num_data_tot]
-    result, known = [], set()
-    for line, row in enumerate(rows, start=2):
+def read_metadata(csv_path, task, *, require_targets=True, target_count=None, num_data_tot=None,
+                  progress_callback=None):
+    """优先读取本次任务索引，否则流式校验指定样本并按间隔报告进度。"""
+    started = time.monotonic()
+    last_report, completed, path = started, 0, csv_path
+    stats = {"resolve_calls": 0, "file_checks": 0, "cache_hits": 0}
+
+    def report(event, **details):
+        """用独立统计快照发布即时事件或至少间隔两秒的处理进度。"""
+        nonlocal last_report
+        if progress_callback is None:
+            return
+        now = time.monotonic()
+        if event == "progress" and now - last_report < 2:
+            return
+        progress_callback({"event": event, "path": str(path), "completed": completed,
+                           "elapsed_seconds": now - started, "stats": dict(stats), **details})
+        last_report = now
+
+    try:
+        report("start")
+        stats["resolve_calls"] += 1
+        path = Path(csv_path).expanduser().resolve()
+        if num_data_tot is not None:
+            num_data_tot = _positive_integer(num_data_tot, "num_data_tot")
+        from utils.data.metadata_cache import load_prepared_metadata
+        prepared = load_prepared_metadata(path, task, require_targets=require_targets,
+                                          target_count=target_count, num_data_tot=num_data_tot)
+        if prepared is not None:
+            completed = len(prepared)
+            report("complete", source="prepared")
+            return prepared
+        stats["file_checks"] += 1
+        if not path.is_file():
+            raise FileNotFoundError(f"CSV 不存在：{path}")
+        path_cache = _MetadataPathCache(path.parent, stats)
+        result, known = [], set()
+        with path.open("r", encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if not reader.fieldnames or len(reader.fieldnames) != len(set(reader.fieldnames)):
+                raise ValueError(f"CSV 表头为空或包含重复列：{path}")
+            missing = {"sample_id", "mixture_path"} - set(reader.fieldnames)
+            if missing:
+                raise ValueError(f"统一 CSV 缺少必需列 {sorted(missing)}：{path}")
+            rows = reader if num_data_tot is None else islice(reader, num_data_tot)
+            for line, row in enumerate(rows, start=2):
+                try:
+                    if None in row:
+                        raise ValueError("CSV 行的字段数量超过表头")
+                    sample = parse_dataset_row(
+                        row, path, task, require_targets=require_targets, target_count=target_count,
+                        _path_cache=path_cache,
+                    )
+                    if sample["sample_id"] in known:
+                        raise ValueError(f"sample_id 重复：{sample['sample_id']}")
+                    known.add(sample["sample_id"])
+                    result.append(sample)
+                except (TypeError, ValueError, FileNotFoundError) as error:
+                    raise type(error)(f"{path} 第 {line} 行：{error}") from error
+                completed += 1
+                report("progress")
+        if not result:
+            raise ValueError(f"CSV 中没有可用样本：{path}")
+        report("complete", source="csv")
+        return result
+    except Exception as error:
         try:
-            if None in row:
-                raise ValueError("CSV 行的字段数量超过表头")
-            sample = parse_dataset_row(
-                row, path, task, require_targets=require_targets, target_count=target_count,
-            )
-            if sample["sample_id"] in known:
-                raise ValueError(f"sample_id 重复：{sample['sample_id']}")
-            known.add(sample["sample_id"])
-            result.append(sample)
-        except (TypeError, ValueError, FileNotFoundError) as error:
-            raise type(error)(f"{path} 第 {line} 行：{error}") from error
-    if not result:
-        raise ValueError(f"CSV 中没有可用样本：{path}")
-    return result
+            report("error", error=f"{type(error).__name__}: {error}")
+        except Exception:
+            pass
+        raise

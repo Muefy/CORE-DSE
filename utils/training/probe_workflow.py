@@ -1,4 +1,4 @@
-"""在同一冻结实验中编排底座训练与冻结 Probe 训练，独立维护阶段身份和完整进度。"""
+"""共享任务索引并编排底座与冻结 Probe 训练，记录启动耗时及各阶段完整进度。"""
 
 import copy
 import hashlib
@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader
 
 from utils.data.batch_adapter import collate_batch
 from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler
+from utils.data.metadata_cache import prepared_csv_sha256, prepared_training_metadata
 from utils.training.atomic_io import read_json
 from utils.training.checkpoint_manager import CheckpointManager, load_model_weights
 from utils.training.distributed_training import rank_zero_call
@@ -24,6 +25,7 @@ from utils.training.probe_training_engine import ProbeTrainingEngine, probe_head
 from utils.training.random_seed import seed_worker
 from utils.training.training_engine import TrainingEngine
 from utils.training.training_logger import TrainingLogger
+from utils.training.startup_logger import startup_phase, startup_session, startup_span
 
 
 def is_probe_workflow(config):
@@ -43,7 +45,8 @@ def workflow_identity(config, components, index_sha256=None):
     for name in ("train_dataset", "validation_dataset"):
         options = config[name]
         data[name] = {"rules": {key: value for key, value in options.items() if key != "csv_path"},
-                      "csv_sha256": index_sha256[name] if index_sha256 is not None else file_sha256(options["csv_path"])}
+                      "csv_sha256": index_sha256[name] if index_sha256 is not None else (
+                          prepared_csv_sha256(options["csv_path"]) or file_sha256(options["csv_path"]))}
     definition = {"schema": 1, "workflow_kind": config["workflow_kind"], "components": components,
                   "task": config["task"], "network_config": config["network_config"], "probe": config["probe"],
                   "trainer": {key: value for key, value in config["trainer"].items() if key not in {"exp_path", "micro_batch_size", "validation_batch_size"}},
@@ -250,10 +253,11 @@ def _stage1(rank, config, world_size, device, directory, identity, components, e
     effective = effective_stage_config(config, "stage1")
     loaders = _loaders(effective, Dataset, rank, world_size, device)
     resuming = (directory / "checkpoints" / "stage1" / "progress.tar").is_file()
-    model, initialization = (Model(**config["network_config"]), None) if resuming else initialize_base(Model, config)
-    model = model.to(device)
-    if not resuming and config["workflow_kind"] != "spatial_probe" and effective["runtime"]["init_checkpoint"]:
-        model.load_state_dict(load_model_weights(effective["runtime"]["init_checkpoint"]), strict=True)
+    with startup_span("模型初始化", rank):
+        model, initialization = (Model(**config["network_config"]), None) if resuming else initialize_base(Model, config)
+        model = model.to(device)
+        if not resuming and config["workflow_kind"] != "spatial_probe" and effective["runtime"]["init_checkpoint"]:
+            model.load_state_dict(load_model_weights(effective["runtime"]["init_checkpoint"]), strict=True)
     if initialization is not None:
         def record_initialization():
             """保存规范 K6 初始化身份，不写额外模型副本。"""
@@ -264,7 +268,8 @@ def _stage1(rank, config, world_size, device, directory, identity, components, e
         rank_zero_call(record_initialization)
     loss = Loss(**effective["loss"]).to(device)
     task = Task(model, loss, dimension=2 if config["task"] == "extraction_2d" else 3).to(device)
-    wrapped = DistributedDataParallel(task, device_ids=[device.index] if device.type == "cuda" else None) if world_size > 1 else task
+    with startup_span("DDP包装", rank):
+        wrapped = DistributedDataParallel(task, device_ids=[device.index] if device.type == "cuda" else None) if world_size > 1 else task
     optimizer = create_optimizer(model.parameters(), effective["optimizer"])
     scheduler = OptimizerScheduler(optimizer, effective["scheduler"], effective["trainer"]["epochs"] * loaders[0].batch_sampler.updates_per_epoch)
     from utils.evaluation.validation_metrics import SpeechMetrics
@@ -278,18 +283,21 @@ def _stage2(rank, config, world_size, device, directory, identity, components, s
     """加载已固定的 LOSS-best，只训练新建读出器并维护独立优化器。"""
     Model, Probe, Dataset = (components[name] for name in ("Model", "Probe", "Dataset"))
     effective = effective_stage_config(config, "stage2")
-    base = Model(**config["network_config"]).to(device)
-    base_path = resolve_probe_checkpoint(directory, "model")
-    base.load_state_dict(load_model_weights(base_path), strict=True)
+    with startup_span("底座模型初始化", rank):
+        base = Model(**config["network_config"]).to(device)
+        base_path = resolve_probe_checkpoint(directory, "model")
+        base.load_state_dict(load_model_weights(base_path), strict=True)
     names = config["probe"]["feature_names"]
     crm = config["workflow_kind"] == "jnf_probe"
-    probe = Probe(input_channels=base.ce_output_dim) if crm else Probe({name: base.probe_feature_channels[name] for name in names})
-    probe = probe.to(device)
+    with startup_span("Probe模型初始化", rank):
+        probe = Probe(input_channels=base.ce_output_dim) if crm else Probe({name: base.probe_feature_channels[name] for name in names})
+        probe = probe.to(device)
     loss = components["ProbeLoss"](**effective["loss"]).to(device)
     task = components["ProbeTask"](base, probe, loss, "crm" if crm else "complex_spectrum", names,
                                      dimension=2 if config["task"] == "extraction_2d" else 3,
                                      crm_decode_clip=config["probe"].get("crm_decode_clip", 0.999999)).to(device)
-    wrapped = DistributedDataParallel(task, device_ids=[device.index] if device.type == "cuda" else None) if world_size > 1 else task
+    with startup_span("DDP包装", rank):
+        wrapped = DistributedDataParallel(task, device_ids=[device.index] if device.type == "cuda" else None) if world_size > 1 else task
     loaders = _loaders(effective, Dataset, rank, world_size, device)
     optimizers = {name: create_optimizer(probe_head_module(probe, task.kind, name).parameters(), effective["optimizer"]) for name in names}
     schedulers = {name: OptimizerScheduler(value, effective["scheduler"], effective["trainer"]["epochs"] * loaders[0].batch_sampler.updates_per_epoch)
@@ -332,6 +340,12 @@ def launch_probe_workflow(worker, config):
     if not os.environ.get("CORE_DSE_PREPARED_EXPERIMENT"):
         return run_frozen_training(worker, config)
     directory = Path(os.environ["CORE_DSE_PREPARED_EXPERIMENT"]).resolve()
+    with startup_session(directory):
+        return _launch_probe_stages(worker, config, directory, _spawn_training)
+
+
+def _launch_probe_stages(worker, config, directory, spawn_training):
+    """在同一索引准备上下文中依次启动未完成的 Probe 阶段。"""
     validate_probe_resume(directory, config)
     completed = inspect_probe_workflow(directory, repair=True)
     if config["runtime"]["resume_path"]:
@@ -347,22 +361,24 @@ def launch_probe_workflow(worker, config):
             effective = effective_stage_config(config, stage)
             if effective["trainer"]["global_batch_size"] % (world_size * effective["trainer"]["micro_batch_size"]):
                 raise ValueError("Probe global batch size 不能整除 GPU 数与 micro-batch size")
-        for stage in ("stage1", "stage2"):
-            completed = inspect_probe_workflow(directory, repair=True)
-            if completed[stage + "_completed"]:
-                continue
-            _log(directory, f"{stage} 开始独立训练子进程")
-            previous_stage = os.environ.get("CORE_DSE_PROBE_STAGE")
-            os.environ["CORE_DSE_PROBE_STAGE"] = stage
-            try:
-                _spawn_training(worker, config, world_size)
-            finally:
-                if previous_stage is None:
-                    os.environ.pop("CORE_DSE_PROBE_STAGE", None)
-                else:
-                    os.environ["CORE_DSE_PROBE_STAGE"] = previous_stage
-            completed = inspect_probe_workflow(directory, repair=True)
-            _log(directory, f"{stage} 训练树已退出并提交完整进度")
+        with prepared_training_metadata(config, directory):
+            for stage in ("stage1", "stage2"):
+                completed = inspect_probe_workflow(directory, repair=True)
+                if completed[stage + "_completed"]:
+                    continue
+                _log(directory, f"{stage} 开始独立训练子进程")
+                previous_stage = os.environ.get("CORE_DSE_PROBE_STAGE")
+                os.environ["CORE_DSE_PROBE_STAGE"] = stage
+                try:
+                    with startup_phase(stage):
+                        spawn_training(worker, config, world_size)
+                finally:
+                    if previous_stage is None:
+                        os.environ.pop("CORE_DSE_PROBE_STAGE", None)
+                    else:
+                        os.environ["CORE_DSE_PROBE_STAGE"] = previous_stage
+                completed = inspect_probe_workflow(directory, repair=True)
+                _log(directory, f"{stage} 训练树已退出并提交完整进度")
     if completed["status"] != "completed":
         raise RuntimeError("Probe 两阶段尚未完成")
     return {"training_status": "completed", "experiment_dir": str(directory), "execution_device": completed["execution_device"]}
