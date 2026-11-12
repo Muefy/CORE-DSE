@@ -36,7 +36,7 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 | 合成配置 | 默认输出目录 | 摆位与房间 |
 |---|---|---|
-| [Easy](configs/data/cfg_synthesis_easy.yaml) | `Easy_2D_ArrayA` | 二维同高，2～5 人，矩形房间 |
+| [Easy](configs/data/cfg_synthesis_easy.yaml) | `Easy_2D_ArrayA` | 二维同高，固定 2 人，矩形房间 |
 | [Hard](configs/data/cfg_synthesis_hard.yaml) | `Hard_3D_ArrayA` | 三维摆位，1～5 人，小、中、大房型等概率 |
 
 核对 YAML 中的素材路径，在 [generate.py](data/generate.py) 顶部用 `config_path` 选择场景后运行。合成结果保存到 `/data/ssd1/yifei.yang/Datasets/SimMC/` 下对应的输出目录。各划分的 CSV 通过相对路径指向混合和目标音频，注册语音与词级标注另有索引。

@@ -20,8 +20,8 @@ scene:
   room_dimensions: [[3.0, 10.0], [3.0, 10.0], [2.5, 3.0]]  # 长、宽、高的范围，单位米
   rt60: [0.10, 0.40]  # 请求混响时间范围，单位秒
   min_wall_distance: 0.5
-  speaker_count: [2, 5]  # 固定整数或 [最少人数, 最多人数]
-  speaker_probabilities: [0.25, 0.25, 0.25, 0.25]
+  speaker_count: 2  # 固定为两位说话人
+  speaker_probabilities: null
   speaker_distance: [0.5, 3.0]
   noise_distance: [0.5, 3.0]
   min_speaker_angle_deg: 30.0  # 说话人最小夹角，单位度
