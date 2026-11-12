@@ -32,18 +32,13 @@ runtime:
 
 metrics:
   signal:
-    snr: true  # SNR
-    snri: true  # 相对 mixture 参考通道的 SNR 改善量
-    si_snr: true  # SI-SNR
-    si_snri: true  # SI-SNR 改善量
     sdr: true  # SDR
     sdri: true  # SDR 改善量
     si_sdr: true  # SI-SDR
     si_sdri: true  # SI-SDR 改善量
 
   perceptual:
-    pesq: true  # PESQ
-    stoi: true  # STOI
+    pesq: true  # 16 kHz 输出 WB-PESQ，8 kHz 输出 NB-PESQ
     estoi: true  # ESTOI
 
   separation:

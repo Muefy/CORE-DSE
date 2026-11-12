@@ -17,10 +17,11 @@ TASK_ENTRIES = {
     "doa_separation": "infer_doa_separation.py",
 }
 METRIC_GROUPS = {
-    "signal": {"snr", "snri", "si_snr", "si_snri", "sdr", "sdri", "si_sdr", "si_sdri"},
-    "perceptual": {"pesq", "stoi", "estoi"}, "separation": {"sir", "sar"},
+    "signal": {"sdr", "sdri", "si_sdr", "si_sdri"},
+    "perceptual": {"pesq", "estoi"}, "separation": {"sir", "sar"},
     "non_intrusive": {"dnsmos", "nisqa", "srmr"},
 }
+_LEGACY_METRIC_KEYS = {"signal": ("snr", "snri", "si_snr", "si_snri"), "perceptual": ("stoi",)}
 
 
 def read_json(path):
@@ -54,6 +55,18 @@ def read_inference_options(path, overrides=None, replace_sections=None):
         raise FileNotFoundError(f"推理 YAML 不存在：{options_path}")
     configuration = OmegaConf.load(options_path)
     return apply_config_overrides(configuration, overrides=overrides, replace_sections=replace_sections)
+
+
+def supply_legacy_metric_switches(options):
+    """补齐旧冻结入口要求的开关，新增的兼容项默认关闭。"""
+    metrics = options.get("metrics")
+    if not OmegaConf.is_dict(metrics):
+        return
+    for group, names in _LEGACY_METRIC_KEYS.items():
+        switches = metrics.get(group)
+        if OmegaConf.is_dict(switches):
+            for name in names:
+                switches.setdefault(name, False)
 
 
 def resolve_auto_test_csv(options, experiment_dir, train=None):
@@ -129,10 +142,13 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     if not isinstance(config["metrics"], dict) or set(config["metrics"]) != set(METRIC_GROUPS):
         raise ValueError("metrics 必须包含 signal、perceptual、separation、non_intrusive 四组")
     for group, names in METRIC_GROUPS.items():
-        if not isinstance(config["metrics"][group], dict) or set(config["metrics"][group]) != names:
+        switches = config["metrics"][group]
+        allowed_names = names.union(_LEGACY_METRIC_KEYS.get(group, ()))
+        if not isinstance(switches, dict) or not names <= switches.keys() <= allowed_names:
             raise ValueError(f"metrics.{group} 的指标键不完整或存在未知键")
-        if any(not isinstance(value, bool) for value in config["metrics"][group].values()):
+        if any(not isinstance(value, bool) for value in switches.values()):
             raise ValueError(f"metrics.{group} 的各指标必须为布尔值")
+        config["metrics"][group] = {name: enabled for name, enabled in switches.items() if name in names}
     if not isinstance(config["resources"], dict) or set(config["resources"]) != {"root"}:
         raise ValueError("resources 只允许 root")
     resource = config["resources"]["root"]

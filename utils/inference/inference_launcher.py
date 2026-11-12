@@ -13,7 +13,9 @@ from pathlib import Path
 import psutil
 from omegaconf import OmegaConf
 
-from utils.inference.inference_config import absolute_path, read_inference_options, read_json, resolve_auto_test_csv, write_yaml
+from utils.inference.inference_config import (
+    absolute_path, read_inference_options, read_json, resolve_auto_test_csv, supply_legacy_metric_switches, write_yaml,
+)
 from utils.inference.inference_progress import consume_progress
 from utils.progress_display import ProgressDisplay
 
@@ -253,6 +255,7 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
         options["experiment_dir"] = str(experiment)
         if tool == "inference":
             resolve_auto_test_csv(options, experiment)
+            supply_legacy_metric_switches(options)
         tokens, execution = _device_options(options, device_context)
         with tempfile.TemporaryDirectory(prefix="core_dse_inference_") as temporary:
             folder = Path(temporary)
