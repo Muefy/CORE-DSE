@@ -204,7 +204,7 @@ class TrainingLogger:
             total_updates = stats.get("total_updates")
             fields["更新进度"] = f"{stats['updates']}/{total_updates}" if total_updates is not None else stats["updates"]
         if "throughput" in stats:
-            fields["训练速度(条/s)"] = stats["throughput"]
+            fields["训练速度(samples/s)"] = stats["throughput"]
         if "memory_mb" in stats:
             fields["峰值显存(MiB)"] = stats["memory_mb"]
         title = f"第 {epoch}/{epochs} 轮 · {'训练' if training else '验证'}"
