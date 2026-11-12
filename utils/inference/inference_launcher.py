@@ -256,6 +256,10 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
         if tool == "inference":
             resolve_auto_test_csv(options, experiment)
             supply_legacy_metric_switches(options)
+            if not inference.get("supports_reference_target_type"):
+                if options.get("target_type") is not None and options.get("mode") != "infer":
+                    raise ValueError("此实验的冻结推理入口早于 target_type 参考选择功能")
+                options.pop("target_type", None)
         tokens, execution = _device_options(options, device_context)
         with tempfile.TemporaryDirectory(prefix="core_dse_inference_") as temporary:
             folder = Path(temporary)

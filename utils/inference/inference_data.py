@@ -55,10 +55,11 @@ def audio_identity(path, channel=None):
             "waveform_sha256": waveform_sha256(audio)}
 
 
-def build_samples(dataset, task, for_evaluation=False, sample_ids=None):
-    """解析统一元数据并读取完整音频，纯推理只访问混合音频。"""
+def build_samples(dataset, task, for_evaluation=False, sample_ids=None, *, target_type=None):
+    """解析统一元数据并读取混合音频，评估可指定已有标注中的目标类型。"""
     samples = read_metadata(
         dataset["csv_path"], task, require_targets=False, target_count=dataset.get("target_count"),
+        target_type=target_type,
     )
     if sample_ids is not None:
         selected = set(sample_ids)

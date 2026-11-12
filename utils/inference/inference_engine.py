@@ -311,7 +311,8 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
     if config["mode"] == "evaluate":
         prior = read_json(run / config["datasets"][0]["name"] / "run.json")
         conditioned = prior["outputs"][config["output_names"][0]]["prediction_definition"]["count_conditioned"]
-    datasets = [(dataset, build_samples(dataset, task)) for dataset in config["datasets"]]
+    target_type = config.get("target_type") if config["mode"] != "infer" else None
+    datasets = [(dataset, build_samples(dataset, task, target_type=target_type)) for dataset in config["datasets"]]
     if parameter is not None and parameter.default is inspect.Parameter.empty and any(sample["target_count"] is None for _, samples in datasets for sample in samples):
         raise ValueError("当前模型要求 target_count，无标签数据必须显式提供")
     definitions = {name: {"task": task, "model_class": information["model_class"], "network_config": train["network_config"],
@@ -449,7 +450,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                             )
                         state.update(
                             status="completed", evaluation_status="completed", annotations=annotations,
-                            metric_metadata=metadata,
+                            evaluation_target_type=target_type, metric_metadata=metadata,
                             finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
                             evaluation_samples=[
                                 {"sample_id": sample["sample_id"], "target_count": sample["target_count"],

@@ -359,6 +359,7 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
             "entry": inference_entry.name,
             "config": "configs/cfg_infer.yaml", "code_root": str(codes), "code_sha256": inference_manifest,
             "resource_root": resource_root,
+            "supports_reference_target_type": True,
         },
         "environment": _environment_info(training_packages | inference_packages),
         "data_indices": _data_index_info(config),

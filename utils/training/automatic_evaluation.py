@@ -1,4 +1,4 @@
-"""记录实际训练设备，完成全部训练阶段后评估 model，并从测试集状态恢复自动评估。"""
+"""完成训练后沿用训练设备和参考类型评估 model，支持从已完成预测恢复。"""
 
 import copy
 import hashlib
@@ -11,6 +11,7 @@ from pathlib import Path
 
 from utils.data.metadata_cache import target_annotation_sha256
 from utils.training.atomic_io import replace_file, read_json
+from utils.training.training_config import training_target_type
 
 import psutil
 import yaml
@@ -239,7 +240,7 @@ def stop_owned_processes(state):
     state["processes"] = [{"pid": item.pid, "create_time": item.create_time()} for item in alive]
 
 
-def _automatic_dataset_names(directory, information):
+def _automatic_dataset_names(directory, information, target_type):
     """只展开冻结推理配置中的测试集名称，避免将缺失测试集误判为全部完成。"""
     from omegaconf import OmegaConf
     from utils.inference.inference_config import read_inference_options
@@ -248,7 +249,10 @@ def _automatic_dataset_names(directory, information):
     path = (codes / information["inference"]["config"]).resolve()
     if not path.is_relative_to(codes.resolve()) or not path.is_file():
         raise ValueError("冻结推理配置不存在或越界")
-    options = read_inference_options(path, overrides={"experiment_dir": str(directory)})
+    overrides = {"experiment_dir": str(directory)}
+    if target_type is not None or information["inference"].get("supports_reference_target_type"):
+        overrides["target_type"] = target_type
+    options = read_inference_options(path, overrides=overrides)
     datasets = OmegaConf.to_container(options.datasets, resolve=True, throw_on_missing=True)
     names = [item["name"] for item in datasets]
     if not names or len(names) != len(set(names)):
@@ -256,8 +260,25 @@ def _automatic_dataset_names(directory, information):
     return names
 
 
+def _previous_output_state(directory, information, run_dir, target_type):
+    """核对自动评估选中的所有测试集及 model 原始预测状态。"""
+    if not run_dir:
+        return None
+    from utils.inference.inference_output import inspect_output_states
+
+    return inspect_output_states(run_dir, _automatic_dataset_names(directory, information, target_type), ["model"])
+
+
+def _evaluated_with_target(output_state, target_type):
+    """判断全部模型评估是否已完成且使用训练指定的参考类型。"""
+    return output_state is not None and output_state["all_evaluated"] and all(
+        outputs["model"].get("evaluation_target_type") == target_type
+        for outputs in output_state["datasets"].values()
+    )
+
+
 def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
-    """独立评估 model，复用已完成预测；失败不改训练成功，取消保留恢复状态。"""
+    """沿用训练参考评估 model，复用已完成预测并保留恢复状态。"""
     directory = Path(experiment_dir).expanduser().resolve()
     config = yaml.safe_load((directory / "config.yaml").read_text(encoding="utf-8"))
     if enabled is not None and not isinstance(enabled, bool):
@@ -271,10 +292,24 @@ def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
         previous = copy.deepcopy(info.get("automatic_evaluation", {}))
         if _remaining_processes(previous):
             raise RuntimeError("原自动评估进程仍存活，拒绝重复启动")
+        target_type = training_target_type(config)
+        previous_run = previous.get("run_dir")
+        output_state = None
         if previous.get("status") == "completed":
-            if on_state is not None:
-                on_state(copy.deepcopy(previous))
-            return previous
+            inference = info.get("inference")
+            legacy_primary = target_type is None and (
+                not isinstance(inference, dict) or not inference.get("supports_reference_target_type")
+            )
+            if not legacy_primary:
+                try:
+                    output_state = _previous_output_state(directory, info, previous_run, target_type)
+                except (OSError, ValueError, KeyError, TypeError):
+                    # 由正常评估流程记录无效的恢复状态及其诊断。
+                    pass
+            if legacy_primary or _evaluated_with_target(output_state, target_type):
+                if on_state is not None:
+                    on_state(copy.deepcopy(previous))
+                return previous
         state = {"status": "running", "attempts": int(previous.get("attempts", 0)) + 1,
                  "started_at": _timestamp(), "finished_at": None, "run_dir": previous.get("run_dir"),
                  "error": None, "pid": None, "create_time": None, "processes": []}
@@ -320,20 +355,19 @@ def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
             print(f"训练进程已退出，开始自动推理评估：{directory}；设备={context['device']} "
                   f"GPU组={context.get('device_tokens', [])}", flush=True)
             from utils.inference.inference_launcher import launch_frozen_inference
-            from utils.inference.inference_output import inspect_output_states
 
             tokens = context.get("device_tokens", [])
+            target_type = training_target_type(completed["config"])
             overrides = {"mode": "infer_evaluate", "experiment_dir": str(directory),
-                         "output_names": ["model"],
+                         "output_names": ["model"], "target_type": target_type,
                          "runtime": {"device": context["device"], "gpu_ids": list(range(len(tokens))) if tokens else []}}
-            previous_run = previous.get("run_dir")
-            output_state = None
             if previous_run:
-                output_state = inspect_output_states(previous_run, _automatic_dataset_names(directory, info), ["model"])
+                if output_state is None:
+                    output_state = _previous_output_state(directory, info, previous_run, target_type)
                 state["run_dir"] = str(Path(previous_run).resolve())
                 if output_state["all_inferred"]:
                     overrides.update(mode="evaluate", prediction_run=previous_run)
-            if output_state is not None and output_state["all_evaluated"]:
+            if _evaluated_with_target(output_state, target_type):
                 result = {"status": "completed", "run_dir": state["run_dir"], "error": None}
             else:
                 result = launch_frozen_inference(
