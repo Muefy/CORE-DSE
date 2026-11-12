@@ -1,4 +1,4 @@
-"""隔离模型推理与指标评估，先完整发布原始预测，再执行可独立恢复的评估。"""
+"""隔离模型推理与指标评估，汇总各数据集进度并完整发布预测及评估结果。"""
 
 import inspect
 import copy
@@ -30,6 +30,7 @@ from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_out
 from utils.evaluation.evaluation_output import rebuild_summary
 from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
 from utils.inference.inference_output import publish_output, write_json
+from utils.inference.inference_progress import InferenceProgress
 
 
 def _seed_runtime(runtime, seed):
@@ -118,6 +119,7 @@ def _forward(model, mixture, sample, task, device):
 def _run_worker(entry, model_class, probe_class, expected_task, spec):
     """隔离恢复一个底座，多个 Probe 输出共享本条混合的特征前向。"""
     result = {"status": "failed", "run_dir": spec["run_dir"], "error": None}
+    counter = None
     try:
         config, train, artifacts = spec["config"], spec["train"], spec["artifacts"]
         if config["mode"] == "evaluate" or model_class is None:
@@ -152,6 +154,7 @@ def _run_worker(entry, model_class, probe_class, expected_task, spec):
         write_json(spec["ready_file"], {"status": "ready"})
         while not Path(spec["start_file"]).is_file():
             time.sleep(0.05)
+        counter = Path(spec["counter_file"]).open("ab", buffering=0)
         records = {}
         for dataset, samples in spec["datasets"]:
             records[dataset["name"]] = {name: [] for name in config["output_names"]}
@@ -183,27 +186,56 @@ def _run_worker(entry, model_class, probe_class, expected_task, spec):
                             "sample_rate": sample["sample_rate"], "num_samples": sample["num_samples"],
                             "waveform_sha256": waveform_sha256(decoded[:, 0]), "output_peak": float(np.max(np.abs(waveform))),
                             "clipped_samples": int(np.count_nonzero((waveform > 32767/32768) | (waveform < -1.0)))})
+                # 每条 mixture 的所有输出回读校验通过后，才记一个完成项。
+                counter.write(b"\x01")
                 print(f"worker={spec['rank']} dataset={dataset['name']} sample_id={sample['sample_id']} outputs={list(outputs)}", flush=True)
         result.update(status="completed", records=records)
     except BaseException as error:
         result.update(status="cancelled" if isinstance(error, (KeyboardInterrupt, SystemExit)) else "failed", error=f"{type(error).__name__}: {error}")
         traceback.print_exc()
+    finally:
+        if counter is not None:
+            counter.close()
     write_json(spec["result_file"], result)
     return {key: result[key] for key in ("status", "run_dir", "error")}
 
 
-def _run_workers(entry, model_class, probe_class, task, datasets, config, train, artifacts, devices, run):
-    """隔离并监控整组 worker，任何启动或前向异常都会结束已启动进程。"""
-    processes, known = [], {}
+def _run_workers(entry, model_class, probe_class, task, datasets, config, train, artifacts, devices, run, progress):
+    """隔离 worker 并汇总实际完成数，失败时结束已启动进程。"""
+    processes, known, counters = [], {}, []
+    current = 0
+    progress.start("infer", datasets[0][0], len(datasets[0][1]))
+
+    def report_completed():
+        """根据各 worker 的顺序分片推导每个数据集的真实完成数。"""
+        nonlocal current
+        totals = [0] * len(datasets)
+        for path, sizes in counters:
+            remaining = path.stat().st_size
+            for index, size in enumerate(sizes):
+                totals[index] += min(remaining, size)
+                remaining = max(0, remaining - size)
+        while current < len(datasets):
+            progress.update(totals[current])
+            if totals[current] != len(datasets[current][1]):
+                return
+            current += 1
+            if current < len(datasets):
+                dataset, samples = datasets[current]
+                progress.start("infer", dataset, len(samples))
+
     with tempfile.TemporaryDirectory(prefix="core_dse_workers_") as temporary, (run / "run.log").open("a", encoding="utf-8") as log:
         folder = Path(temporary)
         try:
             for rank, device in enumerate(devices):
+                counter = folder / f"count_{rank}"
+                counter.touch()
+                partitions = [(dataset, samples[rank::len(devices)]) for dataset, samples in datasets]
+                counters.append((counter, [len(samples) for _, samples in partitions]))
                 spec = {"run_dir": str(run), "rank": rank, "device": device["device"], "config": config,
-                        "train": train, "artifacts": artifacts,
-                        "datasets": [(dataset, samples[rank::len(devices)]) for dataset, samples in datasets],
+                        "train": train, "artifacts": artifacts, "datasets": partitions,
                         "ready_file": str(folder / f"ready_{rank}.json"), "start_file": str(folder / "start.json"),
-                        "result_file": str(folder / f"result_{rank}.json")}
+                        "result_file": str(folder / f"result_{rank}.json"), "counter_file": str(counter)}
                 spec_path = folder / f"worker_{rank}.json"
                 write_json(spec_path, spec)
                 environment = os.environ.copy()
@@ -229,16 +261,18 @@ def _run_workers(entry, model_class, probe_class, task, datasets, config, train,
                     if child.poll() not in (None, 0):
                         outcome = read_json(spec["result_file"]) if Path(spec["result_file"]).is_file() else {}
                         raise RuntimeError(outcome.get("error") or "推理 worker 异常退出")
+                report_completed()
                 time.sleep(0.1)
             outcomes = [read_json(spec["result_file"]) for _, _, spec in processes]
-            if any(child.returncode != 0 for child, _, _ in processes):
-                raise RuntimeError("推理 worker 返回了非零退出码")
             failed = [outcome for outcome in outcomes if outcome["status"] != "completed"]
             if failed:
                 raise RuntimeError(failed[0].get("error") or "推理 worker 未完整完成")
+            if any(child.returncode != 0 for child, _, _ in processes):
+                raise RuntimeError("推理 worker 返回了非零退出码")
             for _, identity, _ in processes:
                 collect_processes(identity, known)
             terminate_processes(list(known.values()))
+            report_completed()
             return outcomes
         except BaseException:
             for _, identity, _ in processes:
@@ -260,7 +294,7 @@ def _prepare_labels(datasets):
             sample["target_identities"] = identities
 
 
-def _coordinate(entry, model_class, probe_class, task, config_path, overrides, replacements, job):
+def _coordinate(entry, model_class, probe_class, task, config_path, overrides, replacements, job, progress):
     """按底座固定结果根目录，更新所选分支的当前状态，完整发布后再评估。"""
     experiment = entry.parent.parent
     config, train, information = load_inference_config(experiment, config_path, task, overrides, replacements)
@@ -353,7 +387,8 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
             with tempfile.TemporaryDirectory(prefix=".staging_", dir=run) as temporary:
                 staging = Path(temporary)
                 try:
-                    outcomes = _run_workers(entry, model_class, probe_class, task, pending_datasets, config, train, artifacts, devices, staging)
+                    outcomes = _run_workers(entry, model_class, probe_class, task, pending_datasets,
+                                            config, train, artifacts, devices, staging, progress)
                 finally:
                     worker_log = staging / "run.log"
                     if worker_log.is_file():
@@ -361,6 +396,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                             with (run / dataset["name"] / "run.log").open("a", encoding="utf-8") as log:
                                 log.write(worker_log.read_text(encoding="utf-8", errors="replace"))
                 for dataset, samples in pending_datasets:
+                    progress.saving(dataset, len(samples))
                     name = dataset["name"]
                     previous[name] = {}
                     for output in config["output_names"]:
@@ -375,11 +411,14 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
             _prepare_labels(datasets)
             suite = create_metric_suite(config, datasets)
             for dataset, samples in datasets:
+                progress.start("evaluate", dataset, len(samples) * len(config["output_names"]))
                 for output in config["output_names"]:
                     state = states[dataset["name"]]["outputs"][output]
                     state["evaluation_status"] = "running"
                     publish("evaluate")
-                    annotations = evaluate_output(run / dataset["name"], output, task, dataset, samples, previous[dataset["name"]][output], suite)
+                    annotations = evaluate_output(run / dataset["name"], output, task, dataset, samples,
+                                                  previous[dataset["name"]][output], suite,
+                                                  on_sample=progress.evaluated_sample)
                     state.update(evaluation_status="completed", annotations=annotations, metric_metadata=suite.metadata(),
                         evaluation_samples=[{"sample_id": sample["sample_id"], "target_count": sample["target_count"], "num_speakers": sample["num_speakers"]} for sample in samples])
         for info in states.values():
@@ -410,13 +449,15 @@ def execute_frozen_inference(entry_path, model_class, expected_task, config_path
     partition = os.environ.get("CORE_DSE_INFERENCE_PARTITION")
     if partition:
         return _run_worker(entry, model_class, probe_class, expected_task, read_json(partition))
+    progress = InferenceProgress(job.get("progress_file"))
     old_term = signal.getsignal(signal.SIGTERM)
     def interrupted(signum, frame):
         """将终止信号转换为能够清理 worker 的用户中断。"""
         raise KeyboardInterrupt("推理收到终止信号")
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        result = _coordinate(entry, model_class, probe_class, expected_task, config_path, overrides, replace_sections, job)
+        result = _coordinate(entry, model_class, probe_class, expected_task, config_path,
+                             overrides, replace_sections, job, progress)
     except KeyboardInterrupt:
         raise
     except Exception as error:
@@ -426,6 +467,9 @@ def execute_frozen_inference(entry_path, model_class, expected_task, config_path
         _emit(job, result)
     finally:
         signal.signal(signal.SIGTERM, old_term)
+        progress.close()
     if job.get("result_file"):
         write_json(job["result_file"], result)
+    elif progress.display is not None and result["status"] == "completed":
+        progress.display.message(f"推理评估已完成：{result['run_dir']}")
     return result

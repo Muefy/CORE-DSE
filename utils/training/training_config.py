@@ -168,6 +168,8 @@ def load_training_config(
         if not isinstance(config[section], dict):
             raise ValueError(f"{section} 必须是映射")
         required = keys if section != "scheduler" else {"type", "min_lr"}
+        if section == "runtime":
+            required = keys - {"log_interval"}
         if section == "scheduler" and config[section].get("type") == "warmup_cosine":
             required.add("warmup_ratio")
         _check_fields(config, section, keys, required)
@@ -182,6 +184,7 @@ def load_training_config(
     if config["trainer"]["keep_top_k"] != 5:
         raise ValueError("首版检查点固定保留每榜前5")
     runtime = config["runtime"]
+    runtime.setdefault("log_interval", 5)
     for field in ("resume_path", "init_checkpoint"):
         if runtime[field]:
             runtime[field] = _resolve_path(runtime[field], project_root, f"runtime.{field}")

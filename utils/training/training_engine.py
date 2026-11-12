@@ -19,6 +19,7 @@ from utils.training.experiment_snapshot import (
 )
 from utils.training.random_seed import capture_random_state, restore_random_state
 from utils.training.training_logger import TrainingLogger
+from utils.training.validation_progress import ValidationProgress
 
 
 def _dataset_identity(dataset, options):
@@ -113,10 +114,9 @@ class TrainingEngine:
             rank_zero_call(lambda: report_queue_experiment(self.experiment_dir))
         else:
             rank_zero_call(lambda: validate_resume_code(self.experiment_dir, Path(entry_path).resolve().parent))
-        self.logger = TrainingLogger(self.experiment_dir, rank=rank,
-                                     tensorboard=self.runtime["tensorboard"], log_interval=self.runtime["log_interval"],
+        self.logger = TrainingLogger(self.experiment_dir, rank=rank, tensorboard=self.runtime["tensorboard"],
                                      resume_epoch=self.start_epoch - 1 if resume else None,
-                                     log_dir=self.experiment_dir / "logs" / stage if stage else None)
+                                     log_dir=self.experiment_dir / "logs" / stage if stage else None, stage=stage)
         if resume:
             rank_zero_call(lambda: self.logger.restore_history(self.history))
         self.logger.log(f"network={config['network']} model={model_class.__module__}.{model_class.__qualname__} "
@@ -141,8 +141,27 @@ class TrainingEngine:
         self.wrapped.train()
         self.optimizer.zero_grad(set_to_none=True)
         total_loss, count, target_queries = 0.0, 0, 0
-        gradient_norm, used_lr = 0.0, self.optimizer.param_groups[0]["lr"]
+        gradient_norm, used_lr = None, self.optimizer.param_groups[0]["lr"]
+        clipped_updates, completed_updates = 0, 0
+        total_steps = len(self.train_loader)
         started = time.perf_counter()
+
+        def show_progress(step):
+            """按训练 step 展示最新的优化和梯度裁剪统计。"""
+            if self.rank != 0:
+                return
+            elapsed = time.perf_counter() - started
+            self.logger.progress(
+                epoch, self.trainer["epochs"], "train", step, total_steps,
+                loss=total_loss / count if count else None, lr=used_lr, grad_norm=gradient_norm,
+                clip_rate=100.0 * clipped_updates / completed_updates if completed_updates else None,
+                updates=self.scheduler.completed_updates, total_updates=self.scheduler.total_updates,
+                throughput=count * self.world_size / max(elapsed, 1e-6),
+                memory_mb=torch.cuda.max_memory_allocated(self.device) / 2**20 if self.device.type == "cuda" else 0,
+                elapsed_seconds=elapsed, force=step in (0, total_steps),
+            )
+
+        show_progress(0)
         for step, batch in enumerate(self.train_loader, 1):
             batch = to_device(batch, self.device)
             update = step % self.accumulation == 0
@@ -162,15 +181,10 @@ class TrainingEngine:
                 self.optimizer.step()
                 self.optimizer.zero_grad(set_to_none=True)
                 self.scheduler.step_update()
-            if step == 1 or step % self.runtime["log_interval"] == 0 or step == len(self.train_loader):
-                elapsed = time.perf_counter() - started
-                self.logger.progress(epoch, self.trainer["epochs"], "train", step, len(self.train_loader),
-                                     loss=total_loss / count, lr=used_lr, grad_norm=gradient_norm,
-                                     updates=self.scheduler.completed_updates,
-                                     throughput=count * self.world_size / max(elapsed, 1e-6),
-                                     memory_mb=torch.cuda.max_memory_allocated(self.device) / 2**20 if self.device.type == "cuda" else 0,
-                                     elapsed_seconds=elapsed,
-                                     eta_seconds=elapsed * (len(self.train_loader) - step) / step)
+                completed_updates += 1
+                clipped_updates += gradient_norm > self.trainer["clip_grad_norm"]
+            if step % self.runtime["log_interval"] == 0 or step == total_steps:
+                show_progress(step)
         totals = gather_objects((total_loss, count, target_queries))
         loss = sum(row[0] for row in totals) / sum(row[1] for row in totals)
         return {"train_loss": loss, "lr": used_lr, "grad_norm": gradient_norm,
@@ -187,24 +201,23 @@ class TrainingEngine:
         self.valid_dataset.set_epoch(0)
         records = []
         started = time.perf_counter()
-        for step, batch in enumerate(self.valid_loader, 1):
-            batch = to_device(batch, self.device)
-            losses, aligned = self._forward_objective(batch, self.task, f"验证epoch={epoch}")
-            if not torch.isfinite(losses).all():
-                raise FloatingPointError(f"验证loss非有限，样本={batch['sample_id']}")
-            rows = self.metrics.evaluate(aligned, batch)
-            for row, loss in zip(rows, losses.cpu().tolist()):
-                row["loss"] = loss
-            records.extend(rows)
-            if step == 1 or step % self.runtime["log_interval"] == 0 or step == len(self.valid_loader):
-                elapsed = time.perf_counter() - started
-                self.logger.progress(epoch, self.trainer["epochs"], "valid", step, len(self.valid_loader),
-                                     loss=sum(row["loss"] for row in records) / len(records),
-                                     elapsed_seconds=elapsed,
-                                     eta_seconds=elapsed * (len(self.valid_loader) - step) / step)
-        records = [row for group in gather_objects(records) for row in group]
-        if len(records) != len(self.valid_dataset) or len({row["sample_id"] for row in records}) != len(records):
-            raise ValueError("验证样本出现重复或遗漏")
+        batches = iter(self.valid_loader)
+        with ValidationProgress(self.logger, epoch, self.trainer["epochs"], "valid", len(self.valid_dataset),
+                                self.rank, self.runtime["log_interval"], started) as progress:
+            for batch in batches:
+                batch = to_device(batch, self.device)
+                losses, aligned = self._forward_objective(batch, self.task, f"验证epoch={epoch}")
+                if not torch.isfinite(losses).all():
+                    raise FloatingPointError(f"验证loss非有限，样本={batch['sample_id']}")
+                rows = self.metrics.evaluate(aligned, batch)
+                for row, loss in zip(rows, losses.cpu().tolist()):
+                    row["loss"] = loss
+                records.extend(rows)
+                progress.report(len(rows), sum(row["loss"] for row in rows))
+            records = [row for group in gather_objects(records) for row in group]
+            if len(records) != len(self.valid_dataset) or len({row["sample_id"] for row in records}) != len(records):
+                raise ValueError("验证样本出现重复或遗漏")
+            progress.finish(len(records), sum(row["loss"] for row in records))
         records.sort(key=lambda row: row["sample_id"])
         for row in records:
             if row.get("pesq_failure"):
@@ -251,6 +264,7 @@ class TrainingEngine:
         try:
             for epoch in range(self.start_epoch, self.trainer["epochs"] + 1):
                 started = time.perf_counter()
+                self.logger.start_epoch(self.history, started)
                 training = self._train_epoch(epoch)
                 scores, validation = self._validate_epoch(epoch)
                 self.scheduler.step_epoch(scores["loss"])
@@ -266,12 +280,14 @@ class TrainingEngine:
                          "execution_device": capture_execution_device(
                              self.config, self.device.type == "cuda"
                          )}
+                save_started = time.perf_counter()
                 rankings = rank_zero_call(lambda: self.checkpoints.save_epoch(
                     epoch, self.task.model.state_dict(), state, scores,
                     metadata={"network": self.config["network"], "network_config": self.config["network_config"],
                               "model_class": f"{type(self.task.model).__module__}.{type(self.task.model).__qualname__}",
                               "task": self.config["task"]},
                 ))
+                self.logger.record_checkpoint_time(time.perf_counter() - save_started)
                 self.logger.epoch(record, rankings=rankings)
         except Exception as error:
             self.logger.log(f"训练失败：{type(error).__name__}: {error}", level="ERROR")

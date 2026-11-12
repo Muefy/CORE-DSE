@@ -1,4 +1,4 @@
-"""按测试集和输出变体原位评估原始波形，不重排或改写 outputs.csv 与音频。"""
+"""按测试集和输出分支原位评估原始波形，报告进度并保留原始预测。"""
 
 import json
 from pathlib import Path
@@ -76,7 +76,7 @@ def read_prediction_audio(rows, sample):
     return prediction
 
 
-def evaluate_output(dataset_dir, output_name, task, dataset, samples, indexed, suite):
+def evaluate_output(dataset_dir, output_name, task, dataset, samples, indexed, suite, on_sample=None):
     """按当前参考重新配对一个输出分支，只覆盖映射与指标，不修改原始波形。"""
     directory = Path(dataset_dir)
     mapping, metrics = [], []
@@ -119,7 +119,10 @@ def evaluate_output(dataset_dir, output_name, task, dataset, samples, indexed, s
             if row["status"] == "failed":
                 with (directory / "run.log").open("a", encoding="utf-8") as log:
                     log.write(f"metric_failed output={output_name} sample_id={sample['sample_id']} target={target_index} metric={row['metric']} reason={row['reason']}\n")
-        print(f"stage=evaluate output={output_name} dataset={dataset['name']} mixture={position}/{len(samples)} sample_id={sample['sample_id']}", flush=True)
+        if on_sample is not None:
+            on_sample()
+        else:
+            print(f"stage=evaluate output={output_name} dataset={dataset['name']} mixture={position}/{len(samples)} sample_id={sample['sample_id']}", flush=True)
     folder = directory / output_name
     write_csv(folder / "target_mapping.csv", mapping, MAPPING_FIELDS)
     write_csv(folder / "metrics.csv", metrics, METRIC_FIELDS)
