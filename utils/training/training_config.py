@@ -192,6 +192,8 @@ def load_training_config(
         if not isinstance(config[section], dict):
             raise ValueError(f"{section} 必须是映射")
         required = keys if section != "scheduler" else {"type", "min_lr"}
+        if section == "runtime":
+            required = keys - {"log_interval"}
         if section == "scheduler" and config[section].get("type") == "warmup_cosine":
             required.add("warmup_ratio")
         _check_fields(config, section, keys, required)
@@ -203,15 +205,24 @@ def load_training_config(
     for key in ("epochs", "global_batch_size", "micro_batch_size", "validation_batch_size", "samples_per_epoch", "keep_top_k"):
         if type(config["trainer"][key]) is not int or config["trainer"][key] < 1:
             raise ValueError(f"trainer.{key} 必须为正整数")
-    if config["trainer"]["keep_top_k"] != 5:
-        raise ValueError("首版检查点固定保留每榜前5")
+    if config["trainer"]["keep_top_k"] not in {3, 5}:
+        raise ValueError("新实验固定保留每榜前3，旧版配置可使用 5")
     runtime = config["runtime"]
+    runtime.setdefault("log_interval", 5)
     for field in ("resume_path", "init_checkpoint"):
         if runtime[field]:
             runtime[field] = _resolve_path(runtime[field], project_root, f"runtime.{field}")
     resolve_experiment_paths(config, project_root)
     if runtime["resume_path"] and runtime["init_checkpoint"]:
         raise ValueError("完整续训与权重初始化不能同时配置")
+    if runtime["resume_path"]:
+        saved = _read_config(Path(runtime["resume_path"]) / "config.yaml")
+        saved_keep_top_k = OmegaConf.select(saved, "trainer.keep_top_k")
+        if type(saved_keep_top_k) is not int or saved_keep_top_k not in {3, 5}:
+            raise ValueError("原始实验的 trainer.keep_top_k 不合法")
+        config["trainer"]["keep_top_k"] = saved_keep_top_k
+    else:
+        config["trainer"]["keep_top_k"] = 3
     if runtime["device"] not in {"auto", "cpu", "cuda"}:
         raise ValueError("runtime.device 必须是 auto、cpu 或 cuda")
     for key in ("cpu_processes", "log_interval", "cpu_threads"):

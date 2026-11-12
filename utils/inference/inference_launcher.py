@@ -1,4 +1,4 @@
-"""从真实冻结入口启动独立推理进程，管理 GPU 可见性、状态回调和整个子进程树。"""
+"""启动冻结推理并统一显示进度，管理 GPU 可见性、状态回调和子进程树。"""
 
 import ast
 import hashlib
@@ -13,7 +13,11 @@ from pathlib import Path
 import psutil
 from omegaconf import OmegaConf
 
-from utils.inference.inference_config import absolute_path, read_inference_options, read_json, resolve_auto_test_csv, write_yaml
+from utils.inference.inference_config import (
+    absolute_path, read_inference_options, read_json, resolve_auto_test_csv, supply_legacy_metric_switches, write_yaml,
+)
+from utils.inference.inference_progress import consume_progress
+from utils.progress_display import ProgressDisplay
 
 
 def process_identity(process):
@@ -190,11 +194,14 @@ def _frozen_entry(experiment, kind="inference"):
     return entry, inference
 
 
-def _monitor_process(process, identity, known, event_file, result, on_started, on_event):
-    """监控期间先结束进程再传播异常，避免 Windows 临时日志仍被子进程占用。"""
+def _monitor_process(process, identity, known, event_file, result, on_started, on_event,
+                     progress_file=None, display=None):
+    """监控冻结入口的生命周期与独立显示流，异常时先清理子进程。"""
     previous_event = None
+    progress_offset = 0
     try:
         while True:
+            exited = process.poll() is not None
             living = collect_processes(identity, known)
             if on_started:
                 on_started({**identity, "processes": living})
@@ -204,10 +211,12 @@ def _monitor_process(process, identity, known, event_file, result, on_started, o
                     result.update({key: event.get(key) for key in result if key in event})
                     if on_event:
                         on_event(event)
-                    else:
+                    elif progress_file is None or not Path(progress_file).is_file():
                         print(f"inference status={event.get('status')} stage={event.get('stage', event.get('status'))} run_dir={event.get('run_dir')}", flush=True)
                     previous_event = event
-            if process.poll() is not None:
+            if progress_file is not None:
+                progress_offset = consume_progress(progress_file, progress_offset, display)
+            if exited:
                 return
             time.sleep(0.1)
     except BaseException:
@@ -233,6 +242,7 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
     """独立执行冻结推理并返回状态；中断时清理整棵子进程树后重新抛出。"""
     result = {"status": "failed", "run_dir": None, "error": None}
     process, known, identity = None, {}, None
+    display = ProgressDisplay() if tool == "inference" else None
     try:
         experiment = Path(experiment_dir).expanduser().resolve()
         entry, inference = _frozen_entry(experiment, kind=tool)
@@ -245,6 +255,7 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
         options["experiment_dir"] = str(experiment)
         if tool == "inference":
             resolve_auto_test_csv(options, experiment)
+            supply_legacy_metric_switches(options)
         tokens, execution = _device_options(options, device_context)
         with tempfile.TemporaryDirectory(prefix="core_dse_inference_") as temporary:
             folder = Path(temporary)
@@ -253,6 +264,8 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
             spec = {"experiment_dir": str(experiment), "config_path": str(effective),
                     "event_file": str(folder / "event.json"), "result_file": str(folder / "result.json"),
                     "execution_device": execution, "reuse_completed_predictions": reuse_completed_predictions}
+            if display is not None:
+                spec["progress_file"] = str(folder / "progress.jsonl")
             spec_path = folder / "job.json"
             spec_path.write_text(json.dumps(spec, ensure_ascii=False), encoding="utf-8")
             environment = os.environ.copy()
@@ -265,7 +278,8 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
                 process = subprocess.Popen([sys.executable, "-B", str(entry)], cwd=entry.parent,
                                            env=environment, stdout=log, stderr=subprocess.STDOUT, close_fds=True)
                 identity = process_identity(psutil.Process(process.pid))
-                _monitor_process(process, identity, known, spec["event_file"], result, on_started, on_event)
+                _monitor_process(process, identity, known, spec["event_file"], result, on_started, on_event,
+                                 spec.get("progress_file"), display)
             living = collect_processes(identity, known)
             if living:
                 controllers = _only_control_processes(living)
@@ -292,8 +306,13 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
             collect_processes(identity, known)
         terminate_processes(list(known.values()))
         result.update(status="failed", error=f"{type(error).__name__}: {error}")
+    finally:
+        if display is not None:
+            display.close()
     if on_event:
         on_event(result)
+    elif display is not None and result["status"] == "completed":
+        display.message(f"推理评估已完成：{result['run_dir']}")
     return result
 
 

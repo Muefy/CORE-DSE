@@ -448,7 +448,7 @@ def _run_prepared_generation(config, scene_sampler, root, information, expected_
 
 
 def _generate_split(config, scene_sampler, root, indexes, split, details, information, *, state_writer=None):
-    """写出注册池，流式核验样本及标注，并汇总划分耗时。"""
+    """写出注册池，核验并发布样本与标注，清理空暂存目录。"""
     effective = resolve_split(config, split)
     positions = get_array_positions(effective)
     split_root = root / split
@@ -505,6 +505,10 @@ def _generate_split(config, scene_sampler, root, indexes, split, details, inform
                      manifest_rows_written=progress.written,
                      samples_per_second=progress.completed / elapsed if elapsed > 0 else 0.0)
         progress.close()
+    try:
+        (split_root / ".staging").rmdir()
+    except FileNotFoundError:
+        pass
     information["completed_counts"][split] = progress.written
     if state_writer is not None:
         state_writer(progress, force=True)

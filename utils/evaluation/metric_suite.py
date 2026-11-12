@@ -12,13 +12,12 @@ import torch
 
 
 DEFAULT_METRICS = {
-    "signal": {name: True for name in ("snr", "snri", "si_snr", "si_snri", "sdr", "sdri", "si_sdr", "si_sdri")},
-    "perceptual": {name: True for name in ("pesq", "stoi", "estoi")},
+    "signal": {name: True for name in ("sdr", "sdri", "si_sdr", "si_sdri")},
+    "perceptual": {name: True for name in ("pesq", "estoi")},
     "separation": {name: True for name in ("sir", "sar")},
     "non_intrusive": {name: True for name in ("dnsmos", "nisqa", "srmr")},
 }
 SIGNAL_NAMES = {
-    "snr": "SNR", "snri": "SNRi", "si_snr": "SI-SNR", "si_snri": "SI-SNRi",
     "sdr": "SDR", "sdri": "SDRi", "si_sdr": "SI-SDR", "si_sdri": "SI-SDRi",
 }
 DNSMOS_NAMES = ("OVRL", "SIG", "BAK", "P808_MOS")
@@ -73,7 +72,8 @@ def match_predictions(prediction, targets):
 class MetricSuite:
     """按启用组计算逐目标指标，分开记录计算失败和条件不适用。"""
 
-    def __init__(self, metrics, resource_root, device="cpu", has_targets=True, has_multiple_targets=True):
+    def __init__(self, metrics, resource_root, device="cpu", has_targets=True,
+                 has_multiple_targets=True, *, cpu_threads=None):
         """校验布尔开关、依赖和共享权重，提前构造需要复用的评估模型。"""
         self.metrics = copy.deepcopy(DEFAULT_METRICS)
         if metrics is not None:
@@ -99,10 +99,7 @@ class MetricSuite:
             self.dependencies["torchmetrics"] = _version("torchmetrics")
         if has_targets and any(self.metrics["signal"].values()):
             from torchmetrics.functional.audio.sdr import scale_invariant_signal_distortion_ratio, signal_distortion_ratio
-            from torchmetrics.functional.audio.snr import scale_invariant_signal_noise_ratio, signal_noise_ratio
-
-            self.functions.update(snr=signal_noise_ratio, si_snr=scale_invariant_signal_noise_ratio,
-                                  sdr=signal_distortion_ratio, si_sdr=scale_invariant_signal_distortion_ratio)
+            self.functions.update(sdr=signal_distortion_ratio, si_sdr=scale_invariant_signal_distortion_ratio)
         if has_targets and self.metrics["perceptual"]["pesq"]:
             pesq_module = importlib.import_module("pesq")
             self._pesq_reference_errors = (pesq_module.BufferTooShortError, pesq_module.NoUtterancesError)
@@ -110,11 +107,11 @@ class MetricSuite:
 
             self.functions["pesq"] = perceptual_evaluation_speech_quality
             self.dependencies["pesq"] = _version("pesq")
-        if has_targets and (self.metrics["perceptual"]["stoi"] or self.metrics["perceptual"]["estoi"]):
+        if has_targets and self.metrics["perceptual"]["estoi"]:
             importlib.import_module("pystoi")
             from torchmetrics.functional.audio.stoi import short_time_objective_intelligibility
 
-            self.functions["stoi"] = short_time_objective_intelligibility
+            self.functions["estoi"] = short_time_objective_intelligibility
             self.dependencies["pystoi"] = _version("pystoi")
         if has_multiple_targets and any(self.metrics["separation"].values()):
             from utils.evaluation.bss_metrics import fixed_bss_metrics
@@ -126,7 +123,7 @@ class MetricSuite:
 
             primary = self._resource("dnsmos/sig_bak_ovr.onnx")
             p808 = self._resource("dnsmos/model_v8.onnx")
-            self.dnsmos = LocalDNSMOS(primary, p808, str(self.device))
+            self.dnsmos = LocalDNSMOS(primary, p808, str(self.device), cpu_threads=cpu_threads)
             self.dependencies["onnxruntime"] = _version("onnxruntime-gpu", "onnxruntime")
         if self.metrics["non_intrusive"]["nisqa"]:
             from utils.evaluation.nisqa import LocalNISQA
@@ -157,7 +154,7 @@ class MetricSuite:
             "metrics": self.metrics, "device": str(self.device), "resource_root": str(self.resource_root),
             "resources": self.resources, "dependencies": self.dependencies,
             "dnsmos_providers": self.dnsmos.providers if self.metrics["non_intrusive"]["dnsmos"] else [],
-            "parameters": {"snr_zero_mean": False, "si_snr_zero_mean": True, "si_sdr_zero_mean": True,
+            "parameters": {"si_sdr_zero_mean": True,
                            "bss": {**BSS_PARAMETERS, "backend": "numpy", "dtype": "float64", "compute_permutation": False},
                            "srmr": SRMR_PARAMETERS,
                            "pesq": "8000Hz:nb;16000Hz:wb;higher rates resampled to16000Hz",
@@ -181,20 +178,18 @@ class MetricSuite:
 
     def _signal(self, name, estimate, reference):
         """按固定参数计算一项信号指标，复用 improvement 的基础分数。"""
-        if name == "snr":
-            return self.functions[name](estimate, reference, zero_mean=False)
-        if name == "si_snr":
-            return self.functions[name](estimate, reference)
         if name == "sdr":
             return self.functions[name](estimate, reference, **BSS_PARAMETERS)
         return self.functions[name](estimate, reference, zero_mean=True)
 
-    def _paired(self, name, estimate, reference, mixture_channel_waveform, sample_rate):
-        """计算信号或感知指标，PESQ 高采样率转换仅用于该项计算。"""
+    def _paired(self, name, estimate, reference, mixture_channel_waveform, sample_rate, *, enhanced_scores=None):
+        """在同一目标内复用增强基础分数，PESQ 转采样仅用于该项。"""
         if name in SIGNAL_NAMES:
-            improvement = name in {"snri", "si_snri", "sdri", "si_sdri"}
+            improvement = name.endswith("i")
             base = name[:-1] if improvement else name
-            enhanced = self._signal(base, estimate, reference)
+            enhanced = enhanced_scores.get(base) if enhanced_scores is not None else None
+            if enhanced is None:
+                enhanced = self._signal(base, estimate, reference)
             return enhanced - self._signal(base, mixture_channel_waveform, reference) if improvement else enhanced
         if name == "pesq":
             if sample_rate not in {8000, 16000}:
@@ -206,7 +201,7 @@ class MetricSuite:
                 reference = torch.from_numpy(librosa.resample(reference.cpu().numpy(), orig_sr=sample_rate, target_sr=16000))
                 sample_rate = 16000
             return self.functions["pesq"](estimate, reference, sample_rate, "wb" if sample_rate == 16000 else "nb")
-        return self.functions["stoi"](estimate, reference, sample_rate, extended=name == "estoi")
+        return self.functions["estoi"](estimate, reference, sample_rate, extended=True)
 
     def _reference_pesq_status(self, target, sample_rate):
         """用同一 PESQ 数值实现预检参考资格，预测变化不改变资格集合。"""
@@ -240,6 +235,7 @@ class MetricSuite:
         mixture_channel_waveform = torch.from_numpy(mixture[mixture_channel]).to(self.device)
         records = []
         for target in range(prediction.shape[0]):
+            enhanced_scores = {}
             reference_error = None
             if expected is not None and torch.sum((expected[target] - expected[target].mean()) ** 2).item() <= 1e-8:
                 reference_error = "有效参考为静音或去均值后能量过低"
@@ -248,6 +244,8 @@ class MetricSuite:
                     if not enabled:
                         continue
                     label = SIGNAL_NAMES.get(name, name.upper())
+                    if name == "pesq":
+                        label = "NB-PESQ" if sample_rate == 8000 else "WB-PESQ"
                     if expected is None:
                         records.append(self._record(target, label, status="not_applicable", reason="缺少参考目标"))
                     elif name == "pesq" and not self._reference_pesq_status(expected[target], sample_rate)[0]:
@@ -258,8 +256,14 @@ class MetricSuite:
                     else:
                         try:
                             with torch.inference_mode():
-                                value = self._paired(name, estimate[target], expected[target], mixture_channel_waveform, sample_rate)
-                            records.append(self._record(target, label, value))
+                                value = self._paired(
+                                    name, estimate[target], expected[target], mixture_channel_waveform, sample_rate,
+                                    enhanced_scores=enhanced_scores,
+                                )
+                            record = self._record(target, label, value)
+                            if self.metrics["signal"].get(f"{name}i") and record["status"] == "ok":
+                                enhanced_scores[name] = value
+                            records.append(record)
                         except Exception as error:
                             records.append(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}"))
             for name, enabled in self.metrics["non_intrusive"].items():

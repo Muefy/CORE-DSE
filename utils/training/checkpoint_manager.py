@@ -1,4 +1,4 @@
-"""原子保存三榜权重池与完整 epoch，仅为当前 LOSS-best 添加 best_ 前缀。"""
+"""原子保存三榜、周期权重与完整 epoch，仅为当前 LOSS-best 添加 best_ 前缀。"""
 
 import copy
 import json
@@ -79,15 +79,21 @@ def _weight_path(directory, filename):
 
 
 def _empty_rankings():
-    """建立三个独立榜单及最终 LOSS-best 的空记录。"""
-    return {**{metric: [] for metric in METRICS}, "best": None, "updated_epoch": 0}
+    """建立三个独立榜单、周期权重和最终 LOSS-best 的空记录。"""
+    return {**{metric: [] for metric in METRICS}, "periodic": [], "best": None, "updated_epoch": 0}
+
+
+def _weight_entries(rankings):
+    """遍历共享权重池的全部引用，兼容旧断点没有周期权重的情况。"""
+    for name in (*METRICS, "periodic"):
+        yield from rankings.get(name, [])
 
 
 class CheckpointManager:
-    """管理每项指标前 K 名的共享权重及最新完整训练状态。"""
+    """管理每项指标前 K 名、周期权重及最新完整训练状态。"""
 
-    def __init__(self, experiment_dir, keep_top_k=5, checkpoint_dir=None):
-        """选择普通或阶段检查点目录，保持共享权重池与进度文件接口。"""
+    def __init__(self, experiment_dir, keep_top_k=3, checkpoint_dir=None, *, total_epochs=None):
+        """按总轮次生成周期轮次集合，仅读取断点时可省略总轮次。"""
         self.experiment_dir = Path(experiment_dir).resolve()
         root = self.experiment_dir / "checkpoints"
         selected = Path(checkpoint_dir).expanduser() if checkpoint_dir is not None else root
@@ -102,13 +108,18 @@ class CheckpointManager:
         self.keep_top_k = keep_top_k
         if type(keep_top_k) is not int or keep_top_k < 1:
             raise ValueError("keep_top_k 必须为正整数")
+        if total_epochs is not None and (type(total_epochs) is not int or total_epochs < 1):
+            raise ValueError("total_epochs 必须为正整数")
+        self.periodic_epochs = (
+            {(index * total_epochs + 9) // 10 for index in range(1, 11)} if total_epochs is not None else set()
+        )
         self.progress_path = self.directory / "progress.tar"
         self.rankings_path = self.directory / "rankings.json"
         self.rankings = _empty_rankings()
         self.last_epoch = 0
 
     def _candidate_rankings(self, epoch, scores):
-        """独立更新三榜单，同分时优先保留更早的 epoch。"""
+        """更新三榜与周期权重，同分时优先保留更早的 epoch。"""
         rankings = copy.deepcopy(self.rankings)
         filename = f"model_epoch_{epoch:03d}.tar"
         for metric in METRICS:
@@ -124,11 +135,13 @@ class CheckpointManager:
                 item["score"] if metric == "loss" else -item["score"], item["epoch"]
             ))
             rankings[metric] = entries[:self.keep_top_k]
+        periodic = rankings.setdefault("periodic", [])
+        if epoch in self.periodic_epochs:
+            periodic.append({"epoch": epoch, "file": filename})
         best_epoch = rankings["loss"][0]["epoch"] if rankings["loss"] else None
-        for metric in METRICS:
-            for item in rankings[metric]:
-                prefix = "best_" if item["epoch"] == best_epoch else ""
-                item["file"] = f"{prefix}model_epoch_{item['epoch']:03d}.tar"
+        for item in _weight_entries(rankings):
+            prefix = "best_" if item["epoch"] == best_epoch else ""
+            item["file"] = f"{prefix}model_epoch_{item['epoch']:03d}.tar"
         rankings["best"] = (
             {"metric": "loss", **rankings["loss"][0]} if rankings["loss"] else None
         )
@@ -136,20 +149,19 @@ class CheckpointManager:
         return rankings
 
     def _referenced_files(self, rankings):
-        """获得三榜单共同引用的安全文件名集合。"""
+        """获得各榜单和周期清单共同引用的安全文件名集合。"""
         references = set()
-        for metric in METRICS:
-            for item in rankings.get(metric, []):
-                filename = item["file"]
-                path = _weight_path(self.directory, filename)
-                match = WEIGHT_PATTERN.fullmatch(filename)
-                if int(match.group(1)) != int(item["epoch"]):
-                    raise ValueError(f"排名文件名与 epoch 不一致：{path}")
-                references.add(filename)
+        for item in _weight_entries(rankings):
+            filename = item["file"]
+            path = _weight_path(self.directory, filename)
+            match = WEIGHT_PATTERN.fullmatch(filename)
+            if int(match.group(1)) != int(item["epoch"]):
+                raise ValueError(f"权重文件名与 epoch 不一致：{path}")
+            references.add(filename)
         return references
 
     def _prune_weights(self, rankings):
-        """仅移除当前权重池内未被已确认榜单引用的标准权重。"""
+        """仅移除当前权重池中已确认清单之外的标准权重。"""
         references = self._referenced_files(rankings)
         for candidate in self.directory.iterdir():
             if WEIGHT_PATTERN.fullmatch(candidate.name) and candidate.name not in references:
@@ -177,8 +189,7 @@ class CheckpointManager:
             raise ValueError(f"保存 epoch 必须晚于已确认进度 {self.last_epoch}：{epoch}")
         rankings = self._candidate_rankings(epoch, scores)
         metadata = copy.deepcopy(metadata or {})
-        previous_files = {item["epoch"]: item["file"]
-                          for metric in METRICS for item in self.rankings[metric]}
+        previous_files = {item["epoch"]: item["file"] for item in _weight_entries(self.rankings)}
         for filename in sorted(self._referenced_files(rankings)):
             selected_epoch = int(WEIGHT_PATTERN.fullmatch(filename).group(1))
             destination = _weight_path(self.directory, filename)
@@ -189,7 +200,7 @@ class CheckpointManager:
             elif previous_files.get(selected_epoch) != filename:
                 source_name = previous_files.get(selected_epoch)
                 if source_name is None:
-                    raise ValueError(f"新排名引用了未提交的旧 epoch：{selected_epoch}")
+                    raise ValueError(f"新清单引用了未提交的旧 epoch：{selected_epoch}")
                 _atomic_copy_weight(_weight_path(self.directory, source_name), destination)
         progress = {
             **training_state,
@@ -220,7 +231,7 @@ class CheckpointManager:
         for filename in self._referenced_files(rankings):
             path = _weight_path(self.directory, filename)
             if not path.is_file():
-                raise FileNotFoundError(f"完整进度引用的排名权重缺失：{path}")
+                raise FileNotFoundError(f"完整进度引用的权重缺失：{path}")
             checkpoint = torch.load(path, map_location="cpu", weights_only=False)
             if checkpoint.get("epoch") != int(WEIGHT_PATTERN.fullmatch(filename).group(1)):
                 raise ValueError(f"权重载荷与文件名 epoch 不一致：{path}")

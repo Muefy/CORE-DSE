@@ -17,6 +17,7 @@ import torch.multiprocessing as mp
 from utils.training.random_seed import seed_everything
 from utils.data.metadata_cache import prepared_training_metadata
 from utils.training.startup_logger import startup_phase, startup_rank, startup_session, startup_span
+from utils.training.validation_progress import run_with_validation_progress
 from utils.training.automatic_evaluation import (
     MANAGED_ENV, automatic_evaluation_enabled, load_completed_training,
     process_identity_alive, run_automatic_evaluation, stop_owned_processes, validate_completed_resume,
@@ -63,7 +64,9 @@ def training_process(rank, config, world_size, port):
 
 def _spawn_training(worker, config, world_size):
     """监督实际训练子进程，取消时清理已确认身份的整个训练树。"""
-    context = mp.spawn(worker, args=(config, world_size, _free_port() if world_size > 1 else None),
+    slots = mp.get_context("spawn").Array("d", 4 * world_size) if world_size > 1 else None
+    context = mp.spawn(run_with_validation_progress,
+                       args=(worker, config, world_size, _free_port() if world_size > 1 else None, slots),
                        nprocs=world_size, join=False)
     known = {}
     try:

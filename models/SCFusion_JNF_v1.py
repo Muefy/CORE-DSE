@@ -923,97 +923,41 @@ class SCFusionJNFComplexityProfiler:
         }
 
     def print_report(self) -> dict[str, int | float]:
-        """按照 v1 的三段式格式打印复杂度报告。"""
-        stats = self.profile()
-        print("================ SoundCompass Frontend MACs ==================")
-        print(
-            "Main Up Conv.:       "
-            f"{stats['main_up_conv_macs'] / 1e9:.3f} GMACs "
-            f"({stats['main_up_conv_macs_ratio'] * 100:.1f}%)"
-        )
-        if self.model.spatial_feature_mode == "spin":
-            print(
-                "SPIN Outer Product:  "
-                f"{stats['spin_outer_product_macs'] / 1e9:.3f} GMACs "
-                f"({stats['spin_outer_product_macs_ratio'] * 100:.1f}%)"
-            )
-        elif self.model.spatial_feature_mode == "ipd":
-            print("IPD Feature:         0.000 GMACs (v1 统计边界)")
+        """打印各模块的复杂度表并返回原始统计。"""
+        if __package__:
+            from .complexity_report import print_complexity_table
         else:
-            print("Spatial Feature:      0.000 GMACs (removed)")
-        print(
-            "BandSplit + DOA:    "
-            f"{stats['band_split_macs'] / 1e9:.3f} GMACs "
-            f"({stats['band_split_macs_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "Global Fusion + DOA:"
-            f" {stats['global_fusion_macs'] / 1e9:.3f} GMACs "
-            f"({stats['global_fusion_macs_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "DOA Only:            "
-            f"{stats['doa_only_macs'] / 1e9:.3f} GMACs "
-            f"({stats['doa_only_macs_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "Main Fusion:        "
-            f"{stats['main_fusion_macs'] / 1e9:.3f} GMACs "
-            f"({stats['main_fusion_macs_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "FE Input Proj.:      "
-            f"{stats['fe_projection_macs'] / 1e9:.3f} GMACs "
-            f"({stats['fe_projection_macs_ratio'] * 100:.1f}%)"
-        )
-        print(f"Frontend:            {stats['frontend_macs'] / 1e9:.3f} GMACs")
-        print("===============================================================\n")
+            from complexity_report import print_complexity_table
 
-        print("=============== SoundCompass Frontend Params =================")
-        print(
-            "Main Up Conv.:       "
-            f"{stats['main_up_conv_params'] / 1e6:.3f} M "
-            f"({stats['main_up_conv_params_ratio'] * 100:.1f}%)"
+        stats = self.profile()
+        spatial_rows = ()
+        if self.model.spatial_feature_mode == "spin":
+            spatial_rows = (("SPIN Outer Product", "spin_outer_product"),)
+        elif self.model.spatial_feature_mode == "ipd":
+            spatial_rows = (("IPD Feature (excluded)", "ipd"),)
+        print_complexity_table(
+            "Frontend Breakdown",
+            stats,
+            (
+                ("Main Up Conv.", "main_up_conv"),
+                *spatial_rows,
+                ("BandSplit + DOA", "band_split"),
+                ("Global Fusion + DOA", "global_fusion"),
+                ("DOA Only", "doa_only"),
+                ("Main Fusion", "main_fusion"),
+                ("FE Input Projection", "fe_projection"),
+                ("Frontend", "frontend"),
+            ),
+            total_key="frontend",
         )
-        print(
-            "BandSplit + DOA:    "
-            f"{stats['band_split_params'] / 1e6:.3f} M "
-            f"({stats['band_split_params_ratio'] * 100:.1f}%)"
+        print_complexity_table(
+            "Total Complexity (ptflops)",
+            stats,
+            (("Frontend", "frontend"), ("FE", "fe"), ("Total", "total")),
+            total_key="total",
         )
-        print(
-            "Global Fusion + DOA:"
-            f" {stats['global_fusion_params'] / 1e6:.3f} M "
-            f"({stats['global_fusion_params_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "DOA Only:            "
-            f"{stats['doa_only_params'] / 1e6:.3f} M "
-            f"({stats['doa_only_params_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "FE Input Proj.:     "
-            f"{stats['fe_projection_params'] / 1e6:.3f} M "
-            f"({stats['fe_projection_params_ratio'] * 100:.1f}%)"
-        )
-        print(f"Frontend:            {stats['frontend_params'] / 1e6:.3f} M")
-        print("===============================================================\n")
-
-        print("================ Total Complexity (ptflops) ==================")
-        print(
-            "Frontend MACs:      "
-            f"{stats['frontend_macs'] / 1e9:.3f} GMACs "
-            f"({stats['frontend_macs_ratio'] * 100:.1f}%)"
-        )
-        print(f"FE MACs:      {stats['fe_macs'] / 1e9:.3f} GMACs")
-        print(f"Total MACs:         {stats['total_macs'] / 1e9:.3f} GMACs")
-        print(
-            "Frontend Params:    "
-            f"{stats['frontend_params'] / 1e6:.3f} M "
-            f"({stats['frontend_params_ratio'] * 100:.1f}%)"
-        )
-        print(f"FE Params:    {stats['fe_params'] / 1e6:.3f} M")
-        print(f"Total Params:       {stats['total_params'] / 1e6:.3f} M")
-        print("===============================================================\n")
+        if not spatial_rows:
+            print("Spatial feature is disabled.")
         return stats
 
 

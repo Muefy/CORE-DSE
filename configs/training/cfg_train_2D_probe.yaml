@@ -67,7 +67,7 @@ trainer:
   validation_batch_size: 4  # 每个进程的 validation batch size
   samples_per_epoch: 10000  # 每个 epoch 抽取的 mixture 数，默认 10 轮覆盖训练集
   clip_grad_norm: 3.0  # 梯度范数裁剪上限
-  keep_top_k: 5  # 各验证榜单保留数量，固定为 5
+  keep_top_k: 3  # 各验证榜单保留前 3 名
 
 optimizer:
   type: Adam  # 优化器：Adam 或 AdamW
@@ -92,7 +92,7 @@ runtime:
   deterministic: false  # 是否严格使用确定性算子
   resume_path: null  # 完整续训实验目录；不续训时为 null
   init_checkpoint: null  # 新实验初始化权重，与 resume_path 互斥
-  log_interval: 20  # 进度显示的 micro-batch step 间隔
+  log_interval: 5  # 训练和验证进度刷新的 step 间隔
   tensorboard: true  # 是否保存 TensorBoard 曲线
   auto_evaluate: true  # 完成训练后自动运行冻结的推理评估入口
 

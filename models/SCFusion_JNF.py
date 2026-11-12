@@ -710,72 +710,32 @@ class SCFusionJNFComplexityProfiler:
         }
 
     def print_report(self) -> dict[str, int | float]:
-        """按照 v1 的三段式格式打印复杂度报告。"""
+        """打印各模块的复杂度表并返回原始统计。"""
+        if __package__:
+            from .complexity_report import print_complexity_table
+        else:
+            from complexity_report import print_complexity_table
+
         stats = self.profile()
-        print("================ SoundCompass Frontend MACs ==================")
-        print(
-            "Main Up Conv.:       "
-            f"{stats['main_up_conv_macs'] / 1e9:.3f} GMACs "
-            f"({stats['main_up_conv_macs_ratio'] * 100:.1f}%)"
+        print_complexity_table(
+            "Frontend Breakdown",
+            stats,
+            (
+                ("Main Up Conv.", "main_up_conv"),
+                ("SPIN Outer Product", "spin_outer_product"),
+                ("BandSplit + DOA", "band_split"),
+                ("Main Fusion", "main_fusion"),
+                ("FE Input Projection", "fe_projection"),
+                ("Frontend", "frontend"),
+            ),
+            total_key="frontend",
         )
-        print(
-            "SPIN Outer Product:  "
-            f"{stats['spin_outer_product_macs'] / 1e9:.3f} GMACs "
-            f"({stats['spin_outer_product_macs_ratio'] * 100:.1f}%)"
+        print_complexity_table(
+            "Total Complexity (ptflops)",
+            stats,
+            (("Frontend", "frontend"), ("FE", "fe"), ("Total", "total")),
+            total_key="total",
         )
-        print(
-            "BandSplit + DOA:    "
-            f"{stats['band_split_macs'] / 1e9:.3f} GMACs "
-            f"({stats['band_split_macs_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "Main Fusion:        "
-            f"{stats['main_fusion_macs'] / 1e9:.3f} GMACs "
-            f"({stats['main_fusion_macs_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "FE Input Proj.:      "
-            f"{stats['fe_projection_macs'] / 1e9:.3f} GMACs "
-            f"({stats['fe_projection_macs_ratio'] * 100:.1f}%)"
-        )
-        print(f"Frontend:            {stats['frontend_macs'] / 1e9:.3f} GMACs")
-        print("===============================================================\n")
-
-        print("=============== SoundCompass Frontend Params =================")
-        print(
-            "Main Up Conv.:       "
-            f"{stats['main_up_conv_params'] / 1e6:.3f} M "
-            f"({stats['main_up_conv_params_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "BandSplit + DOA:    "
-            f"{stats['band_split_params'] / 1e6:.3f} M "
-            f"({stats['band_split_params_ratio'] * 100:.1f}%)"
-        )
-        print(
-            "FE Input Proj.:     "
-            f"{stats['fe_projection_params'] / 1e6:.3f} M "
-            f"({stats['fe_projection_params_ratio'] * 100:.1f}%)"
-        )
-        print(f"Frontend:            {stats['frontend_params'] / 1e6:.3f} M")
-        print("===============================================================\n")
-
-        print("================ Total Complexity (ptflops) ==================")
-        print(
-            "Frontend MACs:      "
-            f"{stats['frontend_macs'] / 1e9:.3f} GMACs "
-            f"({stats['frontend_macs_ratio'] * 100:.1f}%)"
-        )
-        print(f"FE MACs:      {stats['fe_macs'] / 1e9:.3f} GMACs")
-        print(f"Total MACs:         {stats['total_macs'] / 1e9:.3f} GMACs")
-        print(
-            "Frontend Params:    "
-            f"{stats['frontend_params'] / 1e6:.3f} M "
-            f"({stats['frontend_params_ratio'] * 100:.1f}%)"
-        )
-        print(f"FE Params:    {stats['fe_params'] / 1e6:.3f} M")
-        print(f"Total Params:       {stats['total_params'] / 1e6:.3f} M")
-        print("===============================================================\n")
         return stats
 
 

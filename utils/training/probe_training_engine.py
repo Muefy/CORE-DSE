@@ -14,6 +14,7 @@ from utils.training.random_seed import capture_random_state, restore_random_stat
 from utils.training.training_engine import _dataset_identity
 from utils.training.startup_logger import first_batch_event
 from utils.training.training_logger import TrainingLogger
+from utils.training.validation_progress import ValidationProgress
 
 
 def probe_head_module(probe, kind, head):
@@ -71,9 +72,8 @@ class ProbeTrainingEngine:
                 valid_loader.dataset.load_state_dict(restored["valid_dataset"])
                 self.sampler.load_state_dict(restored["sampler"])
         self.logger = TrainingLogger(self.directory, rank=rank, tensorboard=self.runtime["tensorboard"],
-                                     log_interval=self.runtime["log_interval"],
                                      resume_epoch=self.start_epoch - 1 if self.start_epoch > 1 else None,
-                                     log_dir=self.directory / "logs" / "stage2")
+                                     log_dir=self.directory / "logs" / "stage2", stage="stage2")
         if self.start_epoch > 1:
             self.logger.restore_history(self.history)
         self.logger.log(f"stage2 heads={self.names} base=eval/no_grad，逐 head 独立优化，损失求和")
@@ -113,7 +113,30 @@ class ProbeTrainingEngine:
         norms, lrs = {name: 0.0 for name in self.names}, {}
         for optimizer in self.optimizers.values():
             optimizer.zero_grad(set_to_none=True)
+        clipped_updates, completed_updates = 0, 0
+        first_head = self.names[0]
+        scheduler = self.schedulers[first_head]
+        total_steps = len(self.train_loader)
         started = time.perf_counter()
+
+        def show_progress(step):
+            """同步更新一次按一次计数，显示各 head 中最大的裁剪前范数。"""
+            if self.rank != 0:
+                return
+            elapsed = time.perf_counter() - started
+            self.logger.progress(
+                epoch, self.trainer["epochs"], "stage2/train", step, total_steps,
+                loss=sum(totals.values()) / count if count else None,
+                lr=lrs.get(first_head, self.optimizers[first_head].param_groups[0]["lr"]),
+                grad_norm=max(norms.values()) if completed_updates else None,
+                clip_rate=100.0 * clipped_updates / completed_updates if completed_updates else None,
+                updates=scheduler.completed_updates, total_updates=scheduler.total_updates,
+                throughput=count * self.world_size / max(elapsed, 1e-6),
+                memory_mb=torch.cuda.max_memory_allocated(self.device) / 2**20 if self.device.type == "cuda" else 0,
+                elapsed_seconds=elapsed, force=step in (0, total_steps),
+            )
+
+        show_progress(0)
         for step, raw in enumerate(self.train_loader, 1):
             if not self._first_batch_reported:
                 first_batch_event(time.perf_counter() - started, self.rank)
@@ -136,15 +159,11 @@ class ProbeTrainingEngine:
                     self.optimizers[name].zero_grad(set_to_none=True)
                     self.schedulers[name].step_update()
             count += len(batch["sample_id"])
-            if step == 1 or step % self.runtime["log_interval"] == 0 or step == len(self.train_loader):
-                elapsed = time.perf_counter() - started
-                self.logger.progress(epoch, self.trainer["epochs"], "stage2/train", step, len(self.train_loader),
-                                     loss=sum(totals.values()) / count, updates=self.schedulers[self.names[0]].completed_updates,
-                                     lr=lrs.get(self.names[0], self.optimizers[self.names[0]].param_groups[0]["lr"]),
-                                     grad_norm=max(norms.values()),
-                                     throughput=count * self.world_size / max(elapsed, 1e-6),
-                                     memory_mb=torch.cuda.max_memory_allocated(self.device) / 2**20 if self.device.type == "cuda" else 0,
-                                     elapsed_seconds=elapsed, eta_seconds=elapsed * (len(self.train_loader) - step) / step)
+            if update:
+                completed_updates += 1
+                clipped_updates += max(norms.values()) > self.trainer["clip_grad_norm"]
+            if step % self.runtime["log_interval"] == 0 or step == total_steps:
+                show_progress(step)
         merged = gather_objects((totals, count))
         total_count = sum(item[1] for item in merged)
         return {name: {"train_mse": sum(item[0][name] for item in merged) / total_count,
@@ -158,21 +177,24 @@ class ProbeTrainingEngine:
         self.valid_loader.dataset.set_epoch(0)
         records = []
         started = time.perf_counter()
-        for step, raw in enumerate(self.valid_loader, 1):
-            batch = to_device(raw, self.device)
-            losses, _ = self._objective(batch, self.task, synchronize=False)
-            for index, sample_id in enumerate(batch["sample_id"]):
-                records.append({"sample_id": sample_id, **{name: float(losses[name][index]) for name in self.names}})
-            if step == 1 or step % self.runtime["log_interval"] == 0 or step == len(self.valid_loader):
-                elapsed = time.perf_counter() - started
-                self.logger.progress(epoch, self.trainer["epochs"], "stage2/valid", step, len(self.valid_loader),
-                                     loss=sum(sum(row[name] for name in self.names) for row in records) / len(records),
-                                     elapsed_seconds=elapsed, eta_seconds=elapsed * (len(self.valid_loader) - step) / step)
-        records = [row for part in gather_objects(records) for row in part]
-        if len(records) != len(self.valid_loader.dataset) or len({row["sample_id"] for row in records}) != len(records):
-            raise ValueError("Probe 验证出现重复或遗漏")
-        records.sort(key=lambda row: row["sample_id"])
-        return {name: sum(row[name] for row in records) / len(records) for name in self.names}, len(records)
+        total = len(self.valid_loader.dataset)
+        batches = iter(self.valid_loader)
+        with ValidationProgress(self.logger, epoch, self.trainer["epochs"], "stage2/valid", total,
+                                self.rank, self.runtime["log_interval"], started) as progress:
+            for raw in batches:
+                batch = to_device(raw, self.device)
+                losses, _ = self._objective(batch, self.task, synchronize=False)
+                rows = [{"sample_id": sample_id, **{name: float(losses[name][index]) for name in self.names}}
+                        for index, sample_id in enumerate(batch["sample_id"])]
+                records.extend(rows)
+                progress.report(len(rows), sum(sum(row[name] for name in self.names) for row in rows))
+            records = [row for part in gather_objects(records) for row in part]
+            if len(records) != total or len({row["sample_id"] for row in records}) != len(records):
+                raise ValueError("Probe 验证出现重复或遗漏")
+            records.sort(key=lambda row: row["sample_id"])
+            scores = {name: sum(row[name] for row in records) / len(records) for name in self.names}
+            progress.finish(len(records), sum(scores.values()) * len(records))
+        return scores, len(records)
 
     def _rank_state(self):
         """保存 rank 随机流、Dataset、Sampler 和读取器状态。"""
@@ -185,23 +207,29 @@ class ProbeTrainingEngine:
         try:
             for epoch in range(self.start_epoch, self.trainer["epochs"] + 1):
                 started = time.perf_counter()
+                self.logger.start_epoch(self.history, started)
                 heads, count = self._train_epoch(epoch)
+                validation_started = time.perf_counter()
                 scores, valid_count = self._validate_epoch(epoch)
+                validation_seconds = time.perf_counter() - validation_started
                 for name in self.names:
                     self.schedulers[name].step_epoch(scores[name])
                     heads[name].update(valid_mse=scores[name], updates=self.schedulers[name].completed_updates)
                 record = {"epoch": epoch, "train_loss": sum(item["train_mse"] for item in heads.values()),
                           "valid_loss": sum(scores.values()), "heads": heads, "train_samples": count,
-                          "validation_samples": valid_count, "epoch_seconds": time.perf_counter() - started}
+                          "validation_samples": valid_count, "train_seconds": validation_started - started,
+                          "validation_seconds": validation_seconds, "epoch_seconds": time.perf_counter() - started}
                 self.history.append(record)
                 states = gather_objects(self._rank_state())
                 state = {"optimizers": {name: value.state_dict() for name, value in self.optimizers.items()},
                          "schedulers": {name: value.state_dict() for name, value in self.schedulers.items()},
                          "history": self.history, "rank_states": states, "world_size": self.world_size,
                          "identity": self.identity, "execution_device": capture_execution_device(self.config, self.device.type == "cuda")}
+                save_started = time.perf_counter()
                 rankings = rank_zero_call(lambda: self.checkpoints.save_epoch(
                     epoch, self.base_artifact, self.task.probe_model.state_dict(), state, scores,
                     {name: probe_head_module(self.task.probe_model, self.task.kind, name).state_dict() for name in self.names}, self.metadata))
+                self.logger.record_checkpoint_time(time.perf_counter() - save_started)
                 self.logger.epoch(record, rankings)
         finally:
             self.logger.close()

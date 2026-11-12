@@ -1,4 +1,4 @@
-"""统一保存完整训练记录，并按类别和优先级展示 TensorBoard 主要标量。"""
+"""统一展示训练进度、保存完整历史，并按类别和优先级记录 TensorBoard 标量。"""
 
 import csv
 import json
@@ -7,7 +7,12 @@ import math
 import os
 import time
 import uuid
+from collections import deque
+from datetime import datetime
 from pathlib import Path
+from statistics import median
+
+from utils.progress_display import ProgressDisplay, completion_time, duration_hms, phase_fields
 
 from utils.training.atomic_io import replace_file
 
@@ -118,24 +123,72 @@ def _tensorboard_layout_version(experiment_dir):
     return version
 
 
+def _median_seconds(records, key):
+    """从最近五轮已确认的耗时中取中位数。"""
+    durations = [row[key] for row in records[-5:] if row.get(key) is not None]
+    return median(durations) if durations else None
+
+
+def _metric_text(value, decimals, unit=""):
+    """用固定精度显示逐轮指标，保留缺失值占位。"""
+    return f"{value:.{decimals}f}{unit}" if value is not None else "--"
+
+
+def _console_epoch_summary(record, rankings):
+    """返回一轮简洁摘要及本轮刷新的榜首指标。"""
+    epoch = record["epoch"]
+    probe = "heads" in record
+    parts = [f"第 {epoch} 轮完成", f"耗时 {_metric_text(record.get('epoch_seconds'), 1, ' s')}"]
+    metrics = [
+        ("train_loss", "训练 MSE 合计" if probe else "训练 loss", 4, ""),
+        ("valid_loss", "验证 MSE 合计" if probe else "验证 loss", 4, ""),
+        ("pesq", "PESQ", 3, ""),
+        ("si_sdr", "SI-SDR", 2, " dB"),
+    ]
+    parts.extend(f"{label} {_metric_text(record[key], decimals, unit)}"
+                 for key, label, decimals, unit in metrics if key in record)
+    lines = ["  ".join(parts)]
+    if rankings is not None:
+        if "heads" in rankings:
+            best = [(f"{name} MSE", item, "mse", 4, "") for name, item in rankings["heads"].items()]
+        else:
+            best = []
+            for key, label, decimals, unit in (("loss", "验证 loss", 4, ""), *metrics[2:]):
+                entries = rankings[key]
+                best.append((label, entries[0] if entries else None, "score", decimals, unit))
+        refreshed = [
+            f"{label} {_metric_text(item[key], decimals, unit)}"
+            for label, item, key, decimals, unit in best
+            if item is not None and item["epoch"] == epoch
+        ]
+        if refreshed:
+            lines.append("指标刷新  " + "  ".join(refreshed))
+    lines.append("─" * 32)
+    return "\n".join(lines)
+
+
 class TrainingLogger:
     """仅在主进程显示进度并保存同源日志和逐轮指标。"""
 
     def __init__(
-        self, experiment_dir, rank=0, tensorboard=False, log_interval=20, resume_epoch=None, log_dir=None
+        self, experiment_dir, rank=0, tensorboard=False, log_interval=5, resume_epoch=None,
+        log_dir=None, stage=None
     ):
         """建立主进程日志和逐轮监督目标统计的写出状态。"""
         self.rank = int(rank)
         self.log_interval = max(1, int(log_interval))
         self.tensorboard_layout_version = _TENSORBOARD_LAYOUT_VERSION
+        self.stage = stage
         self.writer = None
-        self.live = None
-        self.console = None
+        self.display = None
         self.logger = None
         self.history = []
         self.history_fields = []
-        self.phase_key = None
-        self.phase_started = None
+        self.epoch_started = None
+        self.confirmed_seconds = 0.0
+        self.epoch_estimate = None
+        self.validation_estimate = None
+        self.checkpoint_times = deque(maxlen=5)
         self.closed = False
         if self.rank != 0:
             return
@@ -155,16 +208,7 @@ class TrainingLogger:
                 reader = csv.DictReader(stream)
                 self.history_fields = list(reader.fieldnames or [])
                 self.history = list(reader)
-        try:
-            from rich.console import Console
-            from rich.live import Live
-
-            self.console = Console(stderr=True)
-            if self.console.is_terminal:
-                self.live = Live(console=self.console, auto_refresh=False, transient=True)
-                self.live.start(refresh=False)
-        except ImportError:
-            self.console = None
+        self.display = ProgressDisplay()
         if tensorboard:
             from torch.utils.tensorboard import SummaryWriter
 
@@ -182,40 +226,69 @@ class TrainingLogger:
         text = str(message)
         severity = getattr(logging, str(level).upper(), logging.INFO)
         self.logger.log(severity, text)
-        if self.console is not None:
-            self.console.print(text, markup=False, highlight=False)
-        else:
-            print(text, flush=True)
+        self.display.message(text)
 
-    def progress(self, epoch, epochs, phase, completed, total, **stats):
-        """显示当前阶段进度、优化状态、吞吐和预计剩余时间。"""
+    def start_epoch(self, history, started):
+        """从断点确认的轮次接续累计时间，并更新剩余时间估算。"""
         if self.rank != 0 or self.closed:
             return
-        key = (int(epoch), str(phase))
-        if key != self.phase_key:
-            self.phase_key = key
-            self.phase_started = time.monotonic()
-        elapsed = float(stats.pop("elapsed_seconds", time.monotonic() - self.phase_started))
-        eta = stats.pop("eta_seconds", elapsed * max(0, total - completed) / completed if completed else None)
-        stats = _plain_value(stats)
-        values = {
-            "进度": f"{completed}/{total}",
-            "耗时(s)": round(elapsed, 1),
-            "剩余(s)": round(eta, 1) if eta is not None else "--",
-            **stats,
-        }
-        if self.live is not None:
-            from rich.table import Table
+        self.epoch_started = started
+        self.confirmed_seconds = sum(row.get("epoch_seconds", 0.0) for row in history)
+        self.epoch_estimate = _median_seconds(history, "epoch_seconds")
+        self.validation_estimate = _median_seconds(history, "validation_seconds")
 
-            table = Table(title=f"Epoch {epoch}/{epochs} · {phase}", expand=True)
-            table.add_column("项目")
-            table.add_column("数值")
-            for name, value in values.items():
-                table.add_row(str(name), _format_value(value))
-            self.live.update(table, refresh=True)
-        elif completed in (0, 1, total) or completed % self.log_interval == 0:
-            detail = " | ".join(f"{name}={_format_value(value)}" for name, value in values.items())
-            self.log(f"epoch={epoch}/{epochs} {phase} | {detail}")
+    def record_checkpoint_time(self, seconds):
+        """保留近期断点保存耗时，用于估算最后一轮结束时间。"""
+        if self.rank == 0 and not self.closed:
+            self.checkpoint_times.append(seconds)
+
+    def progress(self, epoch, epochs, phase, completed, total, **stats):
+        """显示当前环节进度、训练计时及优化状态。"""
+        if self.rank != 0 or self.closed:
+            return
+        elapsed = stats.pop("elapsed_seconds", 0.0)
+        eta = stats.pop("eta_seconds", None)
+        if eta is None and completed:
+            eta = elapsed * max(0, total - completed) / completed
+        epoch_elapsed = max(0.0, time.perf_counter() - self.epoch_started) if self.epoch_started is not None else elapsed
+        training = phase.endswith("train")
+        remaining = None
+        if eta is not None and self.epoch_estimate is not None:
+            current = eta
+            if training:
+                validation = self.validation_estimate
+                if validation is None:
+                    validation = max(0.0, self.epoch_estimate - epoch_elapsed - eta)
+                current += validation
+            pending_epochs = epochs - epoch
+            checkpoint = median(self.checkpoint_times) if self.checkpoint_times else 0.0
+            remaining = current + pending_epochs * self.epoch_estimate + (pending_epochs + 1) * checkpoint
+        now = datetime.now()
+        fields = phase_fields(completed, total, elapsed, now=now, eta_seconds=eta, epoch_time=True)
+        fields.update({
+            "累计训练耗时(时:分:秒)": duration_hms(self.confirmed_seconds + epoch_elapsed),
+            "预计剩余时间(时:分:秒)": duration_hms(remaining) if remaining is not None else "估算中",
+            "预计完成时间": completion_time(now, remaining),
+        })
+        for key, label in (("loss", "loss"), ("lr", "学习率"),
+                           ("grad_norm", "裁剪前梯度范数")):
+            if key in stats:
+                fields[label] = stats[key]
+        if "clip_rate" in stats:
+            rate = stats["clip_rate"]
+            fields["本轮裁剪触发率(%)"] = f"{rate:.1f}" if rate is not None else "--"
+        if "updates" in stats:
+            total_updates = stats.get("total_updates")
+            fields["更新进度"] = f"{stats['updates']}/{total_updates}" if total_updates is not None else stats["updates"]
+        if "throughput" in stats:
+            fields["训练速度(samples/s)"] = stats["throughput"]
+        if "memory_mb" in stats:
+            fields["峰值显存(MiB)"] = stats["memory_mb"]
+        title = f"第 {epoch}/{epochs} 轮 · {'训练' if training else '验证'}"
+        stage = {"stage1": "底座", "stage2": "探针"}.get(self.stage)
+        if stage is not None:
+            title = f"{stage} · {title}"
+        self.display.show(title, fields, force=stats.get("force", False) or completed in (0, total))
 
     def _write_history(self):
         """原子重写小型逐轮指标表，支持续训时增加字段。"""
@@ -320,15 +393,17 @@ class TrainingLogger:
                 for metric in ("loss", "pesq", "si_sdr"):
                     entries = rankings[metric]
                     summary.append(f"{metric}-best=epoch{entries[0]['epoch']}" if entries else f"{metric}-best=无")
-        self.log(" | ".join(summary))
+        self.logger.info(" | ".join(summary))
+        self.display.close()
+        self.display.message(_console_epoch_summary(record, rankings))
         self._write_tensorboard(record)
 
     def close(self):
         """释放动态终端、TensorBoard 及文件日志句柄。"""
         if self.closed:
             return
-        if self.live is not None:
-            self.live.stop()
+        if self.display is not None:
+            self.display.close()
         if self.writer is not None:
             self.writer.close()
         if self.logger is not None:
