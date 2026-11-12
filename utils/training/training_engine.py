@@ -85,7 +85,10 @@ class TrainingEngine:
         if not resume:
             rank_zero_call(lambda: report_queue_experiment(self.experiment_dir))
         checkpoint_dir = self.experiment_dir / "checkpoints" / stage if stage else None
-        self.checkpoints = CheckpointManager(self.experiment_dir, keep_top_k=self.trainer["keep_top_k"], checkpoint_dir=checkpoint_dir)
+        self.checkpoints = CheckpointManager(
+            self.experiment_dir, keep_top_k=self.trainer["keep_top_k"], checkpoint_dir=checkpoint_dir,
+            total_epochs=self.trainer["epochs"],
+        )
         if stage is not None:
             resume = self.checkpoints.progress_path.is_file()
         self.history, self.start_epoch = [], 1

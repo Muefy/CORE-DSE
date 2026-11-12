@@ -15,7 +15,7 @@ import numpy as np
 class LocalDNSMOS:
     """复用两个本地 ONNX session，返回原始分数及非个性化校准后的分数。"""
 
-    def __init__(self, primary_model, p808_model, device="cpu"):
+    def __init__(self, primary_model, p808_model, device="cpu", *, cpu_threads=None):
         """校验显式模型文件和运行设备，不下载模型，也不隐式改用其他设备。"""
         import onnxruntime as ort
         import torch
@@ -31,8 +31,16 @@ class LocalDNSMOS:
         if provider not in ort.get_available_providers():
             raise RuntimeError(f"ONNX Runtime 不支持所选评估设备：{provider}")
         providers = [(provider, {"device_id": target.index or 0})] if target.type == "cuda" else [provider]
-        self.primary = ort.InferenceSession(str(paths[0]), providers=providers)
-        self.p808 = ort.InferenceSession(str(paths[1]), providers=providers)
+        options = None
+        if cpu_threads is not None:
+            if type(cpu_threads) is not int or cpu_threads < 1:
+                raise ValueError("DNSMOS cpu_threads 必须为正整数")
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = cpu_threads
+            options.inter_op_num_threads = cpu_threads
+            options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        self.primary = ort.InferenceSession(str(paths[0]), sess_options=options, providers=providers)
+        self.p808 = ort.InferenceSession(str(paths[1]), sess_options=options, providers=providers)
         if any(provider not in session.get_providers() for session in (self.primary, self.p808)):
             raise RuntimeError(f"ONNX Runtime 未能初始化所选评估设备：{provider}")
         self.device = str(target)

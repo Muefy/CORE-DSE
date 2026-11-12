@@ -73,7 +73,8 @@ def match_predictions(prediction, targets):
 class MetricSuite:
     """按启用组计算逐目标指标，分开记录计算失败和条件不适用。"""
 
-    def __init__(self, metrics, resource_root, device="cpu", has_targets=True, has_multiple_targets=True):
+    def __init__(self, metrics, resource_root, device="cpu", has_targets=True,
+                 has_multiple_targets=True, *, cpu_threads=None):
         """校验布尔开关、依赖和共享权重，提前构造需要复用的评估模型。"""
         self.metrics = copy.deepcopy(DEFAULT_METRICS)
         if metrics is not None:
@@ -126,7 +127,7 @@ class MetricSuite:
 
             primary = self._resource("dnsmos/sig_bak_ovr.onnx")
             p808 = self._resource("dnsmos/model_v8.onnx")
-            self.dnsmos = LocalDNSMOS(primary, p808, str(self.device))
+            self.dnsmos = LocalDNSMOS(primary, p808, str(self.device), cpu_threads=cpu_threads)
             self.dependencies["onnxruntime"] = _version("onnxruntime-gpu", "onnxruntime")
         if self.metrics["non_intrusive"]["nisqa"]:
             from utils.evaluation.nisqa import LocalNISQA
@@ -189,12 +190,14 @@ class MetricSuite:
             return self.functions[name](estimate, reference, **BSS_PARAMETERS)
         return self.functions[name](estimate, reference, zero_mean=True)
 
-    def _paired(self, name, estimate, reference, mixture_channel_waveform, sample_rate):
-        """计算信号或感知指标，PESQ 高采样率转换仅用于该项计算。"""
+    def _paired(self, name, estimate, reference, mixture_channel_waveform, sample_rate, *, enhanced_scores=None):
+        """在同一目标内复用增强基础分数，PESQ 转采样仅用于该项。"""
         if name in SIGNAL_NAMES:
             improvement = name in {"snri", "si_snri", "sdri", "si_sdri"}
             base = name[:-1] if improvement else name
-            enhanced = self._signal(base, estimate, reference)
+            enhanced = enhanced_scores.get(base) if enhanced_scores is not None else None
+            if enhanced is None:
+                enhanced = self._signal(base, estimate, reference)
             return enhanced - self._signal(base, mixture_channel_waveform, reference) if improvement else enhanced
         if name == "pesq":
             if sample_rate not in {8000, 16000}:
@@ -240,6 +243,7 @@ class MetricSuite:
         mixture_channel_waveform = torch.from_numpy(mixture[mixture_channel]).to(self.device)
         records = []
         for target in range(prediction.shape[0]):
+            enhanced_scores = {}
             reference_error = None
             if expected is not None and torch.sum((expected[target] - expected[target].mean()) ** 2).item() <= 1e-8:
                 reference_error = "有效参考为静音或去均值后能量过低"
@@ -258,8 +262,14 @@ class MetricSuite:
                     else:
                         try:
                             with torch.inference_mode():
-                                value = self._paired(name, estimate[target], expected[target], mixture_channel_waveform, sample_rate)
-                            records.append(self._record(target, label, value))
+                                value = self._paired(
+                                    name, estimate[target], expected[target], mixture_channel_waveform, sample_rate,
+                                    enhanced_scores=enhanced_scores,
+                                )
+                            record = self._record(target, label, value)
+                            if self.metrics["signal"].get(f"{name}i") and record["status"] == "ok":
+                                enhanced_scores[name] = value
+                            records.append(record)
                         except Exception as error:
                             records.append(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}"))
             for name, enabled in self.metrics["non_intrusive"].items():

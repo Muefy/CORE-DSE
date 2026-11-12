@@ -1,0 +1,199 @@
+"""监督本地 CPU 评估进程，按原始样本顺序汇总各分支的指标。"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import psutil
+import torch
+from threadpoolctl import threadpool_limits
+
+from utils.evaluation.evaluation_engine import evaluate_sample, metric_suite_options, write_evaluation
+from utils.evaluation.metric_suite import MetricSuite
+from utils.inference.inference_config import read_json
+from utils.inference.inference_data import annotation_identity
+from utils.inference.inference_launcher import collect_processes, process_identity, terminate_processes
+from utils.inference.inference_output import write_json
+
+
+WORKER_ENV = "CORE_DSE_EVALUATION_WORKER"
+
+
+def _run_worker(directory):
+    """初始化一次指标模型，依次处理主进程发布的分支分片。"""
+    try:
+        torch.set_num_threads(1)
+        torch.set_num_interop_threads(1)
+        suite = MetricSuite(**read_json(directory / "metrics.json"), cpu_threads=1)
+        with threadpool_limits(limits=1):
+            write_json(directory / "ready.json", suite.metadata())
+            sequence = 0
+            while not (directory.parent / "stop").is_file():
+                job_path = directory / f"job_{sequence}.json"
+                if not job_path.is_file():
+                    time.sleep(0.02)
+                    continue
+                job = read_json(job_path)
+                records = []
+                with (directory / f"count_{sequence}").open("ab", buffering=0) as counter:
+                    for sample, predictions in job["items"]:
+                        try:
+                            mapping, metrics = evaluate_sample(job["task"], job["dataset"], sample, predictions, suite)
+                        except Exception as error:
+                            raise RuntimeError(
+                                f"{job['dataset']['name']}/{job['output_name']} sample_id={sample['sample_id']}：{error}"
+                            ) from error
+                        records.append({"sample_id": sample["sample_id"], "target_count": sample["target_count"],
+                                        "mapping": mapping, "metrics": metrics})
+                        counter.write(b"\x01")
+                write_json(directory / f"result_{sequence}.json", records)
+                sequence += 1
+    except Exception as error:
+        write_json(directory / "error.json", {"error": f"{type(error).__name__}: {error}"})
+        raise
+
+
+class EvaluationWorkers:
+    """让固定的 CPU 进程组连续处理各输出分支。"""
+
+    def __init__(self, directory):
+        """记录临时控制目录及本次启动的进程身份。"""
+        self.directory = directory
+        self.log_path = directory / "workers.log"
+        self.processes = []
+        self.known = {}
+        self.sequence = 0
+        self.metadata = None
+
+    def start(self, code_root, count, options):
+        """为每个进程设置单线程计算环境，等待模型加载完成。"""
+        environment = os.environ.copy()
+        environment.update(
+            CUDA_VISIBLE_DEVICES="", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1",
+            OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
+            BLIS_NUM_THREADS="1", VECLIB_MAXIMUM_THREADS="1", NUMEXPR_NUM_THREADS="1",
+        )
+        with self.log_path.open("a", encoding="utf-8") as log:
+            for rank in range(count):
+                folder = self.directory / str(rank)
+                folder.mkdir()
+                write_json(folder / "metrics.json", options)
+                child = subprocess.Popen(
+                    [sys.executable, "-B", "-m", "utils.evaluation.evaluation_workers"],
+                    cwd=code_root, env={**environment, WORKER_ENV: str(folder)},
+                    stdout=log, stderr=subprocess.STDOUT, close_fds=True,
+                )
+                self.processes.append((child, folder))
+                try:
+                    identity = process_identity(psutil.Process(child.pid))
+                    self.known[(identity["pid"], identity["create_time"])] = identity
+                except psutil.NoSuchProcess:
+                    self._check_processes()
+        ready = [folder / "ready.json" for _, folder in self.processes]
+        while not all(path.is_file() for path in ready):
+            self._check_processes()
+            time.sleep(0.05)
+        self._check_processes()
+        self.metadata = read_json(ready[0])
+        if any(read_json(path) != self.metadata for path in ready[1:]):
+            raise RuntimeError("评估进程加载的指标环境或权重不一致")
+
+    def _check_processes(self):
+        """及时报告真实 worker 异常，避免等待永远不会出现的结果。"""
+        for child, folder in self.processes:
+            error_path = folder / "error.json"
+            if error_path.is_file():
+                raise RuntimeError(f"CPU 评估进程 {folder.name} 失败：{read_json(error_path)['error']}")
+            if child.poll() is not None:
+                detail = self.log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+                raise RuntimeError(f"CPU 评估进程 {folder.name} 提前退出，退出码={child.returncode}\n{detail}")
+
+    def evaluate(self, dataset_dir, output_name, task, dataset, samples, indexed, on_progress, on_saving=None):
+        """分发一个输出分支，按输入顺序合并完整结果后统一发布。"""
+        sequence = self.sequence
+        self.sequence += 1
+        shards = []
+        for rank, (_, folder) in enumerate(self.processes):
+            positions = range(rank, len(samples), len(self.processes))
+            counter = folder / f"count_{sequence}"
+            counter.touch()
+            result = folder / f"result_{sequence}.json"
+            shards.append((positions, counter, result))
+            items = [(samples[index], indexed[samples[index]["sample_id"]]) for index in positions]
+            write_json(folder / f"job_{sequence}.json",
+                       {"task": task, "dataset": dataset, "output_name": output_name, "items": items})
+
+        while True:
+            self._check_processes()
+            on_progress(sum(counter.stat().st_size for _, counter, _ in shards))
+            if all(result.is_file() for _, _, result in shards):
+                break
+            time.sleep(0.05)
+        on_progress(len(samples))
+        if on_saving is not None:
+            on_saving()
+
+        ordered = [None] * len(samples)
+        for positions, _, result in shards:
+            records = read_json(result)
+            if len(records) != len(positions):
+                raise RuntimeError(f"CPU 评估分片结果数与任务数不一致：{output_name}")
+            for index, record in zip(positions, records):
+                sample = samples[index]
+                count = record["target_count"]
+                if sample["sample_id"] != record["sample_id"] or (sample["target_count"] not in (None, count)):
+                    raise RuntimeError(f"CPU 评估结果与任务不一致：{output_name}/{sample['sample_id']}")
+                sample["target_count"] = count
+                ordered[index] = record
+
+        mapping = [row for record in ordered for row in record["mapping"]]
+        metrics = [row for record in ordered for row in record["metrics"]]
+        write_evaluation(dataset_dir, output_name, mapping, metrics)
+        return annotation_identity(samples)
+
+    def release_branch(self):
+        """删除已发布分支的临时任务、计数和结果。"""
+        sequence = self.sequence - 1
+        for _, folder in self.processes:
+            for name in (f"job_{sequence}.json", f"count_{sequence}", f"result_{sequence}.json"):
+                (folder / name).unlink(missing_ok=True)
+
+    def close(self):
+        """通知完成任务的进程退出并确认退出码。"""
+        (self.directory / "stop").touch()
+        for child, folder in self.processes:
+            if child.wait(timeout=5) != 0:
+                raise RuntimeError(f"CPU 评估进程 {folder.name} 未正常退出，退出码={child.returncode}")
+
+    def terminate(self):
+        """清理当前评估创建的进程及其后代。"""
+        for identity in list(self.known.values()):
+            collect_processes(identity, self.known)
+        terminate_processes(list(self.known.values()))
+        for child, _ in self.processes:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=5)
+
+
+@contextmanager
+def evaluation_workers(code_root, config, datasets, temporary_root=None):
+    """为本次 CPU 评估复用同一组 worker，结束或取消时回收进程。"""
+    options = metric_suite_options(config, datasets)
+    count = min(config["runtime"]["metric_workers"], max(len(samples) for _, samples in datasets))
+    with tempfile.TemporaryDirectory(prefix="core_dse_evaluation_", dir=temporary_root) as temporary:
+        pool = EvaluationWorkers(Path(temporary))
+        try:
+            pool.start(code_root, count, options)
+            yield pool
+            pool.close()
+        finally:
+            pool.terminate()
+
+
+if __name__ == "__main__":
+    _run_worker(Path(os.environ[WORKER_ENV]))

@@ -110,8 +110,11 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         raise ValueError("checkpoint.file 必须是文件路径字符串或 null")
     runtime = config["runtime"]
     runtime_keys = {"device", "gpu_ids", "cpu_threads", "metric_device", "seed", "deterministic"}
-    if not isinstance(runtime, dict) or set(runtime) != runtime_keys:
-        raise ValueError(f"runtime 必须显式配置 {sorted(runtime_keys)}")
+    if not isinstance(runtime, dict) or runtime_keys - set(runtime) or set(runtime) - runtime_keys - {"metric_workers"}:
+        raise ValueError(f"runtime 必须显式配置 {sorted(runtime_keys)}，并可选配置 metric_workers")
+    metric_workers = runtime.setdefault("metric_workers", 4)
+    if type(metric_workers) is not int or metric_workers < 1:
+        raise ValueError("metric_workers 必须为正整数")
     if runtime["device"] not in {"auto", "cpu", "cuda"} or runtime["metric_device"] not in {"cpu", "cuda"}:
         raise ValueError("runtime.device 或 metric_device 不合法")
     ids = runtime["gpu_ids"]

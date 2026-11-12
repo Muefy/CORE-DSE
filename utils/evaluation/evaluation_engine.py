@@ -57,15 +57,20 @@ def prepare_evaluation(config, datasets, definitions, identities, expected_root)
     return result
 
 
-def create_metric_suite(config, datasets):
-    """只在推理完整发布后初始化实际适用的评估模型和依赖。"""
-    from utils.evaluation.metric_suite import MetricSuite
-
+def metric_suite_options(config, datasets):
+    """根据所有待评估样本选择各进程使用的同一套指标依赖。"""
     has_targets = any(sample["target_paths"] for _, samples in datasets for sample in samples)
     has_multiple = any(len(sample["target_paths"]) > 1 for _, samples in datasets for sample in samples)
-    return MetricSuite(config["metrics"], config["resources"]["root"],
-                       device=config["runtime"]["metric_device"],
-                       has_targets=has_targets, has_multiple_targets=has_multiple)
+    return {"metrics": config["metrics"], "resource_root": config["resources"]["root"],
+            "device": config["runtime"]["metric_device"], "has_targets": has_targets,
+            "has_multiple_targets": has_multiple}
+
+
+def create_metric_suite(config, datasets):
+    """为单进程评估初始化可复用的模型和依赖。"""
+    from utils.evaluation.metric_suite import MetricSuite
+
+    return MetricSuite(**metric_suite_options(config, datasets))
 
 
 def read_prediction_audio(rows, sample):
@@ -76,54 +81,77 @@ def read_prediction_audio(rows, sample):
     return prediction
 
 
-def evaluate_output(dataset_dir, output_name, task, dataset, samples, indexed, suite, on_sample=None):
-    """按当前参考重新配对一个输出分支，只覆盖映射与指标，不修改原始波形。"""
+def evaluate_sample(task, dataset, sample, rows, suite):
+    """评估一条 mixture，保留原始输出槽位并返回当前参考的配对和指标。"""
+    rows = sorted(rows, key=lambda row: row["prediction_index"])
+    count = len(rows)
+    if [row["prediction_index"] for row in rows] != list(range(count)):
+        raise ValueError(f"原始输出槽位不完整：{sample['sample_id']}")
+    if sample["target_count"] is None:
+        sample["target_count"] = count
+    if sample["target_count"] != count:
+        raise ValueError(f"预测与当前目标数量不一致：{sample['sample_id']}")
+    mixture, targets = read_sample(sample, dataset)
+    prediction = read_prediction_audio(rows, sample)
+    permutation = list(range(count))
+    matching = "fixed" if task != "separation" else "unmatched"
+    if task == "separation" and targets is not None:
+        from utils.evaluation.metric_suite import match_predictions
+
+        prediction, permutation = match_predictions(prediction, targets)
+        matching = "si_sdr"
+    directions = sample.get("speaker_doas_deg", [])
+    if directions and len(directions) != count:
+        raise ValueError(f"当前目标方向数量与原始输出不一致：{sample['sample_id']}")
+    mapping, metrics = [], []
+    for target_index, prediction_index in enumerate(permutation):
+        mapping.append({"sample_id": sample["sample_id"], "target_index": target_index,
+                        "prediction_index": prediction_index, "target_count": count,
+                        "target_path": sample["target_paths"][target_index] if targets is not None else "",
+                        "prediction_path": rows[prediction_index]["prediction_path"],
+                        "speaker_doa_deg": json.dumps(directions[target_index]) if directions else "",
+                        "matching": matching})
+    for record in suite.evaluate(prediction, targets, mixture, sample["sample_rate"], task,
+                                 mixture_channel=dataset["target_channel"]):
+        target_index = int(record["target_index"])
+        if not 0 <= target_index < count:
+            raise ValueError("指标记录引用不存在的目标")
+        metrics.append({"sample_id": sample["sample_id"], "prediction_index": permutation[target_index], **record})
+    return mapping, metrics
+
+
+def write_evaluation(dataset_dir, output_name, mapping, metrics):
+    """由评估主进程发布配对、指标和失败诊断。"""
     directory = Path(dataset_dir)
+    folder = directory / output_name
+    mapping_path, metrics_path = folder / "target_mapping.csv", folder / "metrics.csv"
+    try:
+        write_csv(mapping_path, mapping, MAPPING_FIELDS)
+        write_csv(metrics_path, metrics, METRIC_FIELDS)
+    finally:
+        for path in (mapping_path, metrics_path):
+            path.with_name(path.name + ".tmp").unlink(missing_ok=True)
+    failures = [
+        f"metric_failed output={output_name} sample_id={row['sample_id']} target={row['target_index']} "
+        f"metric={row['metric']} reason={row['reason']}\n"
+        for row in metrics if row["status"] == "failed"
+    ]
+    if failures:
+        with (directory / "run.log").open("a", encoding="utf-8") as log:
+            log.writelines(failures)
+
+
+def evaluate_output(dataset_dir, output_name, task, dataset, samples, indexed, suite, on_sample=None):
+    """串行计算一个输出分支的指标并保留原始预测。"""
     mapping, metrics = [], []
     annotations = annotation_identity(samples)
     for position, sample in enumerate(samples, 1):
-        rows = sorted(indexed[sample["sample_id"]], key=lambda row: row["prediction_index"])
-        count = len(rows)
-        if [row["prediction_index"] for row in rows] != list(range(count)):
-            raise ValueError(f"原始输出槽位不完整：{sample['sample_id']}")
-        if sample["target_count"] is None:
-            sample["target_count"] = count
-        if sample["target_count"] != count:
-            raise ValueError(f"预测与当前目标数量不一致：{sample['sample_id']}")
-        mixture, targets = read_sample(sample, dataset)
-        prediction = read_prediction_audio(rows, sample)
-        permutation = list(range(count))
-        matching = "fixed" if task != "separation" else "unmatched"
-        if task == "separation" and targets is not None:
-            from utils.evaluation.metric_suite import match_predictions
-
-            prediction, permutation = match_predictions(prediction, targets)
-            matching = "si_sdr"
-        directions = sample.get("speaker_doas_deg", [])
-        if directions and len(directions) != count:
-            raise ValueError(f"当前目标方向数量与原始输出不一致：{sample['sample_id']}")
-        for target_index, prediction_index in enumerate(permutation):
-            mapping.append({"sample_id": sample["sample_id"], "target_index": target_index,
-                            "prediction_index": prediction_index, "target_count": count,
-                            "target_path": sample["target_paths"][target_index] if targets is not None else "",
-                            "prediction_path": rows[prediction_index]["prediction_path"],
-                            "speaker_doa_deg": json.dumps(directions[target_index]) if directions else "",
-                            "matching": matching})
-        for record in suite.evaluate(prediction, targets, mixture, sample["sample_rate"], task,
-                                     mixture_channel=dataset["target_channel"]):
-            target_index = int(record["target_index"])
-            if not 0 <= target_index < count:
-                raise ValueError("指标记录引用不存在的目标")
-            row = {"sample_id": sample["sample_id"], "prediction_index": permutation[target_index], **record}
-            metrics.append(row)
-            if row["status"] == "failed":
-                with (directory / "run.log").open("a", encoding="utf-8") as log:
-                    log.write(f"metric_failed output={output_name} sample_id={sample['sample_id']} target={target_index} metric={row['metric']} reason={row['reason']}\n")
+        sample_mapping, sample_metrics = evaluate_sample(task, dataset, sample, indexed[sample["sample_id"]], suite)
+        mapping.extend(sample_mapping)
+        metrics.extend(sample_metrics)
         if on_sample is not None:
             on_sample()
         else:
             print(f"stage=evaluate output={output_name} dataset={dataset['name']} mixture={position}/{len(samples)} sample_id={sample['sample_id']}", flush=True)
-    folder = directory / output_name
-    write_csv(folder / "target_mapping.csv", mapping, MAPPING_FIELDS)
-    write_csv(folder / "metrics.csv", metrics, METRIC_FIELDS)
+    write_evaluation(dataset_dir, output_name, mapping, metrics)
     return annotations

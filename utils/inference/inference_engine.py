@@ -13,6 +13,7 @@ import time
 import traceback
 
 import yaml
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from utils.inference.inference_launcher import (collect_processes, map_device_to
                                                  terminate_processes)
 from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_output, prepare_evaluation
 from utils.evaluation.evaluation_output import rebuild_summary
+from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
 from utils.inference.inference_output import publish_output, write_json
 from utils.inference.inference_progress import InferenceProgress
@@ -355,24 +357,26 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
             log.write(f"mode={config['mode']} outputs={config['output_names']}\n")
         states[dataset["name"]] = info
 
-    def publish(stage=None):
+    def publish(stage=None, outcome=None, *, summarize=True, error_message=None):
         """发布测试集层当前状态，所选分支聚合结果用于自动恢复与父进程事件。"""
         selected = []
         for dataset, _ in datasets:
             info = states[dataset["name"]]
             write_json(run / dataset["name"] / "run.json", info)
-            rebuild_summary(run / dataset["name"], dataset["name"], info["outputs"])
+            if summarize:
+                rebuild_summary(run / dataset["name"], dataset["name"], info["outputs"])
             selected.extend(info["outputs"][name] for name in config["output_names"])
         status = "completed" if all(item["status"] == "completed" for item in selected) else "running"
         for candidate in ("failed", "cancelled"):
             if any(item["status"] == candidate for item in selected):
                 status = candidate
+        status = outcome or status
         inference_status = "completed" if all(item["inference_status"] == "completed" for item in selected) else status
         evaluation_status = "disabled" if config["mode"] == "infer" else ("completed" if all(item["evaluation_status"] == "completed" for item in selected) else status)
         event = {"status": status, "run_dir": str(run),
             "prediction_run": str(run) if inference_status == "completed" else None,
             "inference_status": inference_status, "evaluation_status": evaluation_status,
-            "error": next((item["error"] for item in selected if item.get("error")), None)}
+            "error": error_message or next((item["error"] for item in selected if item.get("error")), None)}
         if stage is not None:
             event["stage"] = stage
         _emit(job, event)
@@ -407,23 +411,54 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                             manifest_sha256=file_sha256(run / name / output / "outputs.csv"),
                             prediction_counts={sample_id: entries[0]["prediction_count"] for sample_id, entries in indexed.items()})
                 publish("prediction_complete")
-        if config["mode"] != "infer":
-            _prepare_labels(datasets)
-            suite = create_metric_suite(config, datasets)
-            for dataset, samples in datasets:
-                progress.start("evaluate", dataset, len(samples) * len(config["output_names"]))
+        if config["mode"] == "infer":
+            for info in states.values():
                 for output in config["output_names"]:
-                    state = states[dataset["name"]]["outputs"][output]
-                    state["evaluation_status"] = "running"
-                    publish("evaluate")
-                    annotations = evaluate_output(run / dataset["name"], output, task, dataset, samples,
-                                                  previous[dataset["name"]][output], suite,
-                                                  on_sample=progress.evaluated_sample)
-                    state.update(evaluation_status="completed", annotations=annotations, metric_metadata=suite.metadata(),
-                        evaluation_samples=[{"sample_id": sample["sample_id"], "target_count": sample["target_count"], "num_speakers": sample["num_speakers"]} for sample in samples])
-        for info in states.values():
-            for output in config["output_names"]:
-                info["outputs"][output].update(status="completed", finished_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+                    info["outputs"][output].update(
+                        status="completed", finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                    )
+        else:
+            first_dataset, first_samples = datasets[0]
+            output_count = len(config["output_names"])
+            progress.start("evaluate", first_dataset, len(first_samples) * output_count)
+            _prepare_labels(datasets)
+            temporary_root = Path(job["event_file"]).parent if job.get("event_file") else None
+            context = (evaluation_workers(entry.parent, config, datasets, temporary_root=temporary_root)
+                       if config["runtime"]["metric_device"] == "cpu" else nullcontext())
+            with context as workers:
+                suite = create_metric_suite(config, datasets) if workers is None else None
+                metadata = suite.metadata() if workers is None else workers.metadata
+                for dataset_index, (dataset, samples) in enumerate(datasets):
+                    if dataset_index:
+                        progress.start("evaluate", dataset, len(samples) * output_count)
+                    for output in config["output_names"]:
+                        state = states[dataset["name"]]["outputs"][output]
+                        state["evaluation_status"] = "running"
+                        publish("evaluate", summarize=False)
+                        dataset_dir = run / dataset["name"]
+                        predictions = previous[dataset["name"]][output]
+                        if workers is None:
+                            annotations = evaluate_output(dataset_dir, output, task, dataset, samples, predictions,
+                                                          suite, on_sample=progress.evaluated_sample)
+                        else:
+                            completed_before = progress.completed
+                            saving = progress.saving if completed_before + len(samples) == progress.total else None
+                            annotations = workers.evaluate(
+                                dataset_dir, output, task, dataset, samples, predictions,
+                                on_progress=lambda count: progress.update(completed_before + count), on_saving=saving,
+                            )
+                        state.update(
+                            status="completed", evaluation_status="completed", annotations=annotations,
+                            metric_metadata=metadata,
+                            finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                            evaluation_samples=[
+                                {"sample_id": sample["sample_id"], "target_count": sample["target_count"],
+                                 "num_speakers": sample["num_speakers"]} for sample in samples
+                            ],
+                        )
+                        publish()
+                        if workers is not None:
+                            workers.release_branch()
     except BaseException as error:
         cancelled = isinstance(error, (KeyboardInterrupt, SystemExit))
         for dataset, _ in datasets:
@@ -431,15 +466,19 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                 traceback.print_exc(file=log)
             for output in config["output_names"]:
                 state = states[dataset["name"]]["outputs"][output]
+                if state["status"] == "completed":
+                    continue
                 state.update(status="cancelled" if cancelled else "failed", error=f"{type(error).__name__}: {error}",
                              finished_at=datetime.now().astimezone().isoformat(timespec="seconds"))
                 if state["inference_status"] != "completed":
                     state["inference_status"] = state["status"]
                 elif config["mode"] != "infer" and state["evaluation_status"] != "completed":
                     state["evaluation_status"] = state["status"]
-        publish()
+        failure_status = "cancelled" if cancelled else "failed"
+        result = publish(outcome=failure_status, error_message=f"{type(error).__name__}: {error}")
         if cancelled:
             raise
+        return result
     return publish()
 
 
