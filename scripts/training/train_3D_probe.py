@@ -20,7 +20,7 @@ from utils.training.probe_workflow import run_probe_stages
 from utils.training.training_launcher import launch_training
 
 from models.dse.SpatialNet_CORE_v3_probe import CORE as Model
-from models.dse.common.FeatureProbe import ComplexSpectrumProbe as Probe
+from models.dse.FeatureProbe import ComplexSpectrumProbe as Probe
 
 args = {
     "config_path": configuration_path(__file__, "configs/training/cfg_train_3D_probe.yaml"),  # 两阶段完整配置，直接在VS Code运行。

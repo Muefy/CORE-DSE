@@ -12,8 +12,6 @@ DeepASA 相关模块依据 SoundCompass GPL-2.0 开源实现整理，固定使�
 注意力内部沿用官方 BF16 计算，模型参数和时域接口保持 FP32。
 """
 
-import sys
-from pathlib import Path
 import copy
 import io
 import math
@@ -28,14 +26,6 @@ import torch.nn.functional as F
 from librosa import hz_to_midi, midi_to_hz
 from torch import Tensor
 from torch.nn import Parameter, init
-
-# 直接运行模型脚本时，从当前仓库或冻结源码根目录导入工具。
-if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from models.dse.common import complexity
-from models.dse.common.doa_encoder import PrevalidatedSphericalHarmonicEncoder as SphericalHarmonicEncoder
-from models.dse.common.stft import inverse_stft, multichannel_stft, sqrt_hann_window
 
 
 # 导入错误延迟到本模型构造时报告，不影响其他模型运行。
@@ -134,6 +124,94 @@ def _validate_target_dirs(
     target_dirs = target_dirs.clone()
     target_dirs[:, 0] = torch.remainder(target_dirs[:, 0], 360.0)
     return target_dirs
+
+
+class SphericalHarmonicEncoder(nn.Module):
+    """将目标方向编码为实部/虚部球谐特征。"""
+
+    def __init__(self, spherical_order: int = 5):
+        """配置球谐展开阶数和实值输出维度。"""
+        super().__init__()
+        if not isinstance(spherical_order, int) or spherical_order < 0:
+            raise ValueError("spherical_order 必须为非负整数")
+        self.spherical_order = spherical_order
+        self.output_dim = 2 * (spherical_order + 1) ** 2
+
+    @staticmethod
+    def _associated_legendre(degree: int, order: int, x: Tensor) -> Tensor:
+        """递推计算缔合勒让德多项式。"""
+        p_mm = torch.ones_like(x)
+        if order > 0:
+            somx2 = torch.sqrt(torch.clamp(1.0 - x * x, min=0.0))
+            factor = 1.0
+            for _ in range(order):
+                p_mm = p_mm * (-factor) * somx2
+                factor += 2.0
+        if degree == order:
+            return p_mm
+        p_mmp1 = x * (2 * order + 1) * p_mm
+        if degree == order + 1:
+            return p_mmp1
+        p_lm2, p_lm1 = p_mm, p_mmp1
+        for current_degree in range(order + 2, degree + 1):
+            p_lm = (
+                (2 * current_degree - 1) * x * p_lm1
+                - (current_degree + order - 1) * p_lm2
+            ) / (current_degree - order)
+            p_lm2, p_lm1 = p_lm1, p_lm
+        return p_lm1
+
+    def _positive_harmonic(
+        self,
+        degree: int,
+        order: int,
+        cos_colatitude: Tensor,
+        azimuth_rad: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        """计算非负阶复球谐函数的实部和虚部。"""
+        legendre = self._associated_legendre(degree, order, cos_colatitude)
+        log_norm = (
+            math.log(2 * degree + 1)
+            - math.log(4 * math.pi)
+            + math.lgamma(degree - order + 1)
+            - math.lgamma(degree + order + 1)
+        )
+        norm = math.exp(0.5 * log_norm)
+        phase = order * azimuth_rad
+        return norm * legendre * torch.cos(phase), norm * legendre * torch.sin(phase)
+
+    def forward(self, target_dirs: Tensor) -> Tensor:
+        """输出 [B, 2*(order+1)^2] 的实值球谐条件。"""
+        if target_dirs.ndim == 1:
+            target_dirs = target_dirs[:, None]
+        azimuth_deg = torch.remainder(target_dirs[:, 0].float(), 360.0)
+        elevation_deg = (
+            target_dirs[:, 1].float()
+            if target_dirs.shape[1] == 2
+            else torch.zeros_like(azimuth_deg)
+        )
+        azimuth_rad = azimuth_deg * (math.pi / 180.0)
+        cos_colatitude = torch.sin(elevation_deg * (math.pi / 180.0)).clamp(-1.0, 1.0)
+
+        real_parts = []
+        imag_parts = []
+        for degree in range(self.spherical_order + 1):
+            for order in range(-degree, degree + 1):
+                real, imag = self._positive_harmonic(
+                    degree,
+                    abs(order),
+                    cos_colatitude,
+                    azimuth_rad,
+                )
+                if order < 0:
+                    sign = -1.0 if abs(order) % 2 else 1.0
+                    real, imag = sign * real, -sign * imag
+                real_parts.append(real)
+                imag_parts.append(imag)
+        return torch.cat(
+            (torch.stack(real_parts, dim=-1), torch.stack(imag_parts, dim=-1)),
+            dim=-1,
+        )
 
 
 class AdaNorm(nn.Module):
@@ -707,6 +785,44 @@ class DeepASA(nn.Module):
         return feature
 
 
+_COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+
+
+def _print_table(title, columns, rows):
+    """统一左对齐行名、右对齐统计值。"""
+    widths = [
+        max(minimum, len(heading), *(len(row[index]) for row in rows))
+        for index, (heading, minimum) in enumerate(columns)
+    ]
+
+    def format_row(row):
+        """按列宽补齐一行。"""
+        label, *values = row
+        return " | ".join([
+            label.ljust(widths[0]),
+            *(value.rjust(width) for value, width in zip(values, widths[1:])),
+        ])
+
+    header = format_row([heading for heading, _ in columns])
+    rule = "-+-".join("-" * width for width in widths)
+    print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+
+
+def _format_count(value, scale):
+    """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+    return "N/A" if value is None else f"{value / scale:.3f}"
+
+
+def _print_complexity_comparison(title, methods):
+    """用相同列宽比较不同统计方法的 MACs 和参数量。"""
+    rows = [
+        (label, _format_count(macs, 1e9), _format_count(params, 1e6))
+        for label, macs, params in methods
+    ]
+    columns = (("Method", 24), *_COUNT_COLUMNS)
+    _print_table(title, columns, rows)
+
+
 class SoundCompassDSEComplexityProfiler:
     """解析统计 SoundCompass-DSE 的推理 MACs 和参数量。
 
@@ -729,7 +845,7 @@ class SoundCompassDSEComplexityProfiler:
     @staticmethod
     def _trainable_params(module: nn.Module) -> int:
         """返回模块的唯一可训练参数量。"""
-        return complexity.count_trainable_parameters(module)
+        return sum(parameter.numel() for parameter in module.parameters() if parameter.requires_grad)
 
     @staticmethod
     def _linear_macs(layer: nn.Linear, n_vectors: int) -> int:
@@ -1001,7 +1117,7 @@ class SoundCompassDSEComplexityProfiler:
         backbone_params = deepasa_params + spectral_head_params
         total_macs = frontend_macs + backbone_macs
         total_params = frontend_params + backbone_params
-        unique_params = complexity.count_trainable_parameters(model)
+        unique_params = self._trainable_params(model)
         if total_params != unique_params:
             raise RuntimeError(
                 "分模块参数量之和与模型唯一可训练参数量不一致，请检查参数共享"
@@ -1156,7 +1272,7 @@ class SoundCompassDSEComplexityProfiler:
                 "torchinfo_params": ti_params,
             }
         )
-        complexity.print_complexity_comparison(
+        _print_complexity_comparison(
             "Total Complexity",
             (
                 ("ptflops", pt_macs, pt_params),
@@ -1235,7 +1351,7 @@ class SoundCompassDSE(nn.Module):
         self.n_channels = n_channels
         self.emb_dim = emb_dim
         self.sh_order = sh_order
-        self.register_buffer("window", sqrt_hann_window(stft_length))
+        self.register_buffer("window", torch.sqrt(torch.hann_window(stft_length)))
 
         self.doa_encoder = SphericalHarmonicEncoder(sh_order)
         self.frontend = SoundCompassFrontend(
@@ -1270,13 +1386,36 @@ class SoundCompassDSE(nn.Module):
         """将 [B,6,N] 时域输入转换为 [B,6,F,T] 复数 STFT。"""
         if noisy_td.ndim != 3 or noisy_td.shape[1] != self.n_channels:
             raise ValueError("noisy_td 必须为 [B, 6, samples]")
-        return multichannel_stft(noisy_td, self.stft_length, self.stft_shift, self.window)
+        batch, channels, samples = noisy_td.shape
+        spectrum = torch.stft(
+            noisy_td.reshape(batch * channels, samples),
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=True,
+        )
+        return spectrum.reshape(batch, channels, *spectrum.shape[-2:])
 
     def _get_istft(self, stft: Tensor, original_length: int) -> Tensor:
         """将 mic0 复谱恢复为原始长度的时域波形。"""
-        return inverse_stft(
-            stft, self.stft_length, self.stft_shift, self.window, original_length,
+        leading_shape = stft.shape[:-2]
+        if stft.ndim > 3:
+            stft = stft.reshape(math.prod(leading_shape), *stft.shape[-2:])
+        waveform = torch.istft(
+            stft,
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=False,
+            length=original_length,
         )
+        if len(leading_shape) > 1:
+            waveform = waveform.reshape(*leading_shape, original_length)
+        return waveform
 
     def forward(
         self,
@@ -1326,8 +1465,6 @@ class SoundCompassDSE(nn.Module):
                 "enhanced_td": enhanced_td,
             }
         return enhanced_td
-
-
 
 
 if __name__ == "__main__":

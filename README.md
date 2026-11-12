@@ -9,7 +9,7 @@ CORE-DSE/
 ├── configs/                # 数据合成、训练、推理和可视化配置
 ├── data/                   # 词级时间戳与多通道数据合成
 ├── models/                 # PyTorch 模型
-│   ├── dse/                # 定向语音提取模型及公共工具
+│   ├── dse/                # 独立定向语音提取模型与特征 Probe
 │   └── bss/                # 独立盲分离模型
 ├── scripts/
 │   ├── training/           # 训练与任务队列入口

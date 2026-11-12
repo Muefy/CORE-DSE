@@ -3,8 +3,7 @@
 当前版本在双分支前端保持不变的基础上，为每个 SpatialNetLayer 增加独立 ConditionFusionBlock。
 """
 
-import sys
-from pathlib import Path
+import copy
 import math
 from typing import Optional, Tuple
 
@@ -14,16 +13,8 @@ from torch import Tensor, nn
 from torch.nn import MultiheadAttention
 from torch.nn.parameter import Parameter
 
-# 直接运行模型脚本时，从当前仓库或冻结源码根目录导入工具。
-if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from models.dse.common import complexity
-from models.dse.common.doa_encoder import CONDITION_ENCODING_TYPES, ConditionEncoder
-from models.dse.common.stft import inverse_stft, multichannel_stft, sqrt_hann_window
-
-
-
+CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
 TF_GCA_MODES = (
     "standard_folded",
     "standard_explicit",
@@ -46,6 +37,308 @@ LGM_CONV_MODES = (
 def _channel_layer_norm(x: torch.Tensor, norm: nn.LayerNorm) -> torch.Tensor:
     """对 [B, C, F, T] 张量的通道维应用 LayerNorm。"""
     return norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2).contiguous()
+
+
+def _validate_planar_target_dirs(target_dirs: torch.Tensor) -> torch.Tensor:
+    """校验水平面 [B] DOA，并返回规范化到一周内的方位角。"""
+    if not isinstance(target_dirs, torch.Tensor):
+        raise TypeError("target_dirs 必须是 torch.Tensor")
+    if target_dirs.ndim != 1:
+        raise ValueError(
+            "one_hot、complex_exp 和 fourier 仅支持 [B] 水平面 DOA，"
+            f"当前形状为 {tuple(target_dirs.shape)}"
+        )
+    azimuth_deg = target_dirs.float()
+    if azimuth_deg.numel() == 0:
+        raise ValueError("target_dirs 的 batch 维不能为空")
+    if not torch.isfinite(azimuth_deg).all():
+        raise ValueError("target_dirs 的方位角不能包含 NaN 或 Inf")
+    return torch.remainder(azimuth_deg, 360.0)
+
+
+class _OneHotEncoder(nn.Module):
+    """将水平面 DOA 量化为等间隔方向类别的 one-hot 向量。
+
+    参数:
+        num_classes: 一周内划分的方向类别数。
+    """
+
+    def __init__(self, num_classes: int = 360):
+        """初始化水平方位角类别数量。"""
+        super().__init__()
+        if (
+            not isinstance(num_classes, int)
+            or isinstance(num_classes, bool)
+            or num_classes <= 0
+        ):
+            raise ValueError(f"num_classes 必须为正整数，当前为 {num_classes}")
+        self.num_classes = num_classes
+        self.output_dim = num_classes
+
+    def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
+        """将 [B] 方位角编码为 [B, num_classes] one-hot 特征。"""
+        azimuth_deg = _validate_planar_target_dirs(target_dirs)
+        direction_indices = torch.round(azimuth_deg * self.num_classes / 360.0).long()
+        direction_indices = torch.remainder(
+            direction_indices,
+            self.num_classes,
+        )
+        return torch.nn.functional.one_hot(
+            direction_indices,
+            self.num_classes,
+        ).float()
+
+
+class _ComplexExponentialEncoder(nn.Module):
+    """使用 STFT 数字频率生成水平面 DOA 的复指数编码。
+
+    参数:
+        stft_length: 编码频率网格对应的 STFT 点数。
+        sample_rate: 编码频率网格对应的采样率。
+    """
+
+    def __init__(self, stft_length: int = 512, sample_rate: int = 16000):
+        """初始化复指数方向编码的频率和阵列参数。"""
+        super().__init__()
+        if stft_length <= 0:
+            raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
+        if sample_rate <= 0:
+            raise ValueError(f"sample_rate 必须为正数，当前为 {sample_rate}")
+        self.output_dim = 2 * (stft_length // 2 + 1)
+        frequency_hz = torch.fft.rfftfreq(
+            stft_length,
+            d=1.0 / float(sample_rate),
+        )
+        self.register_buffer(
+            "digital_frequency_cycles",
+            frequency_hz / float(sample_rate),
+            persistent=False,
+        )
+
+    def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
+        """将 [B] 方位角编码为复指数的实部和虚部拼接。"""
+        azimuth_deg = _validate_planar_target_dirs(target_dirs)
+        theta_cycles = azimuth_deg / 360.0
+        phase = (
+            2.0 * math.pi * theta_cycles.unsqueeze(-1) * self.digital_frequency_cycles
+        )
+        return torch.cat((torch.cos(phase), torch.sin(phase)), dim=-1)
+
+
+class _FourierEncoder(nn.Module):
+    """使用前 K 阶正余弦函数生成水平面 DOA 的 Fourier 编码。
+
+    参数:
+        fourier_order: Fourier 编码采用的最高展开阶数。
+    """
+
+    def __init__(self, fourier_order: int = 16):
+        """初始化傅里叶方向编码阶数。"""
+        super().__init__()
+        if (
+            not isinstance(fourier_order, int)
+            or isinstance(fourier_order, bool)
+            or fourier_order <= 0
+        ):
+            raise ValueError(f"fourier_order 必须为正整数，当前为 {fourier_order}")
+        self.fourier_order = fourier_order
+        self.output_dim = 2 * fourier_order
+        self.register_buffer(
+            "fourier_orders",
+            torch.arange(1, fourier_order + 1, dtype=torch.float32),
+            persistent=False,
+        )
+
+    def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
+        """将 [B] 方位角编码为 [B, 2K] Fourier 周期特征。"""
+        azimuth_deg = _validate_planar_target_dirs(target_dirs)
+        theta_cycles = azimuth_deg / 360.0
+        phase = 2.0 * math.pi * theta_cycles.unsqueeze(-1) * self.fourier_orders
+        return torch.cat((torch.cos(phase), torch.sin(phase)), dim=-1)
+
+
+class SphericalHarmonicEncoder(nn.Module):
+    """将一维或二维 DOA 编码为复球谐系数的实值堆叠。"""
+
+    def __init__(self, spherical_order: int = 5):
+        """初始化球谐方向编码阶数和输出维度。"""
+        super().__init__()
+        if spherical_order < 0:
+            raise ValueError(
+                f"spherical_order 必须为非负整数，当前为 {spherical_order}"
+            )
+
+        self.spherical_order = spherical_order
+        self.output_dim = 2 * (spherical_order + 1) ** 2
+
+    def _associated_legendre(
+        self,
+        degree: int,
+        order: int,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """递推计算给定阶数的缔合勒让德多项式。"""
+        p_mm = torch.ones_like(x)
+        if order > 0:
+            somx2 = torch.sqrt(torch.clamp(1.0 - x * x, min=0.0))
+            factor = 1.0
+            for _ in range(order):
+                p_mm = p_mm * (-factor) * somx2
+                factor += 2.0
+
+        if degree == order:
+            return p_mm
+
+        p_mmp1 = x * (2 * order + 1) * p_mm
+        if degree == order + 1:
+            return p_mmp1
+
+        p_lm2 = p_mm
+        p_lm1 = p_mmp1
+        for current_degree in range(order + 2, degree + 1):
+            p_lm = (
+                (2 * current_degree - 1) * x * p_lm1
+                - (current_degree + order - 1) * p_lm2
+            ) / (current_degree - order)
+            p_lm2 = p_lm1
+            p_lm1 = p_lm
+        return p_lm1
+
+    def _positive_spherical_harmonic(
+        self,
+        degree: int,
+        order: int,
+        cos_colatitude: torch.Tensor,
+        azimuth_rad: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """计算非负阶复球谐函数的实部和虚部。"""
+        legendre = self._associated_legendre(degree, order, cos_colatitude)
+        log_norm = (
+            math.log(2 * degree + 1)
+            - math.log(4.0 * math.pi)
+            + math.lgamma(degree - order + 1)
+            - math.lgamma(degree + order + 1)
+        )
+        norm = math.exp(0.5 * log_norm)
+        phase = order * azimuth_rad
+        return (
+            norm * legendre * torch.cos(phase),
+            norm * legendre * torch.sin(phase),
+        )
+
+    def _split_target_dirs(
+        self,
+        target_dirs: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """解析 [B] 或 [B, 2] 形式的方位角和俯仰角。"""
+        if not isinstance(target_dirs, torch.Tensor):
+            raise TypeError("target_dirs 必须是 torch.Tensor")
+        if target_dirs.ndim == 1:
+            azimuth_deg = target_dirs.float()
+            elevation_deg = torch.zeros_like(azimuth_deg)
+        elif target_dirs.ndim == 2 and target_dirs.shape[1] == 2:
+            azimuth_deg = target_dirs[:, 0].float()
+            elevation_deg = target_dirs[:, 1].float()
+        else:
+            raise ValueError(
+                "target_dirs 必须为 [B] 或 [B, 2]，"
+                f"当前形状为 {tuple(target_dirs.shape)}"
+            )
+
+        if azimuth_deg.numel() == 0:
+            raise ValueError("target_dirs 的 batch 维不能为空")
+        if (
+            not torch.isfinite(azimuth_deg).all()
+            or not torch.isfinite(elevation_deg).all()
+        ):
+            raise ValueError("target_dirs 不能包含 NaN 或 Inf")
+        if torch.any((elevation_deg < -90.0) | (elevation_deg > 90.0)):
+            raise ValueError("目标俯仰角必须位于 [-90, 90] 度")
+
+        return torch.remainder(azimuth_deg, 360.0), elevation_deg
+
+    def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
+        """输出 [B, 2 * (spherical_order + 1)^2] 球谐条件特征。"""
+        azimuth_deg, elevation_deg = self._split_target_dirs(target_dirs)
+        azimuth_rad = azimuth_deg * (math.pi / 180.0)
+        elevation_rad = elevation_deg * (math.pi / 180.0)
+        cos_colatitude = torch.sin(elevation_rad).clamp(-1.0, 1.0)
+
+        real_parts = []
+        imag_parts = []
+        for degree in range(self.spherical_order + 1):
+            for order in range(-degree, degree + 1):
+                abs_order = abs(order)
+                real, imag = self._positive_spherical_harmonic(
+                    degree,
+                    abs_order,
+                    cos_colatitude,
+                    azimuth_rad,
+                )
+                if order < 0:
+                    sign = -1.0 if abs_order % 2 else 1.0
+                    real = sign * real
+                    imag = -sign * imag
+                real_parts.append(real)
+                imag_parts.append(imag)
+
+        return torch.cat(
+            (torch.stack(real_parts, dim=-1), torch.stack(imag_parts, dim=-1)),
+            dim=-1,
+        )
+
+
+class ConditionEncoder(nn.Module):
+    """将原始 DOA 转换为供 CE 分支使用的多类型条件特征。
+
+    参数:
+        encoding_type: 条件编码类型，支持 one-hot、复指数、Fourier 和球谐。
+        one_hot_num_classes: one-hot 编码的方向类别数。
+        fourier_order: Fourier 编码采用的最高展开阶数。
+        spherical_order: 球谐编码阶数，默认 5 阶，对应 72 维输出。
+        stft_length: 复指数编码使用的 STFT 点数。
+        sample_rate: 复指数编码使用的采样率。
+    """
+
+    def __init__(
+        self,
+        encoding_type: str = "spherical_harmonic",
+        one_hot_num_classes: int = 360,
+        fourier_order: int = 16,
+        spherical_order: int = 5,
+        stft_length: int = 512,
+        sample_rate: int = 16000,
+    ):
+        """按所选方式创建方向条件编码器。"""
+        super().__init__()
+        if encoding_type not in CONDITION_ENCODING_TYPES:
+            raise ValueError(
+                f"encoding_type 必须是 {CONDITION_ENCODING_TYPES} 之一，"
+                f"当前为 {encoding_type!r}"
+            )
+
+        if encoding_type == "one_hot":
+            self.encoder = _OneHotEncoder(
+                num_classes=one_hot_num_classes,
+            )
+        elif encoding_type == "complex_exp":
+            self.encoder = _ComplexExponentialEncoder(
+                stft_length=stft_length,
+                sample_rate=sample_rate,
+            )
+        elif encoding_type == "fourier":
+            self.encoder = _FourierEncoder(
+                fourier_order=fourier_order,
+            )
+        else:
+            self.encoder = SphericalHarmonicEncoder(
+                spherical_order=spherical_order,
+            )
+        self.output_dim = self.encoder.output_dim
+
+    def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
+        """按所选编码类型处理 DOA，并返回 [B, output_dim] 条件特征。"""
+        return self.encoder(target_dirs)
 
 
 class FiLM(nn.Module):
@@ -1489,7 +1782,7 @@ class CORE(nn.Module):
 
         self.register_buffer(
             "window",
-            sqrt_hann_window(stft_length),
+            torch.sqrt(torch.hann_window(stft_length)),
         )
         spatial_pair_first = torch.arange(n_channels, dtype=torch.long)
         spatial_pair_second = torch.remainder(spatial_pair_first + 1, n_channels)
@@ -1604,12 +1897,21 @@ class CORE(nn.Module):
         """将 [B, C, samples] 时域信号转换为复数 STFT。"""
         if td_signal.ndim != 3:
             raise ValueError("noisy_td 必须为 [B, C, samples]")
-        n_channels = td_signal.shape[1]
+        batch, n_channels, samples = td_signal.shape
         if n_channels != self.n_channels:
             raise ValueError(
                 f"期望 {self.n_channels} 个通道，当前为 {n_channels}"
             )
-        return multichannel_stft(td_signal, self.stft_length, self.stft_shift, self.window)
+        spectrum = torch.stft(
+            td_signal.reshape(batch * n_channels, samples),
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=True,
+        )
+        return spectrum.reshape(batch, n_channels, *spectrum.shape[-2:])
 
     def _build_ipd_features(self, noisy_stft: torch.Tensor) -> torch.Tensor:
         """构建环形相邻麦克风对的归一化 sin/cos IPD 特征。"""
@@ -1625,9 +1927,22 @@ class CORE(nn.Module):
         original_length: int,
     ) -> torch.Tensor:
         """将增强后的参考通道 STFT 恢复为指定长度的波形。"""
-        return inverse_stft(
-            stft, self.stft_length, self.stft_shift, self.window, original_length,
+        leading_shape = stft.shape[:-2]
+        if stft.ndim > 3:
+            stft = stft.reshape(math.prod(leading_shape), *stft.shape[-2:])
+        waveform = torch.istft(
+            stft,
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=False,
+            length=original_length,
         )
+        if len(leading_shape) > 1:
+            waveform = waveform.reshape(*leading_shape, original_length)
+        return waveform
 
     def _extract_ce_feature_from_stft(
         self,
@@ -1731,6 +2046,65 @@ class CORE(nn.Module):
             f"ce_output_dim={self.ce_output_dim}, "
             f"fe_input_dim={self.fe_input_dim}"
         )
+
+
+_COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+
+
+def _print_table(title, columns, rows):
+    """统一左对齐行名、右对齐统计值。"""
+    widths = [
+        max(minimum, len(heading), *(len(row[index]) for row in rows))
+        for index, (heading, minimum) in enumerate(columns)
+    ]
+
+    def format_row(row):
+        """按列宽补齐一行。"""
+        label, *values = row
+        return " | ".join([
+            label.ljust(widths[0]),
+            *(value.rjust(width) for value, width in zip(values, widths[1:])),
+        ])
+
+    header = format_row([heading for heading, _ in columns])
+    rule = "-+-".join("-" * width for width in widths)
+    print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+
+
+def _format_count(value, scale):
+    """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+    return "N/A" if value is None else f"{value / scale:.3f}"
+
+
+def _format_share(value, total):
+    """按未舍入的统计值计算占比。"""
+    return "N/A" if value is None or not total else f"{value / total:.1%}"
+
+
+def _print_complexity_table(title, stats, rows, *, total_key):
+    """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
+    total_macs = stats[f"{total_key}_macs"]
+    total_params = stats[f"{total_key}_params"]
+    formatted = []
+    for label, key in rows:
+        macs = stats.get(f"{key}_macs")
+        params = stats.get(f"{key}_params")
+        if macs is None and params is None:
+            raise KeyError(f"缺少模块 {key} 的复杂度统计")
+        formatted.append((
+            label,
+            _format_count(macs, 1e9),
+            _format_count(params, 1e6),
+            _format_share(macs, total_macs),
+            _format_share(params, total_params),
+        ))
+    columns = (
+        ("Module", 24),
+        *_COUNT_COLUMNS,
+        ("MACs (%)", 10),
+        ("Params (%)", 10),
+    )
+    _print_table(title, columns, formatted)
 
 
 class COREComplexityProfiler:
@@ -1899,7 +2273,24 @@ class COREComplexityProfiler:
         custom_modules_hooks: dict | None = None,
     ) -> tuple[int, int]:
         """使用 ptflops 统计单个模块，并返回 batch 缩放后的结果。"""
-        return complexity.profile_module(module, input_res, self.batch_size, custom_modules_hooks)
+        try:
+            from ptflops import get_model_complexity_info
+        except ImportError as error:
+            raise ImportError("复杂度统计需要安装 ptflops") from error
+
+        profiled_module = copy.deepcopy(module).cpu().eval()
+        hooks = {} if custom_modules_hooks is None else custom_modules_hooks
+        with torch.no_grad():
+            macs, params = get_model_complexity_info(
+                profiled_module,
+                input_res,
+                custom_modules_hooks=hooks,
+                as_strings=False,
+                print_per_layer_stat=False,
+                verbose=False,
+                backend_specific_config={"count_functional": False},
+            )
+        return int(macs * self.batch_size), int(params)
 
     def _profile_condition_fusion(self, module: nn.Module) -> tuple[int, int]:
         """通过单输入适配器统计一个 TF-GCA 或 FiLM。"""
@@ -2003,7 +2394,7 @@ class COREComplexityProfiler:
         )
         total_macs = ce_macs + fe_macs
         total_params = ce_params + fe_params
-        unique_model_params = complexity.count_trainable_parameters(self.model)
+        unique_model_params = sum(parameter.numel() for parameter in self.model.parameters() if parameter.requires_grad)
         if total_params != unique_model_params:
             raise RuntimeError(
                 "分模块参数量之和与模型唯一可训练参数量不一致，请检查参数共享"
@@ -2073,7 +2464,7 @@ class COREComplexityProfiler:
     def print_report(self) -> dict[str, float | int]:
         """执行统计、打印统一格式报告并返回原始结果。"""
         stats = self.profile()
-        complexity.print_complexity_table(
+        _print_complexity_table(
             "CE Breakdown",
             stats,
             (
@@ -2086,7 +2477,7 @@ class COREComplexityProfiler:
             ),
             total_key="ce",
         )
-        complexity.print_complexity_table(
+        _print_complexity_table(
             "Total Complexity (ptflops)",
             stats,
             (("CE", "ce"), ("FE", "fe"), ("Total", "total")),

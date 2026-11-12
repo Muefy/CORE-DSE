@@ -4,20 +4,245 @@
 DOA 特征分支、主干输入投影和 FT-JNF 主干，用于对比不同 DOA 融合方式。
 """
 
-import sys
-from pathlib import Path
+import copy
+import math
 
 import torch
 from torch import nn
 
-# 直接运行模型脚本时，从当前仓库或冻结源码根目录导入工具。
-if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from models.dse.common import complexity
-from models.dse.common.doa_encoder import DASBeamFeature, DOA_FEATURE_TYPES, PhaseDistanceFeature
-from models.dse.common.stft import inverse_stft, multichannel_stft, sqrt_hann_window
+DOA_FEATURE_TYPES = ("beam", "phase_distance")
 
+
+def _six_mic_positions() -> torch.Tensor:
+    """返回固定六麦水平圆阵的三维坐标，单位为米。"""
+    return torch.tensor(
+        [
+            [0.031177, 0.018000, 0.0],
+            [0.031177, -0.018000, 0.0],
+            [0.000000, -0.036000, 0.0],
+            [-0.031177, -0.018000, 0.0],
+            [-0.031177, 0.018000, 0.0],
+            [0.000000, 0.036000, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+
+
+def _validate_target_dirs(
+    target_dirs: torch.Tensor,
+    batch_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """校验并规范化水平面 DOA，返回设备和类型对齐的 [B] 张量。"""
+    if not isinstance(target_dirs, torch.Tensor):
+        raise TypeError("target_dirs 必须是 torch.Tensor")
+    if target_dirs.ndim != 1:
+        raise ValueError(
+            "target_dirs 必须为 [B] 形状的水平面方位角，"
+            f"当前形状为 {tuple(target_dirs.shape)}"
+        )
+    if target_dirs.shape[0] != batch_size:
+        raise ValueError(
+            f"target_dirs batch size {target_dirs.shape[0]} 与输入 {batch_size} 不一致"
+        )
+    target_dirs = target_dirs.to(device=device, dtype=dtype)
+    if not torch.isfinite(target_dirs).all():
+        raise ValueError("target_dirs 不能包含 NaN 或 Inf")
+    return torch.remainder(target_dirs, 360.0)
+
+
+class DASBeamFeature(nn.Module):
+    """使用固定六麦水平圆阵生成目标方向 DAS 波束的实部和虚部。"""
+
+    def __init__(
+        self,
+        stft_length: int,
+        sample_rate: int = 16000,
+        sound_speed: float = 343.0,
+        reference_channel: int = 0,
+    ):
+        """初始化延迟求和波束特征的阵列与传播参数。"""
+        super().__init__()
+        if stft_length <= 0:
+            raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
+        if sample_rate <= 0:
+            raise ValueError(f"sample_rate 必须为正数，当前为 {sample_rate}")
+        if sound_speed <= 0:
+            raise ValueError(f"sound_speed 必须为正数，当前为 {sound_speed}")
+        if reference_channel != 0:
+            raise ValueError("DASBeamFeature 当前固定使用 0 号参考麦克风")
+
+        self.sample_rate = sample_rate
+        self.sound_speed = sound_speed
+        self.reference_channel = reference_channel
+
+        mic_positions = _six_mic_positions()
+        rel_positions = mic_positions - mic_positions[reference_channel]
+        self.register_buffer("rel_positions", rel_positions, persistent=False)
+        self.register_buffer(
+            "frequency_hz",
+            torch.fft.rfftfreq(stft_length, d=1.0 / sample_rate),
+            persistent=False,
+        )
+
+    @property
+    def output_channels(self) -> int:
+        """返回 beam 特征的通道数。"""
+        return 2
+
+    def forward(
+        self,
+        noisy_stft: torch.Tensor,
+        target_dirs: torch.Tensor,
+    ) -> torch.Tensor:
+        """根据目标 DOA 对六通道复谱进行延迟求和并返回 [B, 2, F, T]。"""
+        if noisy_stft.ndim != 4 or not torch.is_complex(noisy_stft):
+            raise ValueError("noisy_stft 必须为复数 [B, 6, F, T]")
+        n_batch, n_channels, n_freq, _ = noisy_stft.shape
+        if n_channels != 6:
+            raise ValueError(f"DASBeamFeature 需要 6 个通道，当前为 {n_channels}")
+        if n_freq != self.frequency_hz.shape[0]:
+            raise ValueError(
+                f"STFT 频率维不匹配，期望 {self.frequency_hz.shape[0]}，当前为 {n_freq}"
+            )
+
+        target_dirs = _validate_target_dirs(
+            target_dirs,
+            batch_size=n_batch,
+            device=noisy_stft.device,
+            dtype=noisy_stft.real.dtype,
+        )
+        azimuth = target_dirs * (math.pi / 180.0)
+        direction = torch.stack(
+            (
+                torch.sin(azimuth),
+                torch.cos(azimuth),
+                torch.zeros_like(azimuth),
+            ),
+            dim=-1,
+        )
+
+        rel_positions = self.rel_positions.to(
+            device=noisy_stft.device,
+            dtype=direction.dtype,
+        )
+        delays = -torch.matmul(direction, rel_positions.transpose(0, 1))
+        delays = delays / self.sound_speed
+        frequency_hz = self.frequency_hz.to(
+            device=noisy_stft.device,
+            dtype=delays.dtype,
+        )
+        phase = 2.0 * math.pi * delays.unsqueeze(-1) * frequency_hz
+        steering = torch.complex(torch.cos(phase), torch.sin(phase))
+        beam = (noisy_stft * steering.unsqueeze(-1)).mean(dim=1)
+        return torch.stack((beam.real, beam.imag), dim=1)
+
+
+class PhaseDistanceFeature(nn.Module):
+    """计算六个相邻麦克风对的目标 DOA 相位一致性特征。"""
+
+    def __init__(
+        self,
+        stft_length: int,
+        sample_rate: int = 16000,
+        sound_speed: float = 343.0,
+        eps: float = 1.0e-8,
+    ):
+        """初始化相位距离特征的阵列与传播参数。"""
+        super().__init__()
+        if stft_length <= 0:
+            raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
+        if sample_rate <= 0:
+            raise ValueError(f"sample_rate 必须为正数，当前为 {sample_rate}")
+        if sound_speed <= 0:
+            raise ValueError(f"sound_speed 必须为正数，当前为 {sound_speed}")
+        if eps <= 0:
+            raise ValueError(f"eps 必须为正数，当前为 {eps}")
+
+        self.sample_rate = sample_rate
+        self.sound_speed = sound_speed
+        self.eps = eps
+
+        self.register_buffer(
+            "mic_positions",
+            _six_mic_positions(),
+            persistent=False,
+        )
+        pair_first = torch.arange(6, dtype=torch.long)
+        pair_second = torch.remainder(pair_first + 1, 6)
+        self.register_buffer("pair_first", pair_first, persistent=False)
+        self.register_buffer("pair_second", pair_second, persistent=False)
+        self.register_buffer(
+            "frequency_hz",
+            torch.fft.rfftfreq(stft_length, d=1.0 / sample_rate),
+            persistent=False,
+        )
+
+    @property
+    def output_channels(self) -> int:
+        """返回相邻麦克风对的数量。"""
+        return 6
+
+    def forward(
+        self,
+        noisy_stft: torch.Tensor,
+        target_dirs: torch.Tensor,
+    ) -> torch.Tensor:
+        """返回观测 IPD 与目标理论 IPD 的余弦一致性 [B, 6, F, T]。"""
+        if noisy_stft.ndim != 4 or not torch.is_complex(noisy_stft):
+            raise ValueError("noisy_stft 必须为复数 [B, 6, F, T]")
+        n_batch, n_channels, n_freq, _ = noisy_stft.shape
+        if n_channels != 6:
+            raise ValueError(
+                f"PhaseDistanceFeature 需要 6 个通道，当前为 {n_channels}"
+            )
+        if n_freq != self.frequency_hz.shape[0]:
+            raise ValueError(
+                f"STFT 频率维不匹配，期望 {self.frequency_hz.shape[0]}，当前为 {n_freq}"
+            )
+
+        target_dirs = _validate_target_dirs(
+            target_dirs,
+            batch_size=n_batch,
+            device=noisy_stft.device,
+            dtype=noisy_stft.real.dtype,
+        )
+        azimuth = target_dirs * (math.pi / 180.0)
+        direction = torch.stack(
+            (
+                torch.sin(azimuth),
+                torch.cos(azimuth),
+                torch.zeros_like(azimuth),
+            ),
+            dim=-1,
+        )
+
+        mic_positions = self.mic_positions.to(
+            device=noisy_stft.device,
+            dtype=direction.dtype,
+        )
+        pair_first = self.pair_first.to(device=noisy_stft.device)
+        pair_second = self.pair_second.to(device=noisy_stft.device)
+        delays = -torch.matmul(direction, mic_positions.transpose(0, 1))
+        delays = delays / self.sound_speed
+        delta_tau = delays.index_select(1, pair_first) - delays.index_select(
+            1, pair_second
+        )
+
+        first = noisy_stft.index_select(1, pair_first)
+        second = noisy_stft.index_select(1, pair_second)
+        cross_spectrum = first * torch.conj(second)
+        phat = cross_spectrum / (torch.abs(cross_spectrum) + self.eps)
+
+        frequency_hz = self.frequency_hz.to(
+            device=noisy_stft.device,
+            dtype=delta_tau.dtype,
+        )
+        phase = 2.0 * math.pi * delta_tau.unsqueeze(-1) * frequency_hz
+        steering = torch.complex(torch.cos(phase), torch.sin(phase))
+        return torch.real(phat * steering.unsqueeze(-1))
 
 
 class FTJNF(nn.Module):
@@ -153,7 +378,7 @@ class CORE(nn.Module):
         self.cirm_C = 0.1
         self.register_buffer(
             "window",
-            sqrt_hann_window(stft_length),
+            torch.sqrt(torch.hann_window(stft_length)),
         )
 
         if doa_feature_type == "beam":
@@ -196,12 +421,21 @@ class CORE(nn.Module):
         """将 [B, 6, samples] 时域信号转换为 [B, 6, F, T] 复数 STFT。"""
         if td_signal.ndim != 3:
             raise ValueError("noisy_td 必须为 [B, 6, samples]")
-        n_channels = td_signal.shape[1]
+        batch, n_channels, samples = td_signal.shape
         if n_channels != self.n_channels:
             raise ValueError(
                 f"期望 {self.n_channels} 个通道，当前为 {n_channels}"
             )
-        return multichannel_stft(td_signal, self.stft_length, self.stft_shift, self.window)
+        spectrum = torch.stft(
+            td_signal.reshape(batch * n_channels, samples),
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=True,
+        )
+        return spectrum.reshape(batch, n_channels, *spectrum.shape[-2:])
 
     def _get_istft(
         self,
@@ -209,9 +443,22 @@ class CORE(nn.Module):
         original_length: int,
     ) -> torch.Tensor:
         """将参考通道复数 STFT 恢复为指定长度的时域波形。"""
-        return inverse_stft(
-            stft, self.stft_length, self.stft_shift, self.window, original_length,
+        leading_shape = stft.shape[:-2]
+        if stft.ndim > 3:
+            stft = stft.reshape(math.prod(leading_shape), *stft.shape[-2:])
+        waveform = torch.istft(
+            stft,
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=False,
+            length=original_length,
         )
+        if len(leading_shape) > 1:
+            waveform = waveform.reshape(*leading_shape, original_length)
+        return waveform
 
     def _get_complex_masks_from_stacked(
         self,
@@ -271,6 +518,65 @@ class CORE(nn.Module):
         )
 
 
+_COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+
+
+def _print_table(title, columns, rows):
+    """统一左对齐行名、右对齐统计值。"""
+    widths = [
+        max(minimum, len(heading), *(len(row[index]) for row in rows))
+        for index, (heading, minimum) in enumerate(columns)
+    ]
+
+    def format_row(row):
+        """按列宽补齐一行。"""
+        label, *values = row
+        return " | ".join([
+            label.ljust(widths[0]),
+            *(value.rjust(width) for value, width in zip(values, widths[1:])),
+        ])
+
+    header = format_row([heading for heading, _ in columns])
+    rule = "-+-".join("-" * width for width in widths)
+    print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+
+
+def _format_count(value, scale):
+    """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+    return "N/A" if value is None else f"{value / scale:.3f}"
+
+
+def _format_share(value, total):
+    """按未舍入的统计值计算占比。"""
+    return "N/A" if value is None or not total else f"{value / total:.1%}"
+
+
+def _print_complexity_table(title, stats, rows, *, total_key):
+    """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
+    total_macs = stats[f"{total_key}_macs"]
+    total_params = stats[f"{total_key}_params"]
+    formatted = []
+    for label, key in rows:
+        macs = stats.get(f"{key}_macs")
+        params = stats.get(f"{key}_params")
+        if macs is None and params is None:
+            raise KeyError(f"缺少模块 {key} 的复杂度统计")
+        formatted.append((
+            label,
+            _format_count(macs, 1e9),
+            _format_count(params, 1e6),
+            _format_share(macs, total_macs),
+            _format_share(params, total_params),
+        ))
+    columns = (
+        ("Module", 24),
+        *_COUNT_COLUMNS,
+        ("MACs (%)", 10),
+        ("Params (%)", 10),
+    )
+    _print_table(title, columns, formatted)
+
+
 class COREComplexityProfiler:
     """统计 v4 的主干输入投影、FT-JNF 主干和总复杂度。"""
 
@@ -297,7 +603,23 @@ class COREComplexityProfiler:
         batch_size: int,
     ) -> tuple[int, int]:
         """使用 ptflops 统计模块，并按 batch 大小缩放 MACs。"""
-        return complexity.profile_module(module, input_res, batch_size)
+        try:
+            from ptflops import get_model_complexity_info
+        except ImportError as error:
+            raise ImportError("复杂度统计需要安装 ptflops") from error
+
+        profiled_module = copy.deepcopy(module).cpu().eval()
+        with torch.no_grad():
+            macs, params = get_model_complexity_info(
+                profiled_module,
+                input_res,
+                custom_modules_hooks={},
+                as_strings=False,
+                print_per_layer_stat=False,
+                verbose=False,
+                backend_specific_config={"count_functional": False},
+            )
+        return int(macs * batch_size), int(params)
 
     def profile(self) -> dict[str, float | int]:
         """统计主干输入投影、FT-JNF 主干及总量。"""
@@ -323,7 +645,7 @@ class COREComplexityProfiler:
         feature_fusion_params = projection_params
         total_macs = feature_fusion_macs + fe_macs
         total_params = feature_fusion_params + fe_params
-        unique_model_params = complexity.count_trainable_parameters(self.model)
+        unique_model_params = sum(parameter.numel() for parameter in self.model.parameters() if parameter.requires_grad)
         if total_params != unique_model_params:
             raise RuntimeError("分模块参数量之和与模型唯一可训练参数量不一致")
 
@@ -347,7 +669,7 @@ class COREComplexityProfiler:
     def print_report(self) -> dict[str, float | int]:
         """打印各模块的复杂度表并返回原始统计。"""
         stats = self.profile()
-        complexity.print_complexity_table(
+        _print_complexity_table(
             "Feature Fusion Breakdown",
             stats,
             (
@@ -356,7 +678,7 @@ class COREComplexityProfiler:
             ),
             total_key="feature_fusion",
         )
-        complexity.print_complexity_table(
+        _print_complexity_table(
             "Total Complexity (ptflops)",
             stats,
             (("Feature Fusion", "feature_fusion"), ("FE", "fe"), ("Total", "total")),

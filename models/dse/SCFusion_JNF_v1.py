@@ -9,22 +9,13 @@ SoundCompass 的 BandSplitEnc/AdaNorm/RefinedFiLM 设计基于其 GPL-2.0
 开源实现；保留该来源时应同时遵守原项目许可证。
 """
 
-import sys
-from pathlib import Path
+import copy
+import math
 
 import numpy as np
 import torch
 from librosa import hz_to_midi, midi_to_hz
 from torch import nn
-
-# 直接运行模型脚本时，从当前仓库或冻结源码根目录导入工具。
-if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from models.dse.common import complexity
-from models.dse.common.doa_encoder import PrevalidatedSphericalHarmonicEncoder as SphericalHarmonicEncoder
-from models.dse.common.stft import inverse_stft, multichannel_stft, sqrt_hann_window
-
 
 
 def _validate_target_dirs(
@@ -54,6 +45,96 @@ def _validate_target_dirs(
     target_dirs = target_dirs.clone()
     target_dirs[:, 0] = torch.remainder(target_dirs[:, 0], 360.0)
     return target_dirs
+
+
+class SphericalHarmonicEncoder(nn.Module):
+    """将 [B] 或 [B, 2] 的 DOA 编码为实部/虚部球谐特征。"""
+
+    def __init__(self, spherical_order: int = 5):
+        """初始化球谐方向编码阶数。"""
+        super().__init__()
+        if not isinstance(spherical_order, int) or spherical_order < 0:
+            raise ValueError("spherical_order 必须为非负整数")
+        self.spherical_order = spherical_order
+        self.output_dim = 2 * (spherical_order + 1) ** 2
+
+    @staticmethod
+    def _associated_legendre(
+        degree: int,
+        order: int,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """递推计算缔合勒让德多项式。"""
+        p_mm = torch.ones_like(x)
+        if order > 0:
+            somx2 = torch.sqrt(torch.clamp(1.0 - x * x, min=0.0))
+            factor = 1.0
+            for _ in range(order):
+                p_mm = p_mm * (-factor) * somx2
+                factor += 2.0
+        if degree == order:
+            return p_mm
+        p_mmp1 = x * (2 * order + 1) * p_mm
+        if degree == order + 1:
+            return p_mmp1
+        p_lm2, p_lm1 = p_mm, p_mmp1
+        for current_degree in range(order + 2, degree + 1):
+            p_lm = (
+                (2 * current_degree - 1) * x * p_lm1
+                - (current_degree + order - 1) * p_lm2
+            ) / (current_degree - order)
+            p_lm2, p_lm1 = p_lm1, p_lm
+        return p_lm1
+
+    def _positive_harmonic(
+        self,
+        degree: int,
+        order: int,
+        cos_colatitude: torch.Tensor,
+        azimuth_rad: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """计算非负阶复球谐函数的实部和虚部。"""
+        legendre = self._associated_legendre(degree, order, cos_colatitude)
+        log_norm = (
+            math.log(2 * degree + 1)
+            - math.log(4 * math.pi)
+            + math.lgamma(degree - order + 1)
+            - math.lgamma(degree + order + 1)
+        )
+        norm = math.exp(0.5 * log_norm)
+        phase = order * azimuth_rad
+        return norm * legendre * torch.cos(phase), norm * legendre * torch.sin(phase)
+
+    def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
+        """输出 [B, 2*(order+1)^2] 的实值球谐条件。"""
+        if target_dirs.ndim == 1:
+            target_dirs = target_dirs[:, None]
+        azimuth_deg = torch.remainder(target_dirs[:, 0].float(), 360.0)
+        elevation_deg = (
+            target_dirs[:, 1].float() if target_dirs.shape[1] == 2 else torch.zeros_like(azimuth_deg)
+        )
+        azimuth_rad = azimuth_deg * (math.pi / 180.0)
+        cos_colatitude = torch.sin(elevation_deg * (math.pi / 180.0)).clamp(-1.0, 1.0)
+
+        real_parts = []
+        imag_parts = []
+        for degree in range(self.spherical_order + 1):
+            for order in range(-degree, degree + 1):
+                real, imag = self._positive_harmonic(
+                    degree,
+                    abs(order),
+                    cos_colatitude,
+                    azimuth_rad,
+                )
+                if order < 0:
+                    sign = -1.0 if abs(order) % 2 else 1.0
+                    real, imag = sign * real, -sign * imag
+                real_parts.append(real)
+                imag_parts.append(imag)
+        return torch.cat(
+            (torch.stack(real_parts, dim=-1), torch.stack(imag_parts, dim=-1)),
+            dim=-1,
+        )
 
 
 class AdaNorm(nn.Module):
@@ -544,7 +625,7 @@ class SCFusionJNF(nn.Module):
         self.sh_order = sh_order
         self.cirm_K = 10.0
         self.cirm_C = 0.1
-        self.register_buffer("window", sqrt_hann_window(stft_length))
+        self.register_buffer("window", torch.sqrt(torch.hann_window(stft_length)))
 
         self.doa_encoder = SphericalHarmonicEncoder(sh_order)
         self.fusion = SoundCompassFusion(
@@ -575,13 +656,36 @@ class SCFusionJNF(nn.Module):
         """将 [B, M, N] 波形转换为 [B, M, F, T] 复数 STFT。"""
         if noisy_td.ndim != 3 or noisy_td.shape[1] != self.n_channels:
             raise ValueError("noisy_td 必须为 [B, n_channels, samples]")
-        return multichannel_stft(noisy_td, self.stft_length, self.stft_shift, self.window)
+        batch, channels, samples = noisy_td.shape
+        spectrum = torch.stft(
+            noisy_td.reshape(batch * channels, samples),
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=True,
+        )
+        return spectrum.reshape(batch, channels, *spectrum.shape[-2:])
 
     def _get_istft(self, stft: torch.Tensor, original_length: int) -> torch.Tensor:
         """将 mic0 复谱恢复为指定长度的时域波形。"""
-        return inverse_stft(
-            stft, self.stft_length, self.stft_shift, self.window, original_length,
+        leading_shape = stft.shape[:-2]
+        if stft.ndim > 3:
+            stft = stft.reshape(math.prod(leading_shape), *stft.shape[-2:])
+        waveform = torch.istft(
+            stft,
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=False,
+            length=original_length,
         )
+        if len(leading_shape) > 1:
+            waveform = waveform.reshape(*leading_shape, original_length)
+        return waveform
 
     def _get_complex_masks_from_stacked(self, compressed_mask: torch.Tensor) -> torch.Tensor:
         """将两通道压缩 CRM 恢复为复数掩码。"""
@@ -619,6 +723,65 @@ class SCFusionJNF(nn.Module):
         speech_mask = self._get_complex_masks_from_stacked(compressed_mask)
         estimated_stft = noisy_stft[:, 0] * speech_mask
         return self._get_istft(estimated_stft, original_length)
+
+
+_COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+
+
+def _print_table(title, columns, rows):
+    """统一左对齐行名、右对齐统计值。"""
+    widths = [
+        max(minimum, len(heading), *(len(row[index]) for row in rows))
+        for index, (heading, minimum) in enumerate(columns)
+    ]
+
+    def format_row(row):
+        """按列宽补齐一行。"""
+        label, *values = row
+        return " | ".join([
+            label.ljust(widths[0]),
+            *(value.rjust(width) for value, width in zip(values, widths[1:])),
+        ])
+
+    header = format_row([heading for heading, _ in columns])
+    rule = "-+-".join("-" * width for width in widths)
+    print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+
+
+def _format_count(value, scale):
+    """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+    return "N/A" if value is None else f"{value / scale:.3f}"
+
+
+def _format_share(value, total):
+    """按未舍入的统计值计算占比。"""
+    return "N/A" if value is None or not total else f"{value / total:.1%}"
+
+
+def _print_complexity_table(title, stats, rows, *, total_key):
+    """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
+    total_macs = stats[f"{total_key}_macs"]
+    total_params = stats[f"{total_key}_params"]
+    formatted = []
+    for label, key in rows:
+        macs = stats.get(f"{key}_macs")
+        params = stats.get(f"{key}_params")
+        if macs is None and params is None:
+            raise KeyError(f"缺少模块 {key} 的复杂度统计")
+        formatted.append((
+            label,
+            _format_count(macs, 1e9),
+            _format_count(params, 1e6),
+            _format_share(macs, total_macs),
+            _format_share(params, total_params),
+        ))
+    columns = (
+        ("Module", 24),
+        *_COUNT_COLUMNS,
+        ("MACs (%)", 10),
+        ("Params (%)", 10),
+    )
+    _print_table(title, columns, formatted)
 
 
 class SCFusionJNFComplexityProfiler:
@@ -675,7 +838,23 @@ class SCFusionJNFComplexityProfiler:
         input_res: tuple[int, ...],
     ) -> tuple[int, int]:
         """使用 ptflops 统计单个模块，并按 batch 缩放 MACs。"""
-        return complexity.profile_module(module, input_res, self.batch_size)
+        try:
+            from ptflops import get_model_complexity_info
+        except ImportError as error:
+            raise ImportError("复杂度统计需要安装 ptflops") from error
+
+        profiled_module = copy.deepcopy(module).cpu().eval()
+        with torch.no_grad():
+            macs, params = get_model_complexity_info(
+                profiled_module,
+                input_res,
+                custom_modules_hooks={},
+                as_strings=False,
+                print_per_layer_stat=False,
+                verbose=False,
+                backend_specific_config={"count_functional": False},
+            )
+        return int(macs * self.batch_size), int(params)
 
     def profile(self) -> dict[str, int | float]:
         """统计前端子模块、可选主干投影、主干和总复杂度。"""
@@ -750,7 +929,7 @@ class SCFusionJNFComplexityProfiler:
             + fe_projection_params
         )
         total_params = frontend_params + fe_params
-        unique_model_params = complexity.count_trainable_parameters(self.model)
+        unique_model_params = sum(parameter.numel() for parameter in self.model.parameters() if parameter.requires_grad)
         if total_params != unique_model_params:
             raise RuntimeError(
                 "分模块参数量之和与模型唯一可训练参数量不一致，请检查参数共享"
@@ -815,7 +994,7 @@ class SCFusionJNFComplexityProfiler:
             spatial_rows = (("SPIN Outer Product", "spin_outer_product"),)
         elif self.model.spatial_feature_mode == "ipd":
             spatial_rows = (("IPD Feature (excluded)", "ipd"),)
-        complexity.print_complexity_table(
+        _print_complexity_table(
             "Frontend Breakdown",
             stats,
             (
@@ -830,7 +1009,7 @@ class SCFusionJNFComplexityProfiler:
             ),
             total_key="frontend",
         )
-        complexity.print_complexity_table(
+        _print_complexity_table(
             "Total Complexity (ptflops)",
             stats,
             (("Frontend", "frontend"), ("FE", "fe"), ("Total", "total")),

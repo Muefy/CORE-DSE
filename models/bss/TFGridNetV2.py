@@ -8,17 +8,10 @@
 # 本文件将前向适配为本项目的多麦波形接口和可变输出路数。
 
 import math
-import sys
-from pathlib import Path
 
 import torch
 from torch import nn
 from torch.nn import functional as F
-
-if __package__ in {None, ""}:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from models.dse.common.stft import inverse_stft, multichannel_stft
 
 
 class LayerNormalization4DCF(nn.Module):
@@ -244,6 +237,35 @@ class TFGridNetV2Separator(nn.Module):
         )
         self.deconv = nn.ConvTranspose2d(emb_dim, 2 * max_sources, 3, padding=1)
 
+    def _get_stft(self, mixture: torch.Tensor) -> torch.Tensor:
+        """将 [B,C,T] 混合波形转换为 [B,C,F,frames] 单边复频谱。"""
+        batch, channels, samples = mixture.shape
+        spectrum = torch.stft(
+            mixture.reshape(batch * channels, samples),
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=True,
+        )
+        return spectrum.reshape(batch, channels, *spectrum.shape[-2:])
+
+    def _get_istft(self, spectrum: torch.Tensor, original_length: int) -> torch.Tensor:
+        """将 [B,S,F,frames] 复频谱还原为指定长度的 [B,S,T] 波形。"""
+        batch, sources, frequencies, frames = spectrum.shape
+        waveform = torch.istft(
+            spectrum.reshape(batch * sources, frequencies, frames),
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=False,
+            length=original_length,
+        )
+        return waveform.reshape(batch, sources, original_length)
+
     def forward(self, mixture: torch.Tensor, *, target_count: int) -> torch.Tensor:
         """归一化混合音量，映射各路复谱，再重建指定路数的波形。"""
         if not isinstance(mixture, torch.Tensor) or not mixture.is_floating_point():
@@ -260,9 +282,7 @@ class TFGridNetV2Separator(nn.Module):
             raise ValueError("mixture 的标准差包含非有限值")
         # 零方差输入用 1 作除数，并在输出恢复时保留原幅度 0。
         divisor = torch.where(amplitude > 0, amplitude, torch.ones_like(amplitude))
-        spectrum = multichannel_stft(
-            mixture / divisor, self.stft_length, self.stft_shift, self.window
-        )
+        spectrum = self._get_stft(mixture / divisor)
         spectrum = spectrum.transpose(2, 3)
         features = torch.cat((spectrum.real, spectrum.imag), dim=1)
         features = self.conv(features)
@@ -273,9 +293,7 @@ class TFGridNetV2Separator(nn.Module):
         mapped = mapped.reshape(batch_size, self.max_sources, 2, frames, frequencies)
         selected = mapped[:, :target_count]
         estimates = torch.complex(selected[:, :, 0], selected[:, :, 1]).transpose(2, 3)
-        waveform = inverse_stft(
-            estimates, self.stft_length, self.stft_shift, self.window, mixture.shape[-1]
-        )
+        waveform = self._get_istft(estimates, mixture.shape[-1])
         return waveform * amplitude
 
 

@@ -6,16 +6,9 @@ https://github.com/sp-uhh/deep-non-linear-filter/blob/ddbd620d8e31f1e20bb93ef09b
 """
 
 import math
-import sys
-from pathlib import Path
 
 import torch
 from torch import Tensor, nn
-
-if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from models.dse.common.stft import inverse_stft, multichannel_stft, sqrt_hann_window
 
 
 class FTJNF(nn.Module):
@@ -97,8 +90,37 @@ class FTJNFSeparator(nn.Module):
         self.max_sources = max_sources
         self.cirm_K = cirm_K
         self.cirm_C = cirm_C
-        self.register_buffer("window", sqrt_hann_window(stft_length))
+        self.register_buffer("window", torch.sqrt(torch.hann_window(stft_length)))
         self.ft_jnf = FTJNF(n_channels, max_sources, n_lstm_hidden1, n_lstm_hidden2, dropout)
+
+    def _get_stft(self, mixture: torch.Tensor) -> torch.Tensor:
+        """将 [B,C,T] 混合波形转换为 [B,C,F,frames] 单边复频谱。"""
+        batch, channels, samples = mixture.shape
+        spectrum = torch.stft(
+            mixture.reshape(batch * channels, samples),
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=True,
+        )
+        return spectrum.reshape(batch, channels, *spectrum.shape[-2:])
+
+    def _get_istft(self, spectrum: torch.Tensor, original_length: int) -> torch.Tensor:
+        """将 [B,S,F,frames] 复频谱还原为指定长度的 [B,S,T] 波形。"""
+        batch, sources, frequencies, frames = spectrum.shape
+        waveform = torch.istft(
+            spectrum.reshape(batch * sources, frequencies, frames),
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=False,
+            length=original_length,
+        )
+        return waveform.reshape(batch, sources, original_length)
 
     def forward(self, mixture: Tensor, *, target_count: int) -> Tensor:
         """按已知人数读取前 S 个掩码，作用于第 0 通道并恢复原长波形。"""
@@ -110,7 +132,7 @@ class FTJNFSeparator(nn.Module):
             raise ValueError(f"mixture 必须为非空 [B,{self.n_channels},N] 波形")
         if mixture.shape[-1] <= self.stft_length // 2:
             raise ValueError("混合波形长度必须大于 STFT 反射填充长度")
-        spectrum = multichannel_stft(mixture, self.stft_length, self.stft_shift, self.window)
+        spectrum = self._get_stft(mixture)
         features = torch.cat((spectrum.real, spectrum.imag), dim=1)
         masks = self.ft_jnf(features)[:, :target_count]
         compressed = torch.complex(masks[:, :, 0], masks[:, :, 1])
@@ -119,9 +141,7 @@ class FTJNFSeparator(nn.Module):
             / (self.cirm_K + self.cirm_K * compressed)
         )
         estimate = spectrum[:, :1] * complex_masks
-        return inverse_stft(
-            estimate, self.stft_length, self.stft_shift, self.window, mixture.shape[-1],
-        )
+        return self._get_istft(estimate, mixture.shape[-1])
 
 
 if __name__ == "__main__":

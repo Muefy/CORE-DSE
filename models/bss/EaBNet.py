@@ -6,16 +6,8 @@ https://github.com/Andong-Li-speech/EaBNet/blob/719f764bbc5128df8cf5eaf59d91e7a2
 采用 U²-Net、S-TCN 与复系数跨麦求和，每个输出源使用独立的一组滤波系数。
 """
 
-if __name__ == "__main__" and not __package__:
-    import sys
-    from pathlib import Path
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
 import torch
 from torch import nn
-
-from models.dse.common.stft import inverse_stft, multichannel_stft, sqrt_hann_window
 
 
 class U2NetEncoder(nn.Module):
@@ -432,7 +424,7 @@ class EaBNetSeparator(nn.Module):
         self.n_channels = n_channels
         self.max_sources = max_sources
         self.bf_type = bf_type
-        self.register_buffer("window", sqrt_hann_window(stft_length))
+        self.register_buffer("window", torch.sqrt(torch.hann_window(stft_length)))
 
         base_channels = 64
         embed_dim = 64
@@ -524,6 +516,35 @@ class EaBNetSeparator(nn.Module):
         estimated_imag = (weight_real * mixture_imag + weight_imag * mixture_real).sum(dim=-1)
         return torch.complex(estimated_real, estimated_imag).permute(0, 3, 2, 1).contiguous()
 
+    def _get_stft(self, mixture: torch.Tensor) -> torch.Tensor:
+        """将 [B,C,T] 混合波形转换为 [B,C,F,frames] 单边复频谱。"""
+        batch, channels, samples = mixture.shape
+        spectrum = torch.stft(
+            mixture.reshape(batch * channels, samples),
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=True,
+        )
+        return spectrum.reshape(batch, channels, *spectrum.shape[-2:])
+
+    def _get_istft(self, spectrum: torch.Tensor, original_length: int) -> torch.Tensor:
+        """将 [B,S,F,frames] 复频谱还原为指定长度的 [B,S,T] 波形。"""
+        batch, sources, frequencies, frames = spectrum.shape
+        waveform = torch.istft(
+            spectrum.reshape(batch * sources, frequencies, frames),
+            self.stft_length,
+            self.stft_shift,
+            window=self.window,
+            center=True,
+            onesided=True,
+            return_complex=False,
+            length=original_length,
+        )
+        return waveform.reshape(batch, sources, original_length)
+
     def forward(self, mixture: torch.Tensor, *, target_count: int) -> torch.Tensor:
         """对混合波形执行 STFT、复数波束形成与逐源 iSTFT。"""
         if (
@@ -539,9 +560,9 @@ class EaBNetSeparator(nn.Module):
         samples = mixture.shape[-1]
         if samples <= self.stft_length // 2:
             raise ValueError("混合波形长度必须大于 STFT 反射填充长度")
-        spectrum = multichannel_stft(mixture, self.stft_length, self.stft_shift, self.window)
+        spectrum = self._get_stft(mixture)
         estimated = self._separate_spectrum(spectrum, target_count)
-        return inverse_stft(estimated, self.stft_length, self.stft_shift, self.window, samples)
+        return self._get_istft(estimated, samples)
 
 
 if __name__ == "__main__":
