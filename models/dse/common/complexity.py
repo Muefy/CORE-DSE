@@ -1,4 +1,42 @@
-"""统一打印模型的计算量、参数量和占比。"""
+"""为模型复杂度自检提供通用计数和表格排版。"""
+
+import copy
+
+import torch
+from torch import nn
+
+
+def profile_module(
+    module: nn.Module,
+    input_res: tuple[int, ...],
+    batch_size: int,
+    custom_modules_hooks: dict | None = None,
+) -> tuple[int, int]:
+    """使用 ptflops 测量模块，并按批量大小换算 MACs。"""
+    try:
+        from ptflops import get_model_complexity_info
+    except ImportError as error:
+        raise ImportError("复杂度统计需要安装 ptflops") from error
+
+    profiled_module = copy.deepcopy(module).cpu().eval()
+    hooks = {} if custom_modules_hooks is None else custom_modules_hooks
+    with torch.no_grad():
+        macs, params = get_model_complexity_info(
+            profiled_module,
+            input_res,
+            custom_modules_hooks=hooks,
+            as_strings=False,
+            print_per_layer_stat=False,
+            verbose=False,
+            backend_specific_config={"count_functional": False},
+        )
+    return int(macs * batch_size), int(params)
+
+
+def count_trainable_parameters(module: nn.Module) -> int:
+    """返回模块去重后的可训练参数量。"""
+    return sum(parameter.numel() for parameter in module.parameters() if parameter.requires_grad)
+
 
 _COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
 

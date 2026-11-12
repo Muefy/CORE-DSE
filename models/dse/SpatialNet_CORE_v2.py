@@ -1,9 +1,10 @@
-"""SpatialNet-CORE v4：支持逐层条件注入和可配置的轻量 LGM。
+"""SpatialNet-CORE v2：支持条件融合与 LGM 消融。
 
-前端与各 SpatialNetLayer 的独立 ConditionFusionBlock 共享 LGM 配置。
+当前版本新增 TF-GCA/FiLM 条件融合切换，并支持独立开启或关闭 LGM。
 """
 
-import copy
+import sys
+from pathlib import Path
 import math
 from typing import Optional, Tuple
 
@@ -13,13 +14,16 @@ from torch import Tensor, nn
 from torch.nn import MultiheadAttention
 from torch.nn.parameter import Parameter
 
+# 直接运行模型脚本时，从当前仓库或冻结源码根目录导入工具。
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-CONDITION_ENCODING_TYPES = (
-    "one_hot",
-    "complex_exp",
-    "fourier",
-    "spherical_harmonic",
-)
+from models.dse.common import complexity
+from models.dse.common.doa_encoder import CONDITION_ENCODING_TYPES, ConditionEncoder
+from models.dse.common.stft import inverse_stft, multichannel_stft, sqrt_hann_window
+
+
+
 TF_GCA_MODES = (
     "standard_folded",
     "standard_explicit",
@@ -39,330 +43,9 @@ LGM_CONV_MODES = (
     "2D-GConv",
 )
 
-def _validate_ffn_multiplier(ffn_multiplier: float) -> float:
-    """校验并规范化 LGM 的隐藏通道扩张比例。"""
-    if (
-        not isinstance(ffn_multiplier, (int, float))
-        or isinstance(ffn_multiplier, bool)
-        or not math.isfinite(float(ffn_multiplier))
-        or ffn_multiplier <= 0
-    ):
-        raise ValueError(
-            "ffn_multiplier 必须为有限正数，"
-            f"当前为 {ffn_multiplier}"
-        )
-    return float(ffn_multiplier)
-
-
 def _channel_layer_norm(x: torch.Tensor, norm: nn.LayerNorm) -> torch.Tensor:
     """对 [B, C, F, T] 张量的通道维应用 LayerNorm。"""
     return norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2).contiguous()
-
-
-def _validate_planar_target_dirs(target_dirs: torch.Tensor) -> torch.Tensor:
-    """校验水平面 [B] DOA，并返回规范化到一周内的方位角。"""
-    if not isinstance(target_dirs, torch.Tensor):
-        raise TypeError("target_dirs 必须是 torch.Tensor")
-    if target_dirs.ndim != 1:
-        raise ValueError(
-            "one_hot、complex_exp 和 fourier 仅支持 [B] 水平面 DOA，"
-            f"当前形状为 {tuple(target_dirs.shape)}"
-        )
-    azimuth_deg = target_dirs.float()
-    if azimuth_deg.numel() == 0:
-        raise ValueError("target_dirs 的 batch 维不能为空")
-    if not torch.isfinite(azimuth_deg).all():
-        raise ValueError("target_dirs 的方位角不能包含 NaN 或 Inf")
-    return torch.remainder(azimuth_deg, 360.0)
-
-
-class _OneHotEncoder(nn.Module):
-    """将水平面 DOA 量化为等间隔方向类别的 one-hot 向量。
-
-    参数:
-        num_classes: 一周内划分的方向类别数。
-    """
-
-    def __init__(self, num_classes: int = 360):
-        super().__init__()
-        if (
-            not isinstance(num_classes, int)
-            or isinstance(num_classes, bool)
-            or num_classes <= 0
-        ):
-            raise ValueError(f"num_classes 必须为正整数，当前为 {num_classes}")
-        self.num_classes = num_classes
-        self.output_dim = num_classes
-
-    def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
-        """将 [B] 方位角编码为 [B, num_classes] one-hot 特征。"""
-        azimuth_deg = _validate_planar_target_dirs(target_dirs)
-        direction_indices = torch.round(
-            azimuth_deg * self.num_classes / 360.0
-        ).long()
-        direction_indices = torch.remainder(
-            direction_indices,
-            self.num_classes,
-        )
-        return torch.nn.functional.one_hot(
-            direction_indices,
-            self.num_classes,
-        ).float()
-
-
-class _ComplexExponentialEncoder(nn.Module):
-    """使用 STFT 数字频率生成水平面 DOA 的复指数编码。
-
-    参数:
-        stft_length: 编码频率网格对应的 STFT 点数。
-        sample_rate: 编码频率网格对应的采样率。
-    """
-
-    def __init__(self, stft_length: int = 512, sample_rate: int = 16000):
-        super().__init__()
-        if stft_length <= 0:
-            raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
-        if sample_rate <= 0:
-            raise ValueError(f"sample_rate 必须为正数，当前为 {sample_rate}")
-        self.output_dim = 2 * (stft_length // 2 + 1)
-        frequency_hz = torch.fft.rfftfreq(
-            stft_length,
-            d=1.0 / float(sample_rate),
-        )
-        self.register_buffer(
-            "digital_frequency_cycles",
-            frequency_hz / float(sample_rate),
-            persistent=False,
-        )
-
-    def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
-        """将 [B] 方位角编码为复指数的实部和虚部拼接。"""
-        azimuth_deg = _validate_planar_target_dirs(target_dirs)
-        theta_cycles = azimuth_deg / 360.0
-        phase = (
-            2.0
-            * math.pi
-            * theta_cycles.unsqueeze(-1)
-            * self.digital_frequency_cycles
-        )
-        return torch.cat((torch.cos(phase), torch.sin(phase)), dim=-1)
-
-
-class _FourierEncoder(nn.Module):
-    """使用前 K 阶正余弦函数生成水平面 DOA 的 Fourier 编码。
-
-    参数:
-        fourier_order: Fourier 编码采用的最高展开阶数。
-    """
-
-    def __init__(self, fourier_order: int = 16):
-        super().__init__()
-        if (
-            not isinstance(fourier_order, int)
-            or isinstance(fourier_order, bool)
-            or fourier_order <= 0
-        ):
-            raise ValueError(f"fourier_order 必须为正整数，当前为 {fourier_order}")
-        self.fourier_order = fourier_order
-        self.output_dim = 2 * fourier_order
-        self.register_buffer(
-            "fourier_orders",
-            torch.arange(1, fourier_order + 1, dtype=torch.float32),
-            persistent=False,
-        )
-
-    def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
-        """将 [B] 方位角编码为 [B, 2K] Fourier 周期特征。"""
-        azimuth_deg = _validate_planar_target_dirs(target_dirs)
-        theta_cycles = azimuth_deg / 360.0
-        phase = (
-            2.0
-            * math.pi
-            * theta_cycles.unsqueeze(-1)
-            * self.fourier_orders
-        )
-        return torch.cat((torch.cos(phase), torch.sin(phase)), dim=-1)
-
-
-class _SphericalHarmonicEncoder(nn.Module):
-    """将一维或二维 DOA 编码为复球谐系数的实值堆叠。"""
-
-    def __init__(self, spherical_order: int = 7):
-        super().__init__()
-        if spherical_order < 0:
-            raise ValueError(
-                f"spherical_order 必须为非负整数，当前为 {spherical_order}"
-            )
-
-        self.spherical_order = spherical_order
-        self.output_dim = 2 * (spherical_order + 1) ** 2
-
-    def _associated_legendre(
-        self,
-        degree: int,
-        order: int,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
-        """递推计算给定阶数的缔合勒让德多项式。"""
-        p_mm = torch.ones_like(x)
-        if order > 0:
-            somx2 = torch.sqrt(torch.clamp(1.0 - x * x, min=0.0))
-            factor = 1.0
-            for _ in range(order):
-                p_mm = p_mm * (-factor) * somx2
-                factor += 2.0
-
-        if degree == order:
-            return p_mm
-
-        p_mmp1 = x * (2 * order + 1) * p_mm
-        if degree == order + 1:
-            return p_mmp1
-
-        p_lm2 = p_mm
-        p_lm1 = p_mmp1
-        for current_degree in range(order + 2, degree + 1):
-            p_lm = (
-                (2 * current_degree - 1) * x * p_lm1
-                - (current_degree + order - 1) * p_lm2
-            ) / (current_degree - order)
-            p_lm2 = p_lm1
-            p_lm1 = p_lm
-        return p_lm1
-
-    def _positive_spherical_harmonic(
-        self,
-        degree: int,
-        order: int,
-        cos_colatitude: torch.Tensor,
-        azimuth_rad: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """计算非负阶复球谐函数的实部和虚部。"""
-        legendre = self._associated_legendre(degree, order, cos_colatitude)
-        log_norm = (
-            math.log(2 * degree + 1)
-            - math.log(4.0 * math.pi)
-            + math.lgamma(degree - order + 1)
-            - math.lgamma(degree + order + 1)
-        )
-        norm = math.exp(0.5 * log_norm)
-        phase = order * azimuth_rad
-        return (
-            norm * legendre * torch.cos(phase),
-            norm * legendre * torch.sin(phase),
-        )
-
-    def _split_target_dirs(
-        self,
-        target_dirs: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """解析 [B] 或 [B, 2] 形式的方位角和俯仰角。"""
-        if not isinstance(target_dirs, torch.Tensor):
-            raise TypeError("target_dirs 必须是 torch.Tensor")
-        if target_dirs.ndim == 1:
-            azimuth_deg = target_dirs.float()
-            elevation_deg = torch.zeros_like(azimuth_deg)
-        elif target_dirs.ndim == 2 and target_dirs.shape[1] == 2:
-            azimuth_deg = target_dirs[:, 0].float()
-            elevation_deg = target_dirs[:, 1].float()
-        else:
-            raise ValueError(
-                "target_dirs 必须为 [B] 或 [B, 2]，"
-                f"当前形状为 {tuple(target_dirs.shape)}"
-            )
-
-        if azimuth_deg.numel() == 0:
-            raise ValueError("target_dirs 的 batch 维不能为空")
-        if not torch.isfinite(azimuth_deg).all() or not torch.isfinite(
-            elevation_deg
-        ).all():
-            raise ValueError("target_dirs 不能包含 NaN 或 Inf")
-        if torch.any((elevation_deg < -90.0) | (elevation_deg > 90.0)):
-            raise ValueError("目标俯仰角必须位于 [-90, 90] 度")
-
-        return torch.remainder(azimuth_deg, 360.0), elevation_deg
-
-    def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
-        """输出 [B, 2 * (spherical_order + 1)^2] 球谐条件特征。"""
-        azimuth_deg, elevation_deg = self._split_target_dirs(target_dirs)
-        azimuth_rad = azimuth_deg * (math.pi / 180.0)
-        elevation_rad = elevation_deg * (math.pi / 180.0)
-        cos_colatitude = torch.sin(elevation_rad).clamp(-1.0, 1.0)
-
-        real_parts = []
-        imag_parts = []
-        for degree in range(self.spherical_order + 1):
-            for order in range(-degree, degree + 1):
-                abs_order = abs(order)
-                real, imag = self._positive_spherical_harmonic(
-                    degree,
-                    abs_order,
-                    cos_colatitude,
-                    azimuth_rad,
-                )
-                if order < 0:
-                    sign = -1.0 if abs_order % 2 else 1.0
-                    real = sign * real
-                    imag = -sign * imag
-                real_parts.append(real)
-                imag_parts.append(imag)
-
-        return torch.cat(
-            (torch.stack(real_parts, dim=-1), torch.stack(imag_parts, dim=-1)),
-            dim=-1,
-        )
-
-
-class ConditionEncoder(nn.Module):
-    """将原始 DOA 转换为供 CE 分支 使用的多类型条件特征。
-
-    参数:
-        encoding_type: 条件编码类型，支持 one-hot、复指数、Fourier 和球谐。
-        one_hot_num_classes: one-hot 编码的方向类别数。
-        fourier_order: Fourier 编码采用的最高展开阶数。
-        spherical_order: 球谐编码阶数，默认 7 阶，对应 128 维输出。
-        stft_length: 复指数编码使用的 STFT 点数。
-        sample_rate: 复指数编码使用的采样率。
-    """
-
-    def __init__(
-        self,
-        encoding_type: str = "spherical_harmonic",
-        one_hot_num_classes: int = 360,
-        fourier_order: int = 16,
-        spherical_order: int = 7,
-        stft_length: int = 512,
-        sample_rate: int = 16000,
-    ):
-        super().__init__()
-        if encoding_type not in CONDITION_ENCODING_TYPES:
-            raise ValueError(
-                f"encoding_type 必须是 {CONDITION_ENCODING_TYPES} 之一，"
-                f"当前为 {encoding_type!r}"
-            )
-
-        if encoding_type == "one_hot":
-            self.encoder = _OneHotEncoder(
-                num_classes=one_hot_num_classes,
-            )
-        elif encoding_type == "complex_exp":
-            self.encoder = _ComplexExponentialEncoder(
-                stft_length=stft_length,
-                sample_rate=sample_rate,
-            )
-        elif encoding_type == "fourier":
-            self.encoder = _FourierEncoder(
-                fourier_order=fourier_order,
-            )
-        else:
-            self.encoder = _SphericalHarmonicEncoder(
-                spherical_order=spherical_order,
-            )
-        self.output_dim = self.encoder.output_dim
-
-    def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
-        """按所选编码类型处理 DOA，并返回 [B, output_dim] 条件特征。"""
-        return self.encoder(target_dirs)
 
 
 class FiLM(nn.Module):
@@ -828,16 +511,11 @@ class LGM(nn.Module):
 
     参数:
         hidden_dim: 输入和输出特征通道数 C。
-        ffn_multiplier: FFN 内部通道相对 hidden_dim 的扩张倍数，可取正小数。
+        ffn_multiplier: FFN 内部通道相对 hidden_dim 的扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
         conv_mode: 局部建模卷积类型。
         conv_groups: 分组数；为 None 时采用 ffn_hidden_dim，实现深度卷积。
-        projection_groups: 输入与输出 1x1 投影共用的分组数，1 表示密集投影。
-        use_channel_shuffle: 是否在输入投影前执行无参数 Channel Shuffle。
-        bypass_ratio: 旁路隐藏通道比例；0 表示不启用局部/旁路双路径。
-        use_low_rank_fusion: 是否在输出投影前启用低秩跨组残差融合。
-        low_rank_dim: 低秩融合的中间通道数。
         dropout: 门控乘积后的丢弃概率。
         norm_eps: 子模块 LayerNorm 的数值稳定项。
         bias: Conv2d 投影和分组卷积是否使用偏置。
@@ -846,16 +524,11 @@ class LGM(nn.Module):
     def __init__(
         self,
         hidden_dim: int,
-        ffn_multiplier: float = 1.0,
+        ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         conv_mode: str = "T-GConv",
         conv_groups: int | None = None,
-        projection_groups: int = 1,
-        use_channel_shuffle: bool = False,
-        bypass_ratio: float = 0.0,
-        use_low_rank_fusion: bool = False,
-        low_rank_dim: int | None = 16,
         dropout: float = 0.0,
         norm_eps: float = 1.0e-5,
         bias: bool = True,
@@ -863,7 +536,8 @@ class LGM(nn.Module):
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
-        ffn_multiplier = _validate_ffn_multiplier(ffn_multiplier)
+        if ffn_multiplier <= 0:
+            raise ValueError(f"ffn_multiplier 必须为正数，当前为 {ffn_multiplier}")
         if conv_mode not in LGM_CONV_MODES:
             raise ValueError(
                 f"conv_mode 必须是 {LGM_CONV_MODES} 之一，"
@@ -873,79 +547,21 @@ class LGM(nn.Module):
             raise ValueError(f"dropout 必须位于 [0, 1]，当前为 {dropout}")
         if norm_eps <= 0:
             raise ValueError(f"norm_eps 必须为正数，当前为 {norm_eps}")
-        if (
-            not isinstance(projection_groups, int)
-            or isinstance(projection_groups, bool)
-            or projection_groups <= 0
-        ):
-            raise ValueError(
-                "projection_groups 必须为正整数，" f"当前为 {projection_groups}"
-            )
-        if not isinstance(use_channel_shuffle, bool):
-            raise TypeError("use_channel_shuffle 必须是 bool")
-        if not 0.0 <= bypass_ratio < 1.0:
-            raise ValueError("bypass_ratio 必须位于 [0, 1)，当前为 " f"{bypass_ratio}")
-        if not isinstance(use_low_rank_fusion, bool):
-            raise TypeError("use_low_rank_fusion 必须是 bool")
-        if low_rank_dim is not None and (
-            not isinstance(low_rank_dim, int)
-            or isinstance(low_rank_dim, bool)
-            or low_rank_dim <= 0
-        ):
-            raise ValueError(
-                "low_rank_dim 必须为正整数或 None，" f"当前为 {low_rank_dim}"
-            )
 
         self.hidden_dim = hidden_dim
-        self.ffn_multiplier = ffn_multiplier
-        self.ffn_hidden_dim = max(
-            1, int(round(hidden_dim * self.ffn_multiplier))
-        )
+        self.ffn_hidden_dim = hidden_dim * ffn_multiplier
         self.temporal_kernel_size = temporal_kernel_size
         self.frequency_kernel_size = frequency_kernel_size
         self.conv_mode = conv_mode
-        self.projection_groups = projection_groups
-        self.use_channel_shuffle = use_channel_shuffle
-        self.bypass_ratio = bypass_ratio
-        self.use_low_rank_fusion = use_low_rank_fusion
-        self.low_rank_dim = low_rank_dim
-
-        if hidden_dim % projection_groups != 0:
-            raise ValueError(
-                f"hidden_dim ({hidden_dim}) 必须能被 projection_groups "
-                f"({projection_groups}) 整除"
-            )
-        if self.ffn_hidden_dim % projection_groups != 0:
-            raise ValueError(
-                f"ffn_hidden_dim ({self.ffn_hidden_dim}) 必须能被 "
-                f"projection_groups ({projection_groups}) 整除"
-            )
-        self.group_hidden_dim = self.ffn_hidden_dim // projection_groups
-        self.bypass_hidden_dim = 0
-        self.local_hidden_dim = self.ffn_hidden_dim
-        if bypass_ratio > 0.0:
-            self.bypass_hidden_dim = round(self.group_hidden_dim * bypass_ratio)
-            if not 0 < self.bypass_hidden_dim < self.group_hidden_dim:
-                raise ValueError(
-                    "bypass_ratio 在当前 ffn_hidden_dim/projection_groups 下 "
-                    "必须产生至少 1 个旁路和 1 个局部通道"
-                )
-            self.local_hidden_dim = self.ffn_hidden_dim - (
-                self.bypass_hidden_dim * projection_groups
-            )
-        self.conv_groups = self.local_hidden_dim if conv_groups is None else conv_groups
-        if use_low_rank_fusion and (
-            low_rank_dim is None or low_rank_dim > self.ffn_hidden_dim
-        ):
-            raise ValueError(
-                "启用低秩融合时，low_rank_dim 必须位于 " f"[1, {self.ffn_hidden_dim}]"
-            )
+        self.conv_groups = (
+            self.ffn_hidden_dim if conv_groups is None else conv_groups
+        )
 
         if self.conv_groups <= 0:
             raise ValueError(f"conv_groups 必须为正数，当前为 {self.conv_groups}")
-        if conv_mode != "SwiGLU" and self.local_hidden_dim % self.conv_groups != 0:
+        if conv_mode != "SwiGLU" and self.ffn_hidden_dim % self.conv_groups != 0:
             raise ValueError(
-                f"local_hidden_dim ({self.local_hidden_dim}) 必须能被 conv_groups "
+                f"ffn_hidden_dim ({self.ffn_hidden_dim}) 必须能被 conv_groups "
                 f"({self.conv_groups}) 整除"
             )
 
@@ -955,13 +571,15 @@ class LGM(nn.Module):
             temporal_kernel_size <= 0 or temporal_kernel_size % 2 == 0
         ):
             raise ValueError(
-                "temporal_kernel_size 必须为正奇数，" f"当前为 {temporal_kernel_size}"
+                "temporal_kernel_size 必须为正奇数，"
+                f"当前为 {temporal_kernel_size}"
             )
         if conv_mode in frequency_modes and (
             frequency_kernel_size <= 0 or frequency_kernel_size % 2 == 0
         ):
             raise ValueError(
-                "frequency_kernel_size 必须为正奇数，" f"当前为 {frequency_kernel_size}"
+                "frequency_kernel_size 必须为正奇数，"
+                f"当前为 {frequency_kernel_size}"
             )
 
         self.norm = nn.LayerNorm(hidden_dim, eps=norm_eps)
@@ -969,7 +587,6 @@ class LGM(nn.Module):
             hidden_dim,
             2 * self.ffn_hidden_dim,
             kernel_size=1,
-            groups=projection_groups,
             bias=bias,
         )
         self.temporal_group_conv = None
@@ -978,8 +595,8 @@ class LGM(nn.Module):
 
         if conv_mode in {"T-GConv", "TF-DPGConv", "FT-DPGConv"}:
             self.temporal_group_conv = nn.Conv2d(
-                self.local_hidden_dim,
-                self.local_hidden_dim,
+                self.ffn_hidden_dim,
+                self.ffn_hidden_dim,
                 kernel_size=(1, temporal_kernel_size),
                 padding=(0, temporal_kernel_size // 2),
                 groups=self.conv_groups,
@@ -987,8 +604,8 @@ class LGM(nn.Module):
             )
         if conv_mode in {"F-GConv", "TF-DPGConv", "FT-DPGConv"}:
             self.frequency_group_conv = nn.Conv2d(
-                self.local_hidden_dim,
-                self.local_hidden_dim,
+                self.ffn_hidden_dim,
+                self.ffn_hidden_dim,
                 kernel_size=(frequency_kernel_size, 1),
                 padding=(frequency_kernel_size // 2, 0),
                 groups=self.conv_groups,
@@ -996,8 +613,8 @@ class LGM(nn.Module):
             )
         if conv_mode == "2D-GConv":
             self.group_conv_2d = nn.Conv2d(
-                self.local_hidden_dim,
-                self.local_hidden_dim,
+                self.ffn_hidden_dim,
+                self.ffn_hidden_dim,
                 kernel_size=(frequency_kernel_size, temporal_kernel_size),
                 padding=(frequency_kernel_size // 2, temporal_kernel_size // 2),
                 groups=self.conv_groups,
@@ -1010,25 +627,8 @@ class LGM(nn.Module):
             self.ffn_hidden_dim,
             hidden_dim,
             kernel_size=1,
-            groups=projection_groups,
             bias=bias,
         )
-        self.low_rank_down = None
-        self.low_rank_up = None
-        if use_low_rank_fusion:
-            self.low_rank_down = nn.Conv2d(
-                self.ffn_hidden_dim,
-                low_rank_dim,
-                kernel_size=1,
-                bias=False,
-            )
-            self.low_rank_up = nn.Conv2d(
-                low_rank_dim,
-                self.ffn_hidden_dim,
-                kernel_size=1,
-                bias=False,
-            )
-            nn.init.zeros_(self.low_rank_up.weight)
 
     def _apply_content_convolution(self, content: torch.Tensor) -> torch.Tensor:
         """按配置的卷积模式处理 Content 分支。"""
@@ -1044,90 +644,6 @@ class LGM(nn.Module):
             return self.group_conv_2d(content)
         return content
 
-    @staticmethod
-    def _channel_shuffle(x: torch.Tensor, groups: int) -> torch.Tensor:
-        """按通道分组重排特征，促进后续分组投影的组间交换。"""
-        if groups == 1:
-            return x
-        n_batch, n_channel, n_freq, n_times = x.shape
-        channels_per_group = n_channel // groups
-        return (
-            x.reshape(n_batch, groups, channels_per_group, n_freq, n_times)
-            .transpose(1, 2)
-            .contiguous()
-            .reshape(n_batch, n_channel, n_freq, n_times)
-        )
-
-    def _split_projection(
-        self, projected: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """按分组维度拆分输入投影得到 content 与 gate。"""
-        if self.projection_groups == 1:
-            return projected.chunk(2, dim=1)
-        n_batch, _, n_freq, n_times = projected.shape
-        grouped = projected.reshape(
-            n_batch,
-            self.projection_groups,
-            2 * self.group_hidden_dim,
-            n_freq,
-            n_times,
-        )
-        content = grouped[:, :, : self.group_hidden_dim]
-        gate = grouped[:, :, self.group_hidden_dim :]
-        return (
-            content.reshape(n_batch, self.ffn_hidden_dim, n_freq, n_times),
-            gate.reshape(n_batch, self.ffn_hidden_dim, n_freq, n_times),
-        )
-
-    def _apply_dual_path(
-        self, content: torch.Tensor, gate: torch.Tensor
-    ) -> torch.Tensor:
-        """执行局部卷积子组与旁路子组的门控融合。"""
-        if self.bypass_hidden_dim == 0:
-            content = self._apply_content_convolution(content)
-            return content * self.gate_activation(gate)
-
-        n_batch, _, n_freq, n_times = content.shape
-        content = content.reshape(
-            n_batch,
-            self.projection_groups,
-            self.group_hidden_dim,
-            n_freq,
-            n_times,
-        )
-        gate = gate.reshape_as(content)
-        local_width = self.group_hidden_dim - self.bypass_hidden_dim
-        local_content = content[:, :, :local_width]
-        bypass_content = content[:, :, local_width:]
-        local_gate = gate[:, :, :local_width]
-        bypass_gate = gate[:, :, local_width:]
-        local_content = self._apply_content_convolution(
-            local_content.reshape(n_batch, self.local_hidden_dim, n_freq, n_times)
-        )
-        local_gate = local_gate.reshape(n_batch, self.local_hidden_dim, n_freq, n_times)
-        bypass_content = bypass_content.reshape(
-            n_batch,
-            self.bypass_hidden_dim * self.projection_groups,
-            n_freq,
-            n_times,
-        )
-        bypass_gate = bypass_gate.reshape_as(bypass_content)
-        local_feature = local_content * self.gate_activation(local_gate)
-        bypass_feature = bypass_content * self.gate_activation(bypass_gate)
-        local_feature = local_feature.reshape(
-            n_batch, self.projection_groups, local_width, n_freq, n_times
-        )
-        bypass_feature = bypass_feature.reshape(
-            n_batch,
-            self.projection_groups,
-            self.bypass_hidden_dim,
-            n_freq,
-            n_times,
-        )
-        return torch.cat((local_feature, bypass_feature), dim=2).reshape(
-            n_batch, self.ffn_hidden_dim, n_freq, n_times
-        )
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """处理 [B, C, F, T] 特征并返回同形状的残差输出。"""
         if x.ndim != 4 or x.shape[1] != self.hidden_dim:
@@ -1138,14 +654,9 @@ class LGM(nn.Module):
 
         residual = x
         normalized = _channel_layer_norm(x, self.norm)
-        if self.use_channel_shuffle:
-            normalized = self._channel_shuffle(normalized, self.projection_groups)
-        content, gate = self._split_projection(self.input_projection(normalized))
-        gated_feature = self._apply_dual_path(content, gate)
-        if self.low_rank_down is not None:
-            gated_feature = gated_feature + self.low_rank_up(
-                self.low_rank_down(gated_feature)
-            )
+        content, gate = self.input_projection(normalized).chunk(2, dim=1)
+        content = self._apply_content_convolution(content)
+        gated_feature = content * self.gate_activation(gate)
         output = self.output_projection(self.inner_dropout(gated_feature))
         return residual + output
 
@@ -1154,10 +665,6 @@ class LGM(nn.Module):
         return (
             f"hidden_dim={self.hidden_dim}, ffn_hidden_dim={self.ffn_hidden_dim}, "
             f"conv_mode={self.conv_mode!r}, conv_groups={self.conv_groups}, "
-            f"projection_groups={self.projection_groups}, "
-            f"channel_shuffle={self.use_channel_shuffle}, "
-            f"bypass_ratio={self.bypass_ratio}, "
-            f"low_rank_dim={self.low_rank_dim if self.use_low_rank_fusion else None}, "
             f"frequency_kernel_size={self.frequency_kernel_size}, "
             f"temporal_kernel_size={self.temporal_kernel_size}"
         )
@@ -1173,16 +680,11 @@ class ConditionFusionBlock(nn.Module):
         tf_gca_mode: TF-GCA 的 Q/K/V 计算模式。
         num_heads: TF-GCA 的注意力头数。
         use_lgm: 是否在条件融合后启用 LGM。
-        ffn_multiplier: LGM 的内部通道扩张倍数，可取正小数。
+        ffn_multiplier: LGM 的内部通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
         conv_mode: LGM 卷积模式，默认使用 T-GConv。
         conv_groups: 分组卷积组数；为 None 时自动采用深度卷积。
-        projection_groups: 输入与输出投影共用的分组数。
-        use_channel_shuffle: 是否在投影前执行 Channel Shuffle。
-        bypass_ratio: 旁路隐藏通道比例，0 表示关闭双路径。
-        use_low_rank_fusion: 是否启用低秩跨组残差融合。
-        low_rank_dim: 低秩融合中间通道数。
         dropout: 条件融合层与 LGM 共享的丢弃概率。
 
     输入:
@@ -1198,16 +700,11 @@ class ConditionFusionBlock(nn.Module):
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
         use_lgm: bool = True,
-        ffn_multiplier: float = 1.0,
+        ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         conv_mode: str = "T-GConv",
         conv_groups: int | None = None,
-        projection_groups: int = 1,
-        use_channel_shuffle: bool = False,
-        bypass_ratio: float = 0.0,
-        use_low_rank_fusion: bool = False,
-        low_rank_dim: int | None = 16,
         dropout: float = 0.0,
     ):
         super().__init__()
@@ -1218,7 +715,6 @@ class ConditionFusionBlock(nn.Module):
             )
         if not isinstance(use_lgm, bool):
             raise TypeError("use_lgm 必须是 bool")
-        ffn_multiplier = _validate_ffn_multiplier(ffn_multiplier)
 
         self.condition_fusion_type = condition_fusion_type
         self.use_lgm = use_lgm
@@ -1250,11 +746,6 @@ class ConditionFusionBlock(nn.Module):
                 frequency_kernel_size=frequency_kernel_size,
                 conv_mode=conv_mode,
                 conv_groups=conv_groups,
-                projection_groups=projection_groups,
-                use_channel_shuffle=use_channel_shuffle,
-                bypass_ratio=bypass_ratio,
-                use_low_rank_fusion=use_low_rank_fusion,
-                low_rank_dim=low_rank_dim,
                 dropout=dropout,
             )
             if use_lgm
@@ -1285,16 +776,11 @@ class CoarseExtractorBranch(nn.Module):
         tf_gca_mode: 每个 条件融合块 使用的 TF-GCA 计算模式。
         num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
         use_lgm: 是否在每个 条件融合块 中启用 LGM。
-        ffn_multiplier: 每个 LGM 的隐藏通道扩张倍数，可取正小数。
+        ffn_multiplier: 每个 LGM 的隐藏通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
         conv_mode: LGM 的卷积模式。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
-        projection_groups: 所有 条件融合块 的投影分组数。
-        use_channel_shuffle: 是否在所有 条件融合块 中启用 Channel Shuffle。
-        bypass_ratio: 所有 条件融合块 的旁路隐藏通道比例。
-        use_low_rank_fusion: 是否在所有 条件融合块 中启用低秩融合。
-        low_rank_dim: 所有 条件融合块 的低秩融合中间通道数。
         dropout: 所有 条件融合块 共享的丢弃概率配置。
 
     输入:
@@ -1311,16 +797,11 @@ class CoarseExtractorBranch(nn.Module):
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
         use_lgm: bool = True,
-        ffn_multiplier: float = 1.0,
+        ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         conv_mode: str = "T-GConv",
         conv_groups: int | None = None,
-        projection_groups: int = 1,
-        use_channel_shuffle: bool = False,
-        bypass_ratio: float = 0.0,
-        use_low_rank_fusion: bool = False,
-        low_rank_dim: int | None = 16,
         dropout: float = 0.0,
     ):
         super().__init__()
@@ -1335,11 +816,6 @@ class CoarseExtractorBranch(nn.Module):
         self.condition_fusion_type = condition_fusion_type
         self.tf_gca_mode = tf_gca_mode
         self.use_lgm = use_lgm
-        self.projection_groups = projection_groups
-        self.use_channel_shuffle = use_channel_shuffle
-        self.bypass_ratio = bypass_ratio
-        self.use_low_rank_fusion = use_low_rank_fusion
-        self.low_rank_dim = low_rank_dim
         self.output_dim = hidden_dim
         self.blocks = nn.ModuleList(
             [
@@ -1355,11 +831,6 @@ class CoarseExtractorBranch(nn.Module):
                     frequency_kernel_size=frequency_kernel_size,
                     conv_mode=conv_mode,
                     conv_groups=conv_groups,
-                    projection_groups=projection_groups,
-                    use_channel_shuffle=use_channel_shuffle,
-                    bypass_ratio=bypass_ratio,
-                    use_low_rank_fusion=use_low_rank_fusion,
-                    low_rank_dim=low_rank_dim,
                     dropout=dropout,
                 )
                 for _ in range(num_blocks)
@@ -1384,11 +855,7 @@ class CoarseExtractorBranch(nn.Module):
             f"condition_dim={self.condition_dim}, "
             f"condition_fusion_type={self.condition_fusion_type!r}, "
             f"tf_gca_mode={self.tf_gca_mode!r}, "
-            f"use_lgm={self.use_lgm}, "
-            f"projection_groups={self.projection_groups}, "
-            f"use_channel_shuffle={self.use_channel_shuffle}, "
-            f"bypass_ratio={self.bypass_ratio}, "
-            f"low_rank_dim={self.low_rank_dim if self.use_low_rank_fusion else None}"
+            f"use_lgm={self.use_lgm}"
         )
 
 
@@ -1486,10 +953,8 @@ class SpatialNetLayer(nn.Module):
         conv_groups: Tuple[int, int] = (8, 8),
         padding: str = "zeros",
         full: nn.Module = None,
-        condition_fusion_block: nn.Module | None = None,
     ) -> None:
         super().__init__()
-        self.condition_fusion_block = condition_fusion_block
         f_conv_groups = conv_groups[0]
         t_conv_groups = conv_groups[1]
         f_kernel_size = kernel_size[0]
@@ -1584,19 +1049,8 @@ class SpatialNetLayer(nn.Module):
         ])
         self.dropout_tconvffn = nn.Dropout(dropout[1])
 
-    def forward(
-        self,
-        x: Tensor,
-        att_mask: Optional[Tensor] = None,
-        condition_feature: Optional[Tensor] = None,
-    ) -> Tensor:
-        """执行前置条件融合 条件注入及原有 [B, F, T, H] 双路径运算。"""
-        if self.condition_fusion_block is not None:
-            if condition_feature is None:
-                raise ValueError("启用 SpatialNetLayer ConditionFusionBlock 时必须提供 condition_feature")
-            x = x.permute(0, 3, 1, 2).contiguous()
-            x = self.condition_fusion_block(x, condition_feature)
-            x = x.permute(0, 2, 3, 1).contiguous()
+    def forward(self, x: Tensor, att_mask: Optional[Tensor] = None) -> Tensor:
+        """x: [B, F, T, H] → [B, F, T, H]"""
         x = x + self._fconv(self.fconv1, x)
         x = x + self._full(x)
         x = x + self._fconv(self.fconv2, x)
@@ -1661,10 +1115,7 @@ class SpatialNetLayer(nn.Module):
 
     def extra_repr(self) -> str:
         """指示当前层是否共享全频带线性参数。"""
-        return (
-            f"full_share={self.full_share}, "
-            f"condition_fusion_block={self.condition_fusion_block is not None}"
-        )
+        return f"full_share={self.full_share}"
 
 
 # ============================================================
@@ -1693,15 +1144,6 @@ class SpatialNet(nn.Module):
         padding: Conv padding mode.
         full_share: Layer index from which Full-band LinearGroup is shared.
         encoder_kernel_size: Kernel size of the input Conv1d encoder.
-        condition_dim: DOA 条件特征维度；为 None 时不启用逐层 ConditionFusionBlock。
-        condition_fusion_type: 逐层 ConditionFusionBlock 的条件融合类型。
-        tf_gca_mode: 逐层 ConditionFusionBlock 使用的 TF-GCA 模式。
-        use_lgm: 是否在逐层 ConditionFusionBlock 中启用 LGM。
-        fusion_projection_groups: LGM 输入和输出投影的分组数。
-        fusion_use_channel_shuffle: 是否在分组投影前执行通道重排。
-        fusion_bypass_ratio: 局部卷积旁路的隐藏通道比例。
-        fusion_use_low_rank_fusion: 是否启用低秩跨组残差融合。
-        fusion_low_rank_dim: 低秩融合的中间通道数。
     """
 
     def __init__(
@@ -1719,22 +1161,6 @@ class SpatialNet(nn.Module):
         padding: str = "zeros",
         full_share: int = 0,
         encoder_kernel_size: int = 5,
-        condition_dim: int | None = None,
-        condition_fusion_type: str = "tf_gca",
-        tf_gca_mode: str = "standard_folded",
-        fusion_num_heads: int = 4,
-        use_lgm: bool = True,
-        fusion_ffn_multiplier: float = 1.0,
-        fusion_temporal_kernel_size: int = 5,
-        fusion_frequency_kernel_size: int = 3,
-        fusion_conv_mode: str = "T-GConv",
-        fusion_conv_groups: int | None = 16,
-        fusion_dropout: float = 0.0,
-        fusion_projection_groups: int = 1,
-        fusion_use_channel_shuffle: bool = False,
-        fusion_bypass_ratio: float = 0.0,
-        fusion_use_low_rank_fusion: bool = False,
-        fusion_low_rank_dim: int | None = 16,
     ):
         super().__init__()
 
@@ -1746,14 +1172,11 @@ class SpatialNet(nn.Module):
             raise ValueError(f"num_layers 必须为正数，当前为 {num_layers}")
         if dim_hidden <= 0:
             raise ValueError(f"dim_hidden 必须为正数，当前为 {dim_hidden}")
-        if condition_dim is not None and condition_dim <= 0:
-            raise ValueError(f"condition_dim 必须为正数或 None，当前为 {condition_dim}")
 
         self.input_dim = input_dim
         self.num_freqs = num_freqs
         self.num_layers = num_layers
         self.dim_hidden = dim_hidden
-        self.condition_dim = condition_dim
 
         # Encoder: 1D conv along time axis, each freq bin independently.
         self.encoder = nn.Conv1d(
@@ -1768,27 +1191,6 @@ class SpatialNet(nn.Module):
         full = None
         layers = []
         for l in range(num_layers):
-            condition_fusion_block = None
-            if condition_dim is not None:
-                condition_fusion_block = ConditionFusionBlock(
-                    hidden_dim=dim_hidden,
-                    condition_dim=condition_dim,
-                    condition_fusion_type=condition_fusion_type,
-                    tf_gca_mode=tf_gca_mode,
-                    num_heads=fusion_num_heads,
-                    use_lgm=use_lgm,
-                    ffn_multiplier=fusion_ffn_multiplier,
-                    temporal_kernel_size=fusion_temporal_kernel_size,
-                    frequency_kernel_size=fusion_frequency_kernel_size,
-                    conv_mode=fusion_conv_mode,
-                    conv_groups=fusion_conv_groups,
-                    projection_groups=fusion_projection_groups,
-                    use_channel_shuffle=fusion_use_channel_shuffle,
-                    bypass_ratio=fusion_bypass_ratio,
-                    use_low_rank_fusion=fusion_use_low_rank_fusion,
-                    low_rank_dim=fusion_low_rank_dim,
-                    dropout=fusion_dropout,
-                )
             layer = SpatialNetLayer(
                 dim_hidden=dim_hidden,
                 dim_ffn=dim_ffn,
@@ -1800,7 +1202,6 @@ class SpatialNet(nn.Module):
                 conv_groups=conv_groups,
                 padding=padding,
                 full=full if l > full_share else None,
-                condition_fusion_block=condition_fusion_block,
             )
             full = layer.full
             layers.append(layer)
@@ -1826,25 +1227,9 @@ class SpatialNet(nn.Module):
             )
         return n_batch, n_freq, n_times
 
-    def _predict_real_output(
-        self,
-        features: torch.Tensor,
-        condition_feature: Optional[Tensor] = None,
-    ) -> torch.Tensor:
+    def _predict_real_output(self, features: torch.Tensor) -> torch.Tensor:
         """features [B, C, F, T] → real output [B, 2, F, T]."""
         n_batch, n_freq, n_times = self._validate_feature_input(features)
-        if self.condition_dim is not None:
-            if condition_feature is None:
-                raise ValueError("启用 SpatialNetLayer ConditionFusionBlock 时必须提供 condition_feature")
-            if (
-                condition_feature.ndim != 2
-                or condition_feature.shape[0] != n_batch
-                or condition_feature.shape[1] != self.condition_dim
-            ):
-                raise ValueError(
-                    "condition_feature 必须为 [B, condition_dim]，且与输入 batch 匹配，"
-                    f"当前形状为 {tuple(condition_feature.shape)}"
-                )
         n_channel = features.shape[1]
 
         # [B, C, F, T] → [B, F, T, C] → [B*F, T, C] → [B*F, C, T]
@@ -1855,7 +1240,7 @@ class SpatialNet(nn.Module):
         x = x.reshape(n_batch, n_freq, n_times, self.dim_hidden)  # [B, F, T, H]
 
         for m in self.layers:
-            x = m(x, condition_feature=condition_feature)
+            x = m(x)
 
         # [B, F, T, H] → Linear → [B, F, T, 2] → [B, 2, F, T]
         x = self.decoder(x)
@@ -1865,22 +1250,21 @@ class SpatialNet(nn.Module):
     def forward(
         self,
         features: torch.Tensor,
-        condition_feature: Optional[Tensor] = None,
     ) -> torch.Tensor:
-        """注入逐层 DOA 条件并将融合特征映射为单通道复数 STFT。"""
+        """将融合特征直接映射为单通道复数 STFT。"""
         self._validate_feature_input(features)
-        real_output = self._predict_real_output(features, condition_feature)
+        real_output = self._predict_real_output(features)
         return torch.complex(real_output[:, 0, ...], real_output[:, 1, ...])
 
 
 class CORE(nn.Module):
-    """组装共享 LGM 配置的双分支前端与逐层条件融合 SpatialNet。
+    """组装可选频谱/IPD分支、CE 分支 与 SpatialNet 的 CORE-DSE。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
         target_dirs: 单位为度；球谐编码支持 [B] 方位角或 [B, 2] 方位角与
             俯仰角，其他编码仅支持 [B] 水平面方位角。启用任一 CE 条件融合块 或同时
-            旁路频谱/IPD分支时必须提供；当前 SpatialNetLayer 条件融合块 始终启用。
+            旁路频谱/IPD分支时必须提供；仅使用单个旁路分支时可为 None。
 
     输出:
         [B, samples] 参考通道上的增强波形。
@@ -1906,18 +1290,13 @@ class CORE(nn.Module):
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
         use_lgm: bool = True,
-        ffn_multiplier: float = 1.0,
+        ffn_multiplier: int = 1,
         conv_mode: str = "T-GConv",
         conv_groups: int | None = 16,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         dropout: float = 0.0,
         fe_projection_dim: int | None = None,
-        projection_groups: int = 2,
-        use_channel_shuffle: bool = False,
-        bypass_ratio: float = 0.0,
-        use_low_rank_fusion: bool = False,
-        low_rank_dim: int | None = 16,
     ):
         """初始化可配置的 CORE-DSE。
 
@@ -1939,26 +1318,18 @@ class CORE(nn.Module):
             fourier_order: Fourier 编码采用的最高展开阶数。
             spherical_order: 球谐编码阶数。
             condition_fusion_type: 条件融合块 的条件融合类型，可选 tf_gca
-                或 film；默认使用 tf_gca。
+                或 film；默认使用 film。
             tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
                 standard_explicit、swapped_explicit、swapped_folded。
-            num_heads: SpatialNet MHSA 与各 条件融合块 的注意力头数。
+            num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
             use_lgm: 是否在条件融合后启用 LGM。
-            ffn_multiplier: LGM 的内部通道扩张倍数，可取正小数。
-            conv_mode: LGM 卷积模式，前端与主干共享。
+            ffn_multiplier: LGM 的内部通道扩张倍数。
+            conv_mode: 两个分支共享的 LGM 卷积模式。
             conv_groups: 分组卷积组数；为 None 时采用深度卷积。
             temporal_kernel_size: 时间轴卷积核大小。
             frequency_kernel_size: 频率轴卷积核大小。
-            dropout: 前端与主干 ConditionFusionBlock 中条件融合层和 LGM 的丢弃概率。
+            dropout: 两个 CE 分支中条件融合层与 LGM 的丢弃概率。
             fe_projection_dim: 主干输入投影维度；为 None 时不使用投影。
-            projection_groups: LGM 输入和输出 1x1 投影的分组数。
-            use_channel_shuffle: 是否在输入投影前执行通道重排。
-            bypass_ratio: 旁路隐藏通道比例；0 表示不启用双路径。
-            use_low_rank_fusion: 是否启用低秩跨组残差融合。
-            low_rank_dim: 低秩融合的中间通道数。
-
-        LGM 配置由启用的CE 条件融合块 和所有FE 条件融合块 共同使用，
-        各 条件融合块 的模型参数相互独立。
         """
         super().__init__()
         if stft_length <= 0:
@@ -2012,7 +1383,6 @@ class CORE(nn.Module):
             raise TypeError("use_ipd_branch 必须是 bool")
         if not isinstance(use_lgm, bool):
             raise TypeError("use_lgm 必须是 bool")
-        ffn_multiplier = _validate_ffn_multiplier(ffn_multiplier)
         if not use_spectral_branch and not use_ipd_branch:
             raise ValueError("频谱分支和 IPD 分支不能同时关闭")
         if fe_projection_dim is not None:
@@ -2048,15 +1418,10 @@ class CORE(nn.Module):
         self.tf_gca_mode = tf_gca_mode
         self.use_lgm = use_lgm
         self.conv_mode = conv_mode
-        self.projection_groups = projection_groups
-        self.use_channel_shuffle = use_channel_shuffle
-        self.bypass_ratio = bypass_ratio
-        self.use_low_rank_fusion = use_low_rank_fusion
-        self.low_rank_dim = low_rank_dim
 
         self.register_buffer(
             "window",
-            torch.sqrt(torch.hann_window(stft_length)),
+            sqrt_hann_window(stft_length),
         )
         spatial_pair_first = torch.arange(n_channels, dtype=torch.long)
         spatial_pair_second = torch.remainder(spatial_pair_first + 1, n_channels)
@@ -2072,15 +1437,22 @@ class CORE(nn.Module):
         )
 
         input_feature_dim = 2 * n_channels
-        self.condition_encoder = ConditionEncoder(
-            encoding_type=encoding_type,
-            one_hot_num_classes=one_hot_num_classes,
-            fourier_order=fourier_order,
-            spherical_order=spherical_order,
-            stft_length=stft_length,
-            sample_rate=sample_rate,
-        )
-        self.condition_dim = self.condition_encoder.output_dim
+        self.condition_encoder = None
+        self.condition_dim = 0
+        uses_ce = (
+            use_spectral_branch and spectral_num_blocks > 0
+        ) or (use_ipd_branch and ipd_num_blocks > 0)
+        if uses_ce or self.concat_direct_doa_feature:
+            self.condition_encoder = ConditionEncoder(
+                encoding_type=encoding_type,
+                one_hot_num_classes=one_hot_num_classes,
+                fourier_order=fourier_order,
+                spherical_order=spherical_order,
+                stft_length=stft_length,
+                sample_rate=sample_rate,
+            )
+            self.condition_dim = self.condition_encoder.output_dim
+
         shared_stack_kwargs = {
             "condition_dim": self.condition_dim,
             "condition_fusion_type": condition_fusion_type,
@@ -2092,11 +1464,6 @@ class CORE(nn.Module):
             "frequency_kernel_size": frequency_kernel_size,
             "conv_mode": conv_mode,
             "conv_groups": conv_groups,
-            "projection_groups": projection_groups,
-            "use_channel_shuffle": use_channel_shuffle,
-            "bypass_ratio": bypass_ratio,
-            "use_low_rank_fusion": use_low_rank_fusion,
-            "low_rank_dim": low_rank_dim,
             "dropout": dropout,
         }
 
@@ -2159,48 +1526,18 @@ class CORE(nn.Module):
         self.spatial_net = SpatialNet(
             input_dim=self.fe_input_dim,
             num_freqs=stft_length // 2 + 1,
-            condition_dim=self.condition_dim,
-            condition_fusion_type=condition_fusion_type,
-            tf_gca_mode=tf_gca_mode,
-            fusion_num_heads=num_heads,
-            use_lgm=use_lgm,
-            fusion_ffn_multiplier=ffn_multiplier,
-            fusion_temporal_kernel_size=temporal_kernel_size,
-            fusion_frequency_kernel_size=frequency_kernel_size,
-            fusion_conv_mode=conv_mode,
-            fusion_conv_groups=conv_groups,
-            fusion_dropout=dropout,
-            fusion_projection_groups=projection_groups,
-            fusion_use_channel_shuffle=use_channel_shuffle,
-            fusion_bypass_ratio=bypass_ratio,
-            fusion_use_low_rank_fusion=use_low_rank_fusion,
-            fusion_low_rank_dim=low_rank_dim,
         )
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
         """将 [B, C, samples] 时域信号转换为复数 STFT。"""
         if td_signal.ndim != 3:
             raise ValueError("noisy_td 必须为 [B, C, samples]")
-        n_batch, n_channels, n_samples = td_signal.shape
+        n_channels = td_signal.shape[1]
         if n_channels != self.n_channels:
             raise ValueError(
                 f"期望 {self.n_channels} 个通道，当前为 {n_channels}"
             )
-        stft = torch.stft(
-            td_signal.reshape(n_batch * n_channels, n_samples),
-            self.stft_length,
-            self.stft_shift,
-            window=self.window,
-            center=True,
-            onesided=True,
-            return_complex=True,
-        )
-        return stft.reshape(
-            n_batch,
-            n_channels,
-            stft.shape[-2],
-            stft.shape[-1],
-        )
+        return multichannel_stft(td_signal, self.stft_length, self.stft_shift, self.window)
 
     def _build_ipd_features(self, noisy_stft: torch.Tensor) -> torch.Tensor:
         """构建环形相邻麦克风对的归一化 sin/cos IPD 特征。"""
@@ -2216,28 +1553,21 @@ class CORE(nn.Module):
         original_length: int,
     ) -> torch.Tensor:
         """将增强后的参考通道 STFT 恢复为指定长度的波形。"""
-        return torch.istft(
-            stft,
-            self.stft_length,
-            self.stft_shift,
-            window=self.window,
-            center=True,
-            onesided=True,
-            return_complex=False,
-            length=original_length,
+        return inverse_stft(
+            stft, self.stft_length, self.stft_shift, self.window, original_length,
         )
 
     def _extract_ce_feature_from_stft(
         self,
         noisy_stft: torch.Tensor,
         target_dirs: torch.Tensor | None,
-        condition_feature: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """生成分支特征，并在双分支旁路时直接拼接 DOA 编码。"""
+        condition_feature = None
         uses_ce = (
             self.use_spectral_branch and self.spectral_num_blocks > 0
         ) or (self.use_ipd_branch and self.ipd_num_blocks > 0)
-        if (uses_ce or self.concat_direct_doa_feature) and condition_feature is None:
+        if uses_ce or self.concat_direct_doa_feature:
             if target_dirs is None:
                 raise ValueError(
                     "启用 CE 或同时旁路频谱/IPD分支时必须提供 target_dirs"
@@ -2295,20 +1625,10 @@ class CORE(nn.Module):
         """执行可选分支融合、复频谱映射和参考通道波形重建。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
-        if target_dirs is None:
-            raise ValueError("启用 SpatialNetLayer ConditionFusionBlock 时必须提供 target_dirs")
-        condition_feature = self.condition_encoder(target_dirs).to(
-            device=noisy_stft.device,
-            dtype=noisy_stft.real.dtype,
-        )
-        fused_feature = self._extract_ce_feature_from_stft(
-            noisy_stft,
-            target_dirs,
-            condition_feature,
-        )
+        fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
         if self.fe_input_projection is not None:
             fused_feature = self.fe_input_projection(fused_feature)
-        estimated_stft = self.spatial_net(fused_feature, condition_feature)
+        estimated_stft = self.spatial_net(fused_feature)
         return self._get_istft(estimated_stft, original_length)
 
     def extra_repr(self) -> str:
@@ -2326,11 +1646,6 @@ class CORE(nn.Module):
             f"condition_fusion_type={self.condition_fusion_type!r}, "
             f"tf_gca_mode={self.tf_gca_mode!r}, "
             f"use_lgm={self.use_lgm}, "
-            f"projection_groups={self.projection_groups}, "
-            f"use_channel_shuffle={self.use_channel_shuffle}, "
-            f"bypass_ratio={self.bypass_ratio}, "
-            f"use_low_rank_fusion={self.use_low_rank_fusion}, "
-            f"low_rank_dim={self.low_rank_dim}, "
             f"ce_output_dim={self.ce_output_dim}, "
             f"fe_input_dim={self.fe_input_dim}"
         )
@@ -2368,28 +1683,6 @@ class COREComplexityProfiler:
                 main_feature.shape[0],
                 -1,
             )
-            return self.module(main_feature, condition_feature)
-
-    class _SpatialNetProfileWrapper(nn.Module):
-        """为含逐层条件融合 条件输入的 SpatialNet 提供单输入统计接口。"""
-
-        def __init__(self, module: nn.Module):
-            super().__init__()
-            self.module = module
-            condition_dim = module.condition_dim or 1
-            self.register_buffer(
-                "condition_feature",
-                torch.zeros(1, condition_dim),
-            )
-
-        def forward(self, main_feature: torch.Tensor) -> torch.Tensor:
-            """扩展固定条件并调用 SpatialNet。"""
-            condition_feature = self.condition_feature.expand(
-                main_feature.shape[0],
-                -1,
-            )
-            if self.module.condition_dim is None:
-                return self.module(main_feature)
             return self.module(main_feature, condition_feature)
 
     def __init__(
@@ -2502,24 +1795,7 @@ class COREComplexityProfiler:
         custom_modules_hooks: dict | None = None,
     ) -> tuple[int, int]:
         """使用 ptflops 统计单个模块，并返回 batch 缩放后的结果。"""
-        try:
-            from ptflops import get_model_complexity_info
-        except ImportError as error:
-            raise ImportError("复杂度统计需要安装 ptflops") from error
-
-        profiled_module = copy.deepcopy(module).cpu().eval()
-        hooks = {} if custom_modules_hooks is None else custom_modules_hooks
-        with torch.no_grad():
-            macs, params = get_model_complexity_info(
-                profiled_module,
-                input_res,
-                custom_modules_hooks=hooks,
-                as_strings=False,
-                print_per_layer_stat=False,
-                verbose=False,
-                backend_specific_config={"count_functional": False},
-            )
-        return int(macs * self.batch_size), int(params)
+        return complexity.profile_module(module, input_res, self.batch_size, custom_modules_hooks)
 
     def _profile_condition_fusion(self, module: nn.Module) -> tuple[int, int]:
         """通过单输入适配器统计一个 TF-GCA 或 FiLM。"""
@@ -2612,22 +1888,13 @@ class COREComplexityProfiler:
             + lgm_params
             + fe_projection_params
         )
-        spatial_wrapper = self._SpatialNetProfileWrapper(self.model.spatial_net)
         fe_macs, fe_params = self._profile_module(
-            spatial_wrapper,
+            self.model.spatial_net,
             (self.model.fe_input_dim, self.n_freq, self.n_times),
-            custom_modules_hooks={
-                TFGCA: self._tf_gca_macs_hook,
-                FiLM: self._film_macs_hook,
-            },
         )
         total_macs = ce_macs + fe_macs
         total_params = ce_params + fe_params
-        unique_model_params = sum(
-            parameter.numel()
-            for parameter in self.model.parameters()
-            if parameter.requires_grad
-        )
+        unique_model_params = complexity.count_trainable_parameters(self.model)
         if total_params != unique_model_params:
             raise RuntimeError(
                 "分模块参数量之和与模型唯一可训练参数量不一致，请检查参数共享"
@@ -2696,13 +1963,8 @@ class COREComplexityProfiler:
 
     def print_report(self) -> dict[str, float | int]:
         """执行统计、打印统一格式报告并返回原始结果。"""
-        if __package__:
-            from .complexity_report import print_complexity_table
-        else:
-            from complexity_report import print_complexity_table
-
         stats = self.profile()
-        print_complexity_table(
+        complexity.print_complexity_table(
             "CE Breakdown",
             stats,
             (
@@ -2715,7 +1977,7 @@ class COREComplexityProfiler:
             ),
             total_key="ce",
         )
-        print_complexity_table(
+        complexity.print_complexity_table(
             "Total Complexity (ptflops)",
             stats,
             (("CE", "ce"), ("FE", "fe"), ("Total", "total")),
