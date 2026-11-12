@@ -1,4 +1,4 @@
-"""冻结训练与匹配任务的推理工具，分开记录源码校验和原项目共享资源位置。"""
+"""冻结训练与匹配推理工具，记录源码校验、日志布局及原项目共享资源位置。"""
 
 import ast
 import csv
@@ -270,7 +270,9 @@ def _origin_resource_location(code_root):
 
 
 def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root, components, probe_class=None):
-    """分别冻结训练与推理源码，保留可编辑推理配置但不复制外部评估权重。"""
+    """冻结训练、推理源码与日志布局身份，保留可编辑推理配置及外部评估权重引用。"""
+    from utils.training.training_logger import _TENSORBOARD_LAYOUT_VERSION
+
     directory = Path(experiment_dir).resolve()
     code_root = Path(code_root).resolve()
     entry_path = Path(entry_path).resolve()
@@ -341,6 +343,7 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
     origin_root, resource_root = _origin_resource_location(code_root)
     info = {
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "tensorboard_layout_version": _TENSORBOARD_LAYOUT_VERSION,
         "entry": entry_path.name,
         "model_class": f"{model_class.__module__}.{model_class.__qualname__}",
         "components": components,
