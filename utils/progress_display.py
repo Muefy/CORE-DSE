@@ -15,6 +15,12 @@ def duration_hms(seconds):
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
+def duration_mmss(seconds):
+    """将秒数转换为累计分钟和秒。"""
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    return f"{minutes:02d}:{seconds:02d}"
+
+
 def completion_time(now, remaining):
     """从同一墙钟读数计算预计完成时刻。"""
     if remaining is None:
@@ -23,7 +29,7 @@ def completion_time(now, remaining):
 
 
 def phase_fields(completed, total, elapsed, *, progress_label="轮内进度", bar=False,
-                 now=None, eta_seconds=None):
+                 now=None, eta_seconds=None, epoch_time=False):
     """按当前环节的完成数生成进度及时间字段。"""
     now = datetime.now() if now is None else now
     remaining = eta_seconds
@@ -37,9 +43,13 @@ def phase_fields(completed, total, elapsed, *, progress_label="轮内进度", ba
     fields = {
         progress_label: progress,
         "当前时间": now.strftime(WALL_TIME_FORMAT),
-        "本环节耗时(s)": f"{elapsed:.1f}",
-        "本环节剩余(s)": f"{remaining:.1f}" if remaining is not None else "估算中",
     }
+    if epoch_time:
+        fields["本轮耗时(分:秒)"] = duration_mmss(elapsed)
+        fields["本轮剩余(分:秒)"] = duration_mmss(remaining) if remaining is not None else "估算中"
+    else:
+        fields["本环节耗时(s)"] = f"{elapsed:.1f}"
+        fields["本环节剩余(s)"] = f"{remaining:.1f}" if remaining is not None else "估算中"
     if bar:
         fields["预计完成时间"] = completion_time(now, remaining)
     return fields

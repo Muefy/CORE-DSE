@@ -187,13 +187,13 @@ class TrainingLogger:
             checkpoint = median(self.checkpoint_times) if self.checkpoint_times else 0.0
             remaining = current + pending_epochs * self.epoch_estimate + (pending_epochs + 1) * checkpoint
         now = datetime.now()
-        fields = phase_fields(completed, total, elapsed, now=now, eta_seconds=eta)
+        fields = phase_fields(completed, total, elapsed, now=now, eta_seconds=eta, epoch_time=True)
         fields.update({
             "累计训练耗时(时:分:秒)": duration_hms(self.confirmed_seconds + epoch_elapsed),
             "预计剩余时间(时:分:秒)": duration_hms(remaining) if remaining is not None else "估算中",
             "预计完成时间": completion_time(now, remaining),
         })
-        for key, label in (("loss", "累计平均 loss"), ("lr", "学习率"),
+        for key, label in (("loss", "loss"), ("lr", "学习率"),
                            ("grad_norm", "裁剪前梯度范数")):
             if key in stats:
                 fields[label] = stats[key]
@@ -204,7 +204,7 @@ class TrainingLogger:
             total_updates = stats.get("total_updates")
             fields["更新进度"] = f"{stats['updates']}/{total_updates}" if total_updates is not None else stats["updates"]
         if "throughput" in stats:
-            fields["总吞吐量(条/s)"] = stats["throughput"]
+            fields["训练速度(条/s)"] = stats["throughput"]
         if "memory_mb" in stats:
             fields["峰值显存(MiB)"] = stats["memory_mb"]
         title = f"第 {epoch}/{epochs} 轮 · {'训练' if training else '验证'}"
