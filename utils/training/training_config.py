@@ -3,6 +3,7 @@
 import copy
 import inspect
 import math
+from collections.abc import Mapping
 from pathlib import Path
 
 from omegaconf import OmegaConf
@@ -150,6 +151,29 @@ def _validate_finite_values(value, location="config"):
         raise ValueError(f"{location} 必须为有限数值")
 
 
+def training_target_type(config):
+    """从训练 YAML 或已展开的实验配置中读取共享监督目标。"""
+    datasets = (config.get("train_dataset"), config.get("validation_dataset"))
+    train, valid = (section.get("target_type") if isinstance(section, Mapping) else None for section in datasets)
+    if "target_type" in config:
+        target_type = config["target_type"]
+        consistent = train in (None, target_type) and valid in (None, target_type)
+    else:
+        target_type = train
+        consistent = train == valid
+    if target_type not in (None, "dry", "early_reb"):
+        raise ValueError("target_type 必须为 dry、early_reb 或 null")
+    if not consistent:
+        raise ValueError("训练和验证须使用同一个 target_type，请在 YAML 顶层设置")
+    return target_type
+
+
+def validate_resume_target_type(config, saved):
+    """核对本次训练与原实验使用同一种监督目标。"""
+    if training_target_type(config) != training_target_type(saved):
+        raise ValueError("续训的 target_type 与原实验不一致，请新建实验")
+
+
 def load_training_config(
     path, model_class, dataset_class, loss_class, expected_task,
     overrides=None, replace_sections=None,
@@ -171,10 +195,11 @@ def load_training_config(
         raise ValueError(f"训练配置变量展开失败，请检查同文件字段引用：{error}") from error
     _validate_finite_values(config)
     project_root = Path(__file__).resolve().parents[2]
-    allowed = {"network", "network_config", "task", "exp_info", "data_root", "exp_root", "trainer",
-               "runtime", "optimizer", "scheduler", "loss", "train_dataset", "validation_dataset"}
-    unknown = set(config) - allowed
-    missing = allowed - {"data_root", "exp_root"} - set(config)
+    optional = {"data_root", "exp_root", "target_type"}
+    required = {"network", "network_config", "task", "exp_info", "trainer", "runtime",
+                "optimizer", "scheduler", "loss", "train_dataset", "validation_dataset"}
+    unknown = set(config) - required - optional
+    missing = required - set(config)
     if unknown:
         raise ValueError(f"未知顶层配置：{sorted(unknown)}")
     if missing:
@@ -200,6 +225,11 @@ def load_training_config(
     for section in ("network_config", "optimizer", "loss", "train_dataset", "validation_dataset"):
         if not isinstance(config[section], dict):
             raise ValueError(f"{section} 必须是映射")
+    target_type = training_target_type(config)
+    if target_type is None:
+        config.pop("target_type", None)
+    else:
+        config["target_type"] = target_type
     if not {"type", "lr"} <= set(config["optimizer"]):
         raise ValueError("optimizer 必须显式配置 type 和 lr")
     for key in ("epochs", "global_batch_size", "micro_batch_size", "validation_batch_size", "samples_per_epoch", "keep_top_k"):
@@ -217,6 +247,7 @@ def load_training_config(
         raise ValueError("完整续训与权重初始化不能同时配置")
     if runtime["resume_path"]:
         saved = _read_config(Path(runtime["resume_path"]) / "config.yaml")
+        validate_resume_target_type(config, saved)
         saved_keep_top_k = OmegaConf.select(saved, "trainer.keep_top_k")
         if type(saved_keep_top_k) is not int or saved_keep_top_k not in {3, 5}:
             raise ValueError("原始实验的 trainer.keep_top_k 不合法")
@@ -257,6 +288,10 @@ def load_training_config(
     validate_constructor(loss_class, config["loss"], "损失")
     for section, train in (("train_dataset", True), ("validation_dataset", False)):
         options = config[section]
+        if target_type is None:
+            options.pop("target_type", None)
+        else:
+            options["target_type"] = target_type
         options.setdefault("seed", runtime["seed"])
         options.setdefault("num_channels", channels)
         options.setdefault("train", train)

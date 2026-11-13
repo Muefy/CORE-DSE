@@ -9,6 +9,8 @@ CORE-DSE/
 ├── configs/                # 数据合成、训练、推理和可视化配置
 ├── data/                   # 词级时间戳与多通道数据合成
 ├── models/                 # PyTorch 模型
+│   ├── dse/                # 独立定向语音提取模型与特征 Probe
+│   └── bss/                # 独立盲分离模型
 ├── scripts/
 │   ├── training/           # 训练与任务队列入口
 │   ├── inference/          # 推理与评估入口
@@ -51,7 +53,11 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 ### 训练
 
-在 [训练入口](scripts/training/) 选择脚本，例如 `train_2D.py`、`train_3D.py` 或 `train_doa_separation.py`。修改 [对应的 YAML](configs/training/) 中的 `data_root`、`exp_root` 和通道数，再运行脚本。`exp_root` 使用项目目录之外的绝对路径，服务器默认值为 `/data/ssd1/yifei.yang/EXP_Results/SimMC`；`trainer.exp_path` 通过 `${exp_root}/${network}` 生成实验目录前缀，启动时自动追加时间戳。训练队列的独立状态与日志默认保存到 `/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training`。增强和盲分离入口需要接入模型。
+在 [训练入口](scripts/training/) 选择脚本，例如 `train_2D.py`、`train_3D.py` 或 `train_doa_separation.py`。修改 [对应的 YAML](configs/training/) 中的 `data_root`、`exp_root` 和通道数，再运行脚本。`exp_root` 使用项目目录之外的绝对路径，服务器默认值为 `/data/ssd1/yifei.yang/EXP_Results/SimMC`；`trainer.exp_path` 通过 `${exp_root}/${network}` 生成实验目录前缀，启动时自动追加时间戳。训练队列的独立状态与日志默认保存到 `/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training`。增强和盲分离训练入口仍需绑定模型。
+
+训练 YAML 的 `target_type` 同时控制训练、验证和 Probe 两阶段的监督目标。`dry` 读取对齐干声，`early_reb` 读取早期混响，两者都通过原 CSV 所在目录的 `annotations.jsonl` 定位 WAV。`null` 或省略时按主 CSV 的 `target_paths` 读取，适用于只有主索引的数据。更换监督类型时启动新实验。训练结束后的自动测试使用实验记录的同一目标类型。
+
+在 [models/bss/](models/bss/) 可直接运行 FT-JNF、EaBNet、SpatialNet 和 TF-GridNet V2 自检。四个模型接收多麦混合波形和已知人数 `target_count`，返回对应的 1～5 路波形。
 
 训练会在启动 GPU worker 前统一校验训练、验证 CSV 及全部候选音频路径，并在本机临时目录准备索引。各 GPU 进程和 Probe 两阶段复用本次结果，无须新增配置；每次重新启动任务都会重新校验。任务执行期间应保持 CSV、WAV 和符号链接不变。协调进度与耗时见实验的 `logs/startup.log`，各进程初始化及首批等待见 `logs/startup/rank_<rank>.log`。这些临时索引不进入检查点身份，也不会用于后续自动推理。
 
@@ -59,7 +65,7 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 ### 推理与评估
 
-在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。DNSMOS 和 NISQA 权重随项目提供，来源和校验值见 [评估权重说明](utils/evaluation/pretrained/README.md)。训练后自动评估也使用这份配置。
+在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。DNSMOS 和 NISQA 权重随项目提供，来源和校验值见 [评估权重说明](utils/evaluation/pretrained/README.md)。手动评估通过顶层 `target_type` 选择 `dry`、`early_reb` 或 `null`。`dry` 和 `early_reb` 从测试 CSV 同目录的 `annotations.jsonl` 读取参考，`null` 使用 CSV 的目标路径。自动测试使用同一份推理配置确定测试集，并以训练实验记录的 `target_type` 为参考选择。显式选择参考类型需要支持该功能的冻结推理入口。
 
 ### Probe 可视化
 

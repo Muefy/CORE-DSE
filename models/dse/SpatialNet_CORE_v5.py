@@ -1,6 +1,9 @@
-"""SpatialNet-CORE v4：支持逐层条件注入和可配置的轻量 LGM。
+# SpatialNet-CORE v5 large：内置完整前端与大规模 SpatialNet 主干的独立端到端模型。
+"""SpatialNet-CORE v5 large：暴露 SpatialNet 主干参数，保留 v4 的轻量 LGM。
 
 前端与各 SpatialNetLayer 的独立 ConditionFusionBlock 共享 LGM 配置。
+主干默认使用历史 large 配置：10 层、192 维隐藏特征、384 维 FFN、16 维全频压缩。
+SpatialNet 配置由主类的 spatialnet_* 参数设置，前端默认配置沿用 v4。
 """
 
 import copy
@@ -14,12 +17,7 @@ from torch.nn import MultiheadAttention
 from torch.nn.parameter import Parameter
 
 
-CONDITION_ENCODING_TYPES = (
-    "one_hot",
-    "complex_exp",
-    "fourier",
-    "spherical_harmonic",
-)
+CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
 TF_GCA_MODES = (
     "standard_folded",
     "standard_explicit",
@@ -84,6 +82,7 @@ class _OneHotEncoder(nn.Module):
     """
 
     def __init__(self, num_classes: int = 360):
+        """初始化水平方位角类别数量。"""
         super().__init__()
         if (
             not isinstance(num_classes, int)
@@ -97,9 +96,7 @@ class _OneHotEncoder(nn.Module):
     def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
         """将 [B] 方位角编码为 [B, num_classes] one-hot 特征。"""
         azimuth_deg = _validate_planar_target_dirs(target_dirs)
-        direction_indices = torch.round(
-            azimuth_deg * self.num_classes / 360.0
-        ).long()
+        direction_indices = torch.round(azimuth_deg * self.num_classes / 360.0).long()
         direction_indices = torch.remainder(
             direction_indices,
             self.num_classes,
@@ -119,6 +116,7 @@ class _ComplexExponentialEncoder(nn.Module):
     """
 
     def __init__(self, stft_length: int = 512, sample_rate: int = 16000):
+        """初始化复指数方向编码的频率和阵列参数。"""
         super().__init__()
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
@@ -140,10 +138,7 @@ class _ComplexExponentialEncoder(nn.Module):
         azimuth_deg = _validate_planar_target_dirs(target_dirs)
         theta_cycles = azimuth_deg / 360.0
         phase = (
-            2.0
-            * math.pi
-            * theta_cycles.unsqueeze(-1)
-            * self.digital_frequency_cycles
+            2.0 * math.pi * theta_cycles.unsqueeze(-1) * self.digital_frequency_cycles
         )
         return torch.cat((torch.cos(phase), torch.sin(phase)), dim=-1)
 
@@ -156,6 +151,7 @@ class _FourierEncoder(nn.Module):
     """
 
     def __init__(self, fourier_order: int = 16):
+        """初始化傅里叶方向编码阶数。"""
         super().__init__()
         if (
             not isinstance(fourier_order, int)
@@ -175,19 +171,15 @@ class _FourierEncoder(nn.Module):
         """将 [B] 方位角编码为 [B, 2K] Fourier 周期特征。"""
         azimuth_deg = _validate_planar_target_dirs(target_dirs)
         theta_cycles = azimuth_deg / 360.0
-        phase = (
-            2.0
-            * math.pi
-            * theta_cycles.unsqueeze(-1)
-            * self.fourier_orders
-        )
+        phase = 2.0 * math.pi * theta_cycles.unsqueeze(-1) * self.fourier_orders
         return torch.cat((torch.cos(phase), torch.sin(phase)), dim=-1)
 
 
-class _SphericalHarmonicEncoder(nn.Module):
+class SphericalHarmonicEncoder(nn.Module):
     """将一维或二维 DOA 编码为复球谐系数的实值堆叠。"""
 
-    def __init__(self, spherical_order: int = 7):
+    def __init__(self, spherical_order: int = 5):
+        """初始化球谐方向编码阶数和输出维度。"""
         super().__init__()
         if spherical_order < 0:
             raise ValueError(
@@ -273,9 +265,10 @@ class _SphericalHarmonicEncoder(nn.Module):
 
         if azimuth_deg.numel() == 0:
             raise ValueError("target_dirs 的 batch 维不能为空")
-        if not torch.isfinite(azimuth_deg).all() or not torch.isfinite(
-            elevation_deg
-        ).all():
+        if (
+            not torch.isfinite(azimuth_deg).all()
+            or not torch.isfinite(elevation_deg).all()
+        ):
             raise ValueError("target_dirs 不能包含 NaN 或 Inf")
         if torch.any((elevation_deg < -90.0) | (elevation_deg > 90.0)):
             raise ValueError("目标俯仰角必须位于 [-90, 90] 度")
@@ -314,13 +307,13 @@ class _SphericalHarmonicEncoder(nn.Module):
 
 
 class ConditionEncoder(nn.Module):
-    """将原始 DOA 转换为供 CE 分支 使用的多类型条件特征。
+    """将原始 DOA 转换为供 CE 分支使用的多类型条件特征。
 
     参数:
         encoding_type: 条件编码类型，支持 one-hot、复指数、Fourier 和球谐。
         one_hot_num_classes: one-hot 编码的方向类别数。
         fourier_order: Fourier 编码采用的最高展开阶数。
-        spherical_order: 球谐编码阶数，默认 7 阶，对应 128 维输出。
+        spherical_order: 球谐编码阶数，默认 5 阶，对应 72 维输出。
         stft_length: 复指数编码使用的 STFT 点数。
         sample_rate: 复指数编码使用的采样率。
     """
@@ -330,10 +323,11 @@ class ConditionEncoder(nn.Module):
         encoding_type: str = "spherical_harmonic",
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
-        spherical_order: int = 7,
+        spherical_order: int = 5,
         stft_length: int = 512,
         sample_rate: int = 16000,
     ):
+        """按所选方式创建方向条件编码器。"""
         super().__init__()
         if encoding_type not in CONDITION_ENCODING_TYPES:
             raise ValueError(
@@ -355,7 +349,7 @@ class ConditionEncoder(nn.Module):
                 fourier_order=fourier_order,
             )
         else:
-            self.encoder = _SphericalHarmonicEncoder(
+            self.encoder = SphericalHarmonicEncoder(
                 spherical_order=spherical_order,
             )
         self.output_dim = self.encoder.output_dim
@@ -384,6 +378,7 @@ class FiLM(nn.Module):
         condition_dim: int,
         dropout: float = 0.0,
     ):
+        """初始化条件特征的缩放与偏移投影。"""
         super().__init__()
         if hidden_dim <= 0 or condition_dim <= 0:
             raise ValueError("hidden_dim 和 condition_dim 必须为正数")
@@ -456,6 +451,7 @@ class TFGCA(nn.Module):
         norm_eps: float = 1.0e-5,
         bias: bool = True,
     ):
+        """初始化逐时频条件门控的多头投影。"""
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
@@ -860,6 +856,7 @@ class LGM(nn.Module):
         norm_eps: float = 1.0e-5,
         bias: bool = True,
     ):
+        """初始化可配置的分组投影、局部卷积和门控前馈层。"""
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
@@ -1210,6 +1207,7 @@ class ConditionFusionBlock(nn.Module):
         low_rank_dim: int | None = 16,
         dropout: float = 0.0,
     ):
+        """初始化条件融合与 LGM 组成的独立处理块。"""
         super().__init__()
         if condition_fusion_type not in CONDITION_FUSION_TYPES:
             raise ValueError(
@@ -1323,6 +1321,7 @@ class CoarseExtractorBranch(nn.Module):
         low_rank_dim: int | None = 16,
         dropout: float = 0.0,
     ):
+        """顺序堆叠指定数量的独立 条件融合块。"""
         super().__init__()
         if not isinstance(num_blocks, int) or isinstance(num_blocks, bool):
             raise ValueError(f"num_blocks 必须为正整数，当前为 {num_blocks}")
@@ -1398,6 +1397,7 @@ class LinearGroup(nn.Module):
     def __init__(
         self, in_features: int, out_features: int, num_groups: int, bias: bool = True
     ) -> None:
+        """初始化各分组独立的全连接映射。"""
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -1436,6 +1436,7 @@ class LayerNorm(nn.LayerNorm):
     """兼容通道前置或通道后置布局的 LayerNorm。"""
 
     def __init__(self, seq_last: bool, **kwargs) -> None:
+        """配置兼容时序布局的层归一化。"""
         super().__init__(**kwargs)
         self.seq_last = seq_last
 
@@ -1453,6 +1454,7 @@ class GroupNorm(nn.GroupNorm):
     """兼容两种序列布局的 GroupNorm。"""
 
     def __init__(self, seq_last: bool, **kwargs) -> None:
+        """配置兼容时序布局的分组归一化。"""
         super().__init__(**kwargs)
         self.seq_last = seq_last
 
@@ -1488,6 +1490,7 @@ class SpatialNetLayer(nn.Module):
         full: nn.Module = None,
         condition_fusion_block: nn.Module | None = None,
     ) -> None:
+        """初始化条件注入、跨频处理及时间注意力和卷积层。"""
         super().__init__()
         self.condition_fusion_block = condition_fusion_block
         f_conv_groups = conv_groups[0]
@@ -1673,7 +1676,7 @@ class SpatialNetLayer(nn.Module):
 
 class SpatialNet(nn.Module):
     """
-    SpatialNet frequency-domain FE.
+    SpatialNet large 复频谱映射主干。
 
     Dual-path architecture: cross-band (frequency-axis conv + full-band linear)
     and narrow-band (time-axis MHSA + T-ConvFFN) blocks stacked repeatedly.
@@ -1708,10 +1711,10 @@ class SpatialNet(nn.Module):
         self,
         input_dim: int = 128,
         num_freqs: int = 257,
-        num_layers: int = 6,
-        dim_hidden: int = 128,
-        dim_ffn: int = 256,
-        dim_squeeze: int = 4,
+        num_layers: int = 10,
+        dim_hidden: int = 192,
+        dim_ffn: int = 384,
+        dim_squeeze: int = 16,
         num_heads: int = 4,
         dropout: Tuple[float, float, float] = (0, 0, 0),
         kernel_size: Tuple[int, int] = (5, 3),
@@ -1736,16 +1739,57 @@ class SpatialNet(nn.Module):
         fusion_use_low_rank_fusion: bool = False,
         fusion_low_rank_dim: int | None = 16,
     ):
+        """初始化可配置的 large 主干，并校验维度、注意力头和卷积分组。"""
         super().__init__()
 
-        if input_dim <= 0:
-            raise ValueError(f"input_dim 必须为正数，当前为 {input_dim}")
-        if num_freqs <= 0:
-            raise ValueError(f"num_freqs 必须为正数，当前为 {num_freqs}")
-        if num_layers <= 0:
-            raise ValueError(f"num_layers 必须为正数，当前为 {num_layers}")
-        if dim_hidden <= 0:
-            raise ValueError(f"dim_hidden 必须为正数，当前为 {dim_hidden}")
+        positive_dimensions = {
+            "input_dim": input_dim,
+            "num_freqs": num_freqs,
+            "num_layers": num_layers,
+            "dim_hidden": dim_hidden,
+            "dim_ffn": dim_ffn,
+            "dim_squeeze": dim_squeeze,
+            "num_heads": num_heads,
+            "encoder_kernel_size": encoder_kernel_size,
+        }
+        for name, value in positive_dimensions.items():
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ValueError(f"SpatialNet {name} 必须为正整数，当前为 {value}")
+        if dim_hidden % num_heads != 0:
+            raise ValueError("SpatialNet dim_hidden 必须能被 num_heads 整除")
+        if not isinstance(full_share, int) or isinstance(full_share, bool):
+            raise ValueError(f"SpatialNet full_share 必须为整数，当前为 {full_share}")
+        sequence_values = {}
+        for name, values, length in (
+            ("dropout", dropout, 3),
+            ("kernel_size", kernel_size, 2),
+            ("conv_groups", conv_groups, 2),
+        ):
+            try:
+                values = tuple(values)
+            except TypeError as error:
+                raise ValueError(f"SpatialNet {name} 必须包含 {length} 个值") from error
+            if len(values) != length:
+                raise ValueError(f"SpatialNet {name} 必须包含 {length} 个值")
+            sequence_values[name] = values
+        dropout = sequence_values["dropout"]
+        kernel_size = sequence_values["kernel_size"]
+        conv_groups = sequence_values["conv_groups"]
+        if any(
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+            or not 0.0 <= value <= 1.0
+            for value in dropout
+        ):
+            raise ValueError("SpatialNet dropout 的三个值必须位于 [0, 1]")
+        for name, values in (("kernel_size", kernel_size), ("conv_groups", conv_groups)):
+            if any(not isinstance(value, int) or isinstance(value, bool) or value <= 0 for value in values):
+                raise ValueError(f"SpatialNet {name} 的两个值必须为正整数")
+        if dim_hidden % conv_groups[0] != 0 or dim_ffn % conv_groups[1] != 0:
+            raise ValueError("SpatialNet dim_hidden 和 dim_ffn 必须分别能被频率、时间卷积分组数整除")
+        if padding not in ("zeros", "reflect", "replicate", "circular"):
+            raise ValueError(f"SpatialNet padding 不支持 {padding!r}")
         if condition_dim is not None and condition_dim <= 0:
             raise ValueError(f"condition_dim 必须为正数或 None，当前为 {condition_dim}")
 
@@ -1753,6 +1797,15 @@ class SpatialNet(nn.Module):
         self.num_freqs = num_freqs
         self.num_layers = num_layers
         self.dim_hidden = dim_hidden
+        self.dim_ffn = dim_ffn
+        self.dim_squeeze = dim_squeeze
+        self.num_heads = num_heads
+        self.dropout = dropout
+        self.kernel_size = kernel_size
+        self.conv_groups = conv_groups
+        self.padding = padding
+        self.full_share = full_share
+        self.encoder_kernel_size = encoder_kernel_size
         self.condition_dim = condition_dim
 
         # Encoder: 1D conv along time axis, each freq bin independently.
@@ -1874,7 +1927,11 @@ class SpatialNet(nn.Module):
 
 
 class CORE(nn.Module):
-    """组装共享 LGM 配置的双分支前端与逐层条件融合 SpatialNet。
+    """组装 v4 双分支前端与可配置 large SpatialNet 的独立端到端模型。
+
+    参数:
+        spatialnet_*: SpatialNet 主干的层数、维度、MHSA、卷积和共享配置。
+        其余输入配置及各参数含义见 __init__，CE 与 FE 中的条件融合块 共享 LGM 配置。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1894,10 +1951,10 @@ class CORE(nn.Module):
         n_channels: int = 6,
         use_spectral_branch: bool = True,
         spectral_num_blocks: int = 1,
-        spectral_ce_hidden_dim: int = 64,
+        spectral_ce_hidden_dim: int = 96,
         use_ipd_branch: bool = True,
         ipd_num_blocks: int = 1,
-        ipd_ce_hidden_dim: int = 64,
+        ipd_ce_hidden_dim: int = 96,
         encoding_type: str = "spherical_harmonic",
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
@@ -1918,6 +1975,17 @@ class CORE(nn.Module):
         bypass_ratio: float = 0.0,
         use_low_rank_fusion: bool = False,
         low_rank_dim: int | None = 16,
+        spatialnet_num_layers: int = 10,
+        spatialnet_dim_hidden: int = 192,
+        spatialnet_dim_ffn: int = 384,
+        spatialnet_dim_squeeze: int = 16,
+        spatialnet_num_heads: int = 4,
+        spatialnet_dropout: Tuple[float, float, float] = (0, 0, 0),
+        spatialnet_kernel_size: Tuple[int, int] = (5, 3),
+        spatialnet_conv_groups: Tuple[int, int] = (8, 8),
+        spatialnet_padding: str = "zeros",
+        spatialnet_full_share: int = 0,
+        spatialnet_encoder_kernel_size: int = 5,
     ):
         """初始化可配置的 CORE-DSE。
 
@@ -1942,7 +2010,7 @@ class CORE(nn.Module):
                 或 film；默认使用 tf_gca。
             tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
                 standard_explicit、swapped_explicit、swapped_folded。
-            num_heads: SpatialNet MHSA 与各 条件融合块 的注意力头数。
+            num_heads: 前端与主干各 条件融合块 中 TF-GCA 的注意力头数。
             use_lgm: 是否在条件融合后启用 LGM。
             ffn_multiplier: LGM 的内部通道扩张倍数，可取正小数。
             conv_mode: LGM 卷积模式，前端与主干共享。
@@ -1956,6 +2024,18 @@ class CORE(nn.Module):
             bypass_ratio: 旁路隐藏通道比例；0 表示不启用双路径。
             use_low_rank_fusion: 是否启用低秩跨组残差融合。
             low_rank_dim: 低秩融合的中间通道数。
+            spatialnet_num_layers: SpatialNetLayer 层数，large 默认为 10。
+            spatialnet_dim_hidden: 主干隐藏特征维度，large 默认为 192。
+            spatialnet_dim_ffn: 主干时间卷积 FFN 的中间维度，large 默认为 384。
+            spatialnet_dim_squeeze: 全频线性模块的压缩维度，large 默认为 16。
+            spatialnet_num_heads: 主干 MHSA 的注意力头数，与条件融合块的 num_heads 独立。
+            spatialnet_dropout: MHSA、时间卷积 FFN 和全频模块的三个丢弃概率。
+            spatialnet_kernel_size: 主干频率卷积和时间卷积的卷积核大小。
+            spatialnet_conv_groups: 主干频率卷积和时间卷积的分组数。
+            spatialnet_padding: 主干频率卷积的边界填充模式。
+            spatialnet_full_share: 从编号大于该值的层开始共享上一层的全频线性参数；
+                层编号从 0 开始，设为层数减 1 或更大时各层独立。
+            spatialnet_encoder_kernel_size: 主干输入时间卷积编码器的卷积核大小。
 
         LGM 配置由启用的CE 条件融合块 和所有FE 条件融合块 共同使用，
         各 条件融合块 的模型参数相互独立。
@@ -2159,6 +2239,17 @@ class CORE(nn.Module):
         self.spatial_net = SpatialNet(
             input_dim=self.fe_input_dim,
             num_freqs=stft_length // 2 + 1,
+            num_layers=spatialnet_num_layers,
+            dim_hidden=spatialnet_dim_hidden,
+            dim_ffn=spatialnet_dim_ffn,
+            dim_squeeze=spatialnet_dim_squeeze,
+            num_heads=spatialnet_num_heads,
+            dropout=spatialnet_dropout,
+            kernel_size=spatialnet_kernel_size,
+            conv_groups=spatialnet_conv_groups,
+            padding=spatialnet_padding,
+            full_share=spatialnet_full_share,
+            encoder_kernel_size=spatialnet_encoder_kernel_size,
             condition_dim=self.condition_dim,
             condition_fusion_type=condition_fusion_type,
             tf_gca_mode=tf_gca_mode,
@@ -2176,18 +2267,29 @@ class CORE(nn.Module):
             fusion_use_low_rank_fusion=use_low_rank_fusion,
             fusion_low_rank_dim=low_rank_dim,
         )
+        self.spatialnet_num_layers = self.spatial_net.num_layers
+        self.spatialnet_dim_hidden = self.spatial_net.dim_hidden
+        self.spatialnet_dim_ffn = self.spatial_net.dim_ffn
+        self.spatialnet_dim_squeeze = self.spatial_net.dim_squeeze
+        self.spatialnet_num_heads = self.spatial_net.num_heads
+        self.spatialnet_dropout = self.spatial_net.dropout
+        self.spatialnet_kernel_size = self.spatial_net.kernel_size
+        self.spatialnet_conv_groups = self.spatial_net.conv_groups
+        self.spatialnet_padding = self.spatial_net.padding
+        self.spatialnet_full_share = self.spatial_net.full_share
+        self.spatialnet_encoder_kernel_size = self.spatial_net.encoder_kernel_size
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
         """将 [B, C, samples] 时域信号转换为复数 STFT。"""
         if td_signal.ndim != 3:
             raise ValueError("noisy_td 必须为 [B, C, samples]")
-        n_batch, n_channels, n_samples = td_signal.shape
+        batch, n_channels, samples = td_signal.shape
         if n_channels != self.n_channels:
             raise ValueError(
                 f"期望 {self.n_channels} 个通道，当前为 {n_channels}"
             )
-        stft = torch.stft(
-            td_signal.reshape(n_batch * n_channels, n_samples),
+        spectrum = torch.stft(
+            td_signal.reshape(batch * n_channels, samples),
             self.stft_length,
             self.stft_shift,
             window=self.window,
@@ -2195,12 +2297,7 @@ class CORE(nn.Module):
             onesided=True,
             return_complex=True,
         )
-        return stft.reshape(
-            n_batch,
-            n_channels,
-            stft.shape[-2],
-            stft.shape[-1],
-        )
+        return spectrum.reshape(batch, n_channels, *spectrum.shape[-2:])
 
     def _build_ipd_features(self, noisy_stft: torch.Tensor) -> torch.Tensor:
         """构建环形相邻麦克风对的归一化 sin/cos IPD 特征。"""
@@ -2216,7 +2313,10 @@ class CORE(nn.Module):
         original_length: int,
     ) -> torch.Tensor:
         """将增强后的参考通道 STFT 恢复为指定长度的波形。"""
-        return torch.istft(
+        leading_shape = stft.shape[:-2]
+        if stft.ndim > 3:
+            stft = stft.reshape(math.prod(leading_shape), *stft.shape[-2:])
+        waveform = torch.istft(
             stft,
             self.stft_length,
             self.stft_shift,
@@ -2226,6 +2326,9 @@ class CORE(nn.Module):
             return_complex=False,
             length=original_length,
         )
+        if len(leading_shape) > 1:
+            waveform = waveform.reshape(*leading_shape, original_length)
+        return waveform
 
     def _extract_ce_feature_from_stft(
         self,
@@ -2332,8 +2435,81 @@ class CORE(nn.Module):
             f"use_low_rank_fusion={self.use_low_rank_fusion}, "
             f"low_rank_dim={self.low_rank_dim}, "
             f"ce_output_dim={self.ce_output_dim}, "
-            f"fe_input_dim={self.fe_input_dim}"
+            f"fe_input_dim={self.fe_input_dim}, "
+            f"spatialnet_num_layers={self.spatialnet_num_layers}, "
+            f"spatialnet_dim_hidden={self.spatialnet_dim_hidden}, "
+            f"spatialnet_dim_ffn={self.spatialnet_dim_ffn}, "
+            f"spatialnet_dim_squeeze={self.spatialnet_dim_squeeze}, "
+            f"spatialnet_num_heads={self.spatialnet_num_heads}, "
+            f"spatialnet_dropout={self.spatialnet_dropout}, "
+            f"spatialnet_kernel_size={self.spatialnet_kernel_size}, "
+            f"spatialnet_conv_groups={self.spatialnet_conv_groups}, "
+            f"spatialnet_padding={self.spatialnet_padding!r}, "
+            f"spatialnet_full_share={self.spatialnet_full_share}, "
+            f"spatialnet_encoder_kernel_size={self.spatialnet_encoder_kernel_size}"
         )
+
+
+class _ComplexityReport:
+    """设置复杂度报告的列宽、数值单位和显示格式。"""
+
+    _COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+
+    @staticmethod
+    def _print_table(title, columns, rows):
+        """统一左对齐行名、右对齐统计值。"""
+        widths = [
+            max(minimum, len(heading), *(len(row[index]) for row in rows))
+            for index, (heading, minimum) in enumerate(columns)
+        ]
+
+        def format_row(row):
+            """按列宽补齐一行。"""
+            label, *values = row
+            return " | ".join([
+                label.ljust(widths[0]),
+                *(value.rjust(width) for value, width in zip(values, widths[1:])),
+            ])
+
+        header = format_row([heading for heading, _ in columns])
+        rule = "-+-".join("-" * width for width in widths)
+        print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+
+    @staticmethod
+    def _format_count(value, scale):
+        """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+        return "N/A" if value is None else f"{value / scale:.3f}"
+
+    @staticmethod
+    def _format_share(value, total):
+        """按未舍入的统计值计算占比。"""
+        return "N/A" if value is None or not total else f"{value / total:.1%}"
+
+    @classmethod
+    def print_breakdown(cls, title, stats, rows, *, total_key):
+        """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
+        total_macs = stats[f"{total_key}_macs"]
+        total_params = stats[f"{total_key}_params"]
+        formatted = []
+        for label, key in rows:
+            macs = stats.get(f"{key}_macs")
+            params = stats.get(f"{key}_params")
+            if macs is None and params is None:
+                raise KeyError(f"缺少模块 {key} 的复杂度统计")
+            formatted.append((
+                label,
+                cls._format_count(macs, 1e9),
+                cls._format_count(params, 1e6),
+                cls._format_share(macs, total_macs),
+                cls._format_share(params, total_params),
+            ))
+        columns = (
+            ("Module", 24),
+            *cls._COUNT_COLUMNS,
+            ("MACs (%)", 10),
+            ("Params (%)", 10),
+        )
+        cls._print_table(title, columns, formatted)
 
 
 class COREComplexityProfiler:
@@ -2355,6 +2531,7 @@ class COREComplexityProfiler:
         """将双输入条件融合层适配为 ptflops 所需的单输入模块。"""
 
         def __init__(self, module: nn.Module):
+            """包装固定方向条件下的条件融合模块复杂度统计。"""
             super().__init__()
             self.module = module
             self.register_buffer(
@@ -2374,6 +2551,7 @@ class COREComplexityProfiler:
         """为含逐层条件融合 条件输入的 SpatialNet 提供单输入统计接口。"""
 
         def __init__(self, module: nn.Module):
+            """包装固定方向条件下的 SpatialNet 复杂度统计。"""
             super().__init__()
             self.module = module
             condition_dim = module.condition_dim or 1
@@ -2398,6 +2576,7 @@ class COREComplexityProfiler:
         n_samples: int = 16000,
         batch_size: int = 1,
     ):
+        """配置端到端模型的输入尺寸和复杂度统计边界。"""
         if not isinstance(model, CORE):
             raise TypeError("model 必须是 CORE 实例")
         if n_samples <= 0 or batch_size <= 0:
@@ -2623,11 +2802,7 @@ class COREComplexityProfiler:
         )
         total_macs = ce_macs + fe_macs
         total_params = ce_params + fe_params
-        unique_model_params = sum(
-            parameter.numel()
-            for parameter in self.model.parameters()
-            if parameter.requires_grad
-        )
+        unique_model_params = sum(parameter.numel() for parameter in self.model.parameters() if parameter.requires_grad)
         if total_params != unique_model_params:
             raise RuntimeError(
                 "分模块参数量之和与模型唯一可训练参数量不一致，请检查参数共享"
@@ -2696,13 +2871,8 @@ class COREComplexityProfiler:
 
     def print_report(self) -> dict[str, float | int]:
         """执行统计、打印统一格式报告并返回原始结果。"""
-        if __package__:
-            from .complexity_report import print_complexity_table
-        else:
-            from complexity_report import print_complexity_table
-
         stats = self.profile()
-        print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "CE Breakdown",
             stats,
             (
@@ -2715,7 +2885,7 @@ class COREComplexityProfiler:
             ),
             total_key="ce",
         )
-        print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "Total Complexity (ptflops)",
             stats,
             (("CE", "ce"), ("FE", "fe"), ("Total", "total")),

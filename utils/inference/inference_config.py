@@ -98,9 +98,14 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     loaded["experiment_dir"] = str(experiment)
     resolve_auto_test_csv(loaded, experiment, train)
     config = OmegaConf.to_container(loaded, resolve=True, throw_on_missing=True)
-    allowed = {"experiment_dir", "mode", "output_names", "prediction_run", "checkpoint", "datasets", "runtime", "metrics", "resources"}
-    if set(config) != allowed:
-        raise ValueError(f"推理配置大类不符，缺少={sorted(allowed-set(config))}，未知={sorted(set(config)-allowed)}")
+    required = {"experiment_dir", "mode", "output_names", "prediction_run", "checkpoint", "datasets", "runtime", "metrics", "resources"}
+    missing = required - set(config)
+    unknown = set(config) - required - {"target_type"}
+    if missing or unknown:
+        raise ValueError(f"推理配置大类不符，缺少={sorted(missing)}，未知={sorted(unknown)}")
+    target_type = config.setdefault("target_type", None)
+    if target_type not in (None, "dry", "early_reb"):
+        raise ValueError("推理 target_type 必须为 dry、early_reb 或 null")
     if config["mode"] not in {"infer", "evaluate", "infer_evaluate"}:
         raise ValueError("mode 必须为 infer、evaluate 或 infer_evaluate")
     outputs = config["output_names"]

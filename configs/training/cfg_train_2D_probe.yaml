@@ -35,6 +35,8 @@ data_root: /data/ssd1/yifei.yang/from_g12_ssd1/Datasets/SimMC/Easy_2D_ArrayA
 # exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Easy_2D_ArrayA  # 实验结果根目录，使用服务器硬盘绝对路径
 exp_root: /data/ssd1/yifei.yang/from_g12_ssd1/EXP_Results/SimMC/Easy_2D_ArrayA
 
+target_type: null  # 训练和验证共用：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
+
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
   dimension: 2  # 方向格式：2 为方位角，3 为方位角与仰角

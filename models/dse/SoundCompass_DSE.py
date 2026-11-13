@@ -27,6 +27,7 @@ from librosa import hz_to_midi, midi_to_hz
 from torch import Tensor
 from torch.nn import Parameter, init
 
+
 # 导入错误延迟到本模型构造时报告，不影响其他模型运行。
 try:
     from flash_attn import flash_attn_func as _flash_attn_func
@@ -129,6 +130,7 @@ class SphericalHarmonicEncoder(nn.Module):
     """将目标方向编码为实部/虚部球谐特征。"""
 
     def __init__(self, spherical_order: int = 5):
+        """配置球谐展开阶数和实值输出维度。"""
         super().__init__()
         if not isinstance(spherical_order, int) or spherical_order < 0:
             raise ValueError("spherical_order 必须为非负整数")
@@ -783,6 +785,53 @@ class DeepASA(nn.Module):
         return feature
 
 
+class _ComplexityReport:
+    """集中格式化并打印模型的复杂度报告。"""
+
+    _COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+
+    @staticmethod
+    def _print_table(title, columns, rows):
+        """统一左对齐行名、右对齐统计值。"""
+        widths = [
+            max(minimum, len(heading), *(len(row[index]) for row in rows))
+            for index, (heading, minimum) in enumerate(columns)
+        ]
+
+        def format_row(row):
+            """按列宽补齐一行。"""
+            label, *values = row
+            return " | ".join([
+                label.ljust(widths[0]),
+                *(value.rjust(width) for value, width in zip(values, widths[1:])),
+            ])
+
+        header = format_row([heading for heading, _ in columns])
+        rule = "-+-".join("-" * width for width in widths)
+        print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+
+    @staticmethod
+    def _format_count(value, scale):
+        """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+        return "N/A" if value is None else f"{value / scale:.3f}"
+
+    @classmethod
+    def print_comparison(cls, title, methods):
+        """用相同列宽比较不同统计方法的 MACs 和参数量。"""
+        rows = [
+            (label, cls._format_count(macs, 1e9), cls._format_count(params, 1e6))
+            for label, macs, params in methods
+        ]
+        columns = (("Method", 24), *cls._COUNT_COLUMNS)
+        cls._print_table(title, columns, rows)
+
+    @staticmethod
+    def print_unavailable(errors):
+        """打印无法完成统计的工具及原因。"""
+        if errors:
+            print("Unavailable profiler(s): " + " | ".join(errors))
+
+
 class SoundCompassDSEComplexityProfiler:
     """解析统计 SoundCompass-DSE 的推理 MACs 和参数量。
 
@@ -805,11 +854,7 @@ class SoundCompassDSEComplexityProfiler:
     @staticmethod
     def _trainable_params(module: nn.Module) -> int:
         """返回模块的唯一可训练参数量。"""
-        return sum(
-            parameter.numel()
-            for parameter in module.parameters()
-            if parameter.requires_grad
-        )
+        return sum(parameter.numel() for parameter in module.parameters() if parameter.requires_grad)
 
     @staticmethod
     def _linear_macs(layer: nn.Linear, n_vectors: int) -> int:
@@ -1081,11 +1126,7 @@ class SoundCompassDSEComplexityProfiler:
         backbone_params = deepasa_params + spectral_head_params
         total_macs = frontend_macs + backbone_macs
         total_params = frontend_params + backbone_params
-        unique_params = sum(
-            parameter.numel()
-            for parameter in model.parameters()
-            if parameter.requires_grad
-        )
+        unique_params = self._trainable_params(model)
         if total_params != unique_params:
             raise RuntimeError(
                 "分模块参数量之和与模型唯一可训练参数量不一致，请检查参数共享"
@@ -1211,11 +1252,6 @@ class SoundCompassDSEComplexityProfiler:
 
     def print_report(self) -> dict[str, int | float | None]:
         """打印三种复杂度统计方法的对照表并返回原始统计。"""
-        if __package__:
-            from .complexity_report import print_complexity_comparison
-        else:
-            from complexity_report import print_complexity_comparison
-
         stats: dict[str, int | float | None] = self.profile()
         tool_model, owns_tool_model = self._external_profile_model()
         was_training = tool_model.training
@@ -1245,7 +1281,7 @@ class SoundCompassDSEComplexityProfiler:
                 "torchinfo_params": ti_params,
             }
         )
-        print_complexity_comparison(
+        _ComplexityReport.print_comparison(
             "Total Complexity",
             (
                 ("ptflops", pt_macs, pt_params),
@@ -1258,8 +1294,7 @@ class SoundCompassDSEComplexityProfiler:
             errors.append(f"ptflops: {pt_error}")
         if ti_error is not None:
             errors.append(f"torchinfo: {ti_error}")
-        if errors:
-            print("Unavailable profiler(s): " + " | ".join(errors))
+        _ComplexityReport.print_unavailable(errors)
         return stats
 
 
@@ -1360,28 +1395,35 @@ class SoundCompassDSE(nn.Module):
         if noisy_td.ndim != 3 or noisy_td.shape[1] != self.n_channels:
             raise ValueError("noisy_td 必须为 [B, 6, samples]")
         batch, channels, samples = noisy_td.shape
-        stft = torch.stft(
+        spectrum = torch.stft(
             noisy_td.reshape(batch * channels, samples),
-            n_fft=self.stft_length,
-            hop_length=self.stft_shift,
+            self.stft_length,
+            self.stft_shift,
             window=self.window,
             center=True,
             onesided=True,
             return_complex=True,
         )
-        return stft.reshape(batch, channels, stft.shape[-2], stft.shape[-1])
+        return spectrum.reshape(batch, channels, *spectrum.shape[-2:])
 
     def _get_istft(self, stft: Tensor, original_length: int) -> Tensor:
         """将 mic0 复谱恢复为原始长度的时域波形。"""
-        return torch.istft(
+        leading_shape = stft.shape[:-2]
+        if stft.ndim > 3:
+            stft = stft.reshape(math.prod(leading_shape), *stft.shape[-2:])
+        waveform = torch.istft(
             stft,
-            n_fft=self.stft_length,
-            hop_length=self.stft_shift,
+            self.stft_length,
+            self.stft_shift,
             window=self.window,
             center=True,
             onesided=True,
+            return_complex=False,
             length=original_length,
         )
+        if len(leading_shape) > 1:
+            waveform = waveform.reshape(*leading_shape, original_length)
+        return waveform
 
     def forward(
         self,
@@ -1431,8 +1473,6 @@ class SoundCompassDSE(nn.Module):
                 "enhanced_td": enhanced_td,
             }
         return enhanced_td
-
-
 
 
 if __name__ == "__main__":

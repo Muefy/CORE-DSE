@@ -1,35 +1,27 @@
-"""实现双分支粗提取与 TF-GridNet 精细增强的 CORE-DSE 模型。"""
+"""CORE-DSE：支持条件融合与 LGM 消融的 FT-JNF 增强模型。
+
+当前版本支持 TF-GCA、FiLM 和直接拼接条件融合，并支持独立开启或关闭
+LGM。
+"""
 
 import copy
 import math
 
 import torch
-import torch.nn.functional as F
 from torch import nn
-from torch.nn import init
-from torch.nn.parameter import Parameter
-
-HALF_PRECISION_DTYPES = (torch.float16, torch.bfloat16)
 
 
-def get_layer(name: str):
-    """返回 TF-GridNet 所需的激活层构造器。"""
-    if name.lower() == "prelu":
-        return nn.PReLU
-    raise ValueError(f"不支持的激活函数：{name}")
-
-
-CONDITION_ENCODING_TYPES = (
-    "one_hot",
-    "complex_exp",
-    "fourier",
-    "spherical_harmonic",
-)
+CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
 TF_GCA_MODES = (
     "standard_folded",
     "standard_explicit",
     "swapped_explicit",
     "swapped_folded",
+)
+CONDITION_FUSION_TYPES = (
+    "tf_gca",
+    "film",
+    "concat",
 )
 LGM_CONV_MODES = (
     "SwiGLU",
@@ -71,6 +63,7 @@ class _OneHotEncoder(nn.Module):
     """
 
     def __init__(self, num_classes: int = 360):
+        """初始化水平方位角类别数量。"""
         super().__init__()
         if (
             not isinstance(num_classes, int)
@@ -104,6 +97,7 @@ class _ComplexExponentialEncoder(nn.Module):
     """
 
     def __init__(self, stft_length: int = 512, sample_rate: int = 16000):
+        """初始化复指数方向编码的频率和阵列参数。"""
         super().__init__()
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
@@ -138,6 +132,7 @@ class _FourierEncoder(nn.Module):
     """
 
     def __init__(self, fourier_order: int = 16):
+        """初始化傅里叶方向编码阶数。"""
         super().__init__()
         if (
             not isinstance(fourier_order, int)
@@ -161,10 +156,11 @@ class _FourierEncoder(nn.Module):
         return torch.cat((torch.cos(phase), torch.sin(phase)), dim=-1)
 
 
-class _SphericalHarmonicEncoder(nn.Module):
+class SphericalHarmonicEncoder(nn.Module):
     """将一维或二维 DOA 编码为复球谐系数的实值堆叠。"""
 
-    def __init__(self, spherical_order: int = 7):
+    def __init__(self, spherical_order: int = 5):
+        """初始化球谐方向编码阶数和输出维度。"""
         super().__init__()
         if spherical_order < 0:
             raise ValueError(
@@ -298,7 +294,7 @@ class ConditionEncoder(nn.Module):
         encoding_type: 条件编码类型，支持 one-hot、复指数、Fourier 和球谐。
         one_hot_num_classes: one-hot 编码的方向类别数。
         fourier_order: Fourier 编码采用的最高展开阶数。
-        spherical_order: 球谐编码阶数，默认 7 阶，对应 128 维输出。
+        spherical_order: 球谐编码阶数，默认 5 阶，对应 72 维输出。
         stft_length: 复指数编码使用的 STFT 点数。
         sample_rate: 复指数编码使用的采样率。
     """
@@ -308,10 +304,11 @@ class ConditionEncoder(nn.Module):
         encoding_type: str = "spherical_harmonic",
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
-        spherical_order: int = 7,
+        spherical_order: int = 5,
         stft_length: int = 512,
         sample_rate: int = 16000,
     ):
+        """按所选方式创建方向条件编码器。"""
         super().__init__()
         if encoding_type not in CONDITION_ENCODING_TYPES:
             raise ValueError(
@@ -333,7 +330,7 @@ class ConditionEncoder(nn.Module):
                 fourier_order=fourier_order,
             )
         else:
-            self.encoder = _SphericalHarmonicEncoder(
+            self.encoder = SphericalHarmonicEncoder(
                 spherical_order=spherical_order,
             )
         self.output_dim = self.encoder.output_dim
@@ -341,6 +338,62 @@ class ConditionEncoder(nn.Module):
     def forward(self, target_dirs: torch.Tensor) -> torch.Tensor:
         """按所选编码类型处理 DOA，并返回 [B, output_dim] 条件特征。"""
         return self.encoder(target_dirs)
+
+
+class FiLM(nn.Module):
+    """使用方向条件逐通道调制 [B, C, F, T] 主特征。
+
+    参数:
+        hidden_dim: 主特征通道数，对应输入 [B, C, F, T] 中的 C。
+        condition_dim: 已编码方向条件的特征维度。
+        dropout: 调制输出的丢弃概率。
+
+    说明:
+        缩放和偏移投影均采用零初始化，因此 dropout 为 0 时初始输出与
+        输入完全一致，便于稳定替换 TF-GCA。
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        condition_dim: int,
+        dropout: float = 0.0,
+    ):
+        """初始化方向条件控制的特征缩放与偏移模块。"""
+        super().__init__()
+        if hidden_dim <= 0 or condition_dim <= 0:
+            raise ValueError("hidden_dim 和 condition_dim 必须为正数")
+        if not 0.0 <= dropout <= 1.0:
+            raise ValueError(f"dropout 必须位于 [0, 1]，当前为 {dropout}")
+
+        self.hidden_dim = hidden_dim
+        self.condition_dim = condition_dim
+        self.condition_norm = nn.LayerNorm(condition_dim)
+        self.scale_projection = nn.Linear(condition_dim, hidden_dim)
+        self.shift_projection = nn.Linear(condition_dim, hidden_dim)
+        self.dropout = nn.Dropout(dropout)
+
+        # 恒等初始化避免新条件层在训练开始时破坏主特征。
+        nn.init.zeros_(self.scale_projection.weight)
+        nn.init.zeros_(self.scale_projection.bias)
+        nn.init.zeros_(self.shift_projection.weight)
+        nn.init.zeros_(self.shift_projection.bias)
+
+    def forward(
+        self,
+        main_feature: torch.Tensor,
+        condition_feature: torch.Tensor,
+    ) -> torch.Tensor:
+        """根据 [B, condition_dim] 条件生成逐通道缩放与偏移。"""
+        condition = self.condition_norm(condition_feature)
+        scale = 1.0 + self.scale_projection(condition)
+        shift = self.shift_projection(condition)
+        output = scale[:, :, None, None] * main_feature + shift[:, :, None, None]
+        return self.dropout(output)
+
+    def extra_repr(self) -> str:
+        """返回 FiLM 的主要维度配置。"""
+        return f"hidden_dim={self.hidden_dim}, " f"condition_dim={self.condition_dim}"
 
 
 class TFGCA(nn.Module):
@@ -373,6 +426,7 @@ class TFGCA(nn.Module):
         norm_eps: float = 1.0e-5,
         bias: bool = True,
     ):
+        """初始化条件交叉注意力的投影与门控参数。"""
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
@@ -738,7 +792,7 @@ class TFGCA(nn.Module):
 
 
 class LGM(nn.Module):
-    """局部门控混合器（Local Gated Mixer，LGM）。
+    """卷积增强的 Swish 门控线性单元（Convolution-Enhanced SwiGLU）。
 
     参数:
         hidden_dim: 输入和输出特征通道数 C。
@@ -764,6 +818,7 @@ class LGM(nn.Module):
         norm_eps: float = 1.0e-5,
         bias: bool = True,
     ):
+        """初始化局部门控模块的投影、卷积与残差路径。"""
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
@@ -898,31 +953,39 @@ class LGM(nn.Module):
 
 
 class ConditionFusionBlock(nn.Module):
-    """由 TF-GCA 和局部门控混合器 LGM 顺序组成的条件融合块。
+    """由可选条件融合和 LGM 组成的即插即用 条件融合块。
 
     参数:
         hidden_dim: 主特征通道数，对应输入 [B, C, F, T] 中的 C。
         condition_dim: ConditionEncoder 输出或其他已编码 DOA 的特征维度。
+        condition_fusion_type: 条件融合类型，可选 tf_gca、film 或 concat。
         tf_gca_mode: TF-GCA 的 Q/K/V 计算模式。
         num_heads: TF-GCA 的注意力头数。
+        use_lgm: 是否在条件融合后启用 LGM。
         ffn_multiplier: LGM 的内部通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
         conv_mode: LGM 卷积模式，默认使用 T-GConv。
         conv_groups: 分组卷积组数；为 None 时自动采用深度卷积。
-        dropout: TF-GCA 与 LGM 共享的丢弃概率。
+        dropout: 条件融合层与 LGM 共享的丢弃概率。
 
     输入:
         main_feature: [B, hidden_dim, F, T] 主特征。
         condition_feature: [B, condition_dim] 已编码 DOA 条件特征。
+
+    输出:
+        所有融合类型均返回 [B, hidden_dim, F, T]；concat 会在拼接后
+        使用 1×1 卷积投影回 hidden_dim。
     """
 
     def __init__(
         self,
         hidden_dim: int,
         condition_dim: int,
+        condition_fusion_type: str = "tf_gca",
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
+        use_lgm: bool = True,
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
@@ -930,32 +993,108 @@ class ConditionFusionBlock(nn.Module):
         conv_groups: int | None = None,
         dropout: float = 0.0,
     ):
+        """初始化方向条件融合与局部门控处理模块。"""
         super().__init__()
-        self.tf_gca = TFGCA(
-            hidden_dim=hidden_dim,
-            condition_dim=condition_dim,
-            mode=tf_gca_mode,
-            num_heads=num_heads,
-            dropout=dropout,
+        if condition_fusion_type not in CONDITION_FUSION_TYPES:
+            raise ValueError(
+                f"condition_fusion_type 必须是 {CONDITION_FUSION_TYPES} 之一，"
+                f"当前为 {condition_fusion_type!r}"
+            )
+        if not isinstance(use_lgm, bool):
+            raise TypeError("use_lgm 必须是 bool")
+
+        self.hidden_dim = hidden_dim
+        self.condition_dim = condition_dim
+        self.condition_fusion_type = condition_fusion_type
+        self.use_lgm = use_lgm
+        self.output_dim = hidden_dim
+        self.tf_gca = (
+            TFGCA(
+                hidden_dim=hidden_dim,
+                condition_dim=condition_dim,
+                mode=tf_gca_mode,
+                num_heads=num_heads,
+                dropout=dropout,
+            )
+            if condition_fusion_type == "tf_gca"
+            else None
         )
-        self.lgm = LGM(
-            hidden_dim=hidden_dim,
-            ffn_multiplier=ffn_multiplier,
-            temporal_kernel_size=temporal_kernel_size,
-            frequency_kernel_size=frequency_kernel_size,
-            conv_mode=conv_mode,
-            conv_groups=conv_groups,
-            dropout=dropout,
+        self.film = (
+            FiLM(
+                hidden_dim=hidden_dim,
+                condition_dim=condition_dim,
+                dropout=dropout,
+            )
+            if condition_fusion_type == "film"
+            else None
         )
+        self.concat_projection = (
+            nn.Conv2d(
+                hidden_dim + condition_dim,
+                hidden_dim,
+                kernel_size=1,
+            )
+            if condition_fusion_type == "concat"
+            else None
+        )
+        self.lgm = (
+            LGM(
+                hidden_dim=hidden_dim,
+                ffn_multiplier=ffn_multiplier,
+                temporal_kernel_size=temporal_kernel_size,
+                frequency_kernel_size=frequency_kernel_size,
+                conv_mode=conv_mode,
+                conv_groups=conv_groups,
+                dropout=dropout,
+            )
+            if use_lgm
+            else None
+        )
+
+    def _concat_condition(
+        self,
+        main_feature: torch.Tensor,
+        condition_feature: torch.Tensor,
+    ) -> torch.Tensor:
+        """将方向条件扩展到全部时频点，并沿通道维直接拼接。"""
+        if main_feature.ndim != 4 or main_feature.shape[1] != self.hidden_dim:
+            raise ValueError(
+                "main_feature 必须为 [B, C, F, T]，且 "
+                f"C={self.hidden_dim}，当前为 {tuple(main_feature.shape)}"
+            )
+        if (
+            condition_feature.ndim != 2
+            or condition_feature.shape[1] != self.condition_dim
+        ):
+            raise ValueError(
+                "condition_feature 必须为 [B, C_cond]，且 "
+                f"C_cond={self.condition_dim}，当前为 {tuple(condition_feature.shape)}"
+            )
+        if main_feature.shape[0] != condition_feature.shape[0]:
+            raise ValueError("main_feature 与 condition_feature 的 batch 大小不一致")
+
+        condition_map = condition_feature[:, :, None, None].expand(
+            -1,
+            -1,
+            main_feature.shape[-2],
+            main_feature.shape[-1],
+        )
+        return torch.cat((main_feature, condition_map), dim=1)
 
     def forward(
         self,
         main_feature: torch.Tensor,
         condition_feature: torch.Tensor,
     ) -> torch.Tensor:
-        """先执行方向门控交叉注意力，再执行卷积增强 SwiGLU。"""
-        x = self.tf_gca(main_feature, condition_feature)
-        return self.lgm(x)
+        """依次执行所选条件融合和可选的卷积增强 SwiGLU。"""
+        if self.tf_gca is not None:
+            x = self.tf_gca(main_feature, condition_feature)
+        elif self.film is not None:
+            x = self.film(main_feature, condition_feature)
+        else:
+            x = self._concat_condition(main_feature, condition_feature)
+            x = self.concat_projection(x)
+        return self.lgm(x) if self.lgm is not None else x
 
 
 class CoarseExtractorBranch(nn.Module):
@@ -965,8 +1104,10 @@ class CoarseExtractorBranch(nn.Module):
         hidden_dim: 主特征通道数，对应输入 [B, C, F, T] 中的 C。
         condition_dim: 已编码方向条件的特征维度。
         num_blocks: 顺序堆叠的 条件融合块 数量。
+        condition_fusion_type: 每个 条件融合块 使用的条件融合类型。
         tf_gca_mode: 每个 条件融合块 使用的 TF-GCA 计算模式。
-        num_heads: 每个条件融合块中 TF-GCA 的注意力头数。
+        num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
+        use_lgm: 是否在每个 条件融合块 中启用 LGM。
         ffn_multiplier: 每个 LGM 的隐藏通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
@@ -984,8 +1125,10 @@ class CoarseExtractorBranch(nn.Module):
         hidden_dim: int,
         condition_dim: int,
         num_blocks: int = 2,
+        condition_fusion_type: str = "tf_gca",
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
+        use_lgm: bool = True,
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
@@ -993,6 +1136,7 @@ class CoarseExtractorBranch(nn.Module):
         conv_groups: int | None = None,
         dropout: float = 0.0,
     ):
+        """按配置堆叠粗提取分支的条件融合块。"""
         super().__init__()
         if not isinstance(num_blocks, int) or isinstance(num_blocks, bool):
             raise ValueError(f"num_blocks 必须为正整数，当前为 {num_blocks}")
@@ -1002,15 +1146,19 @@ class CoarseExtractorBranch(nn.Module):
         self.hidden_dim = hidden_dim
         self.condition_dim = condition_dim
         self.num_blocks = num_blocks
+        self.condition_fusion_type = condition_fusion_type
         self.tf_gca_mode = tf_gca_mode
+        self.use_lgm = use_lgm
         self.output_dim = hidden_dim
         self.blocks = nn.ModuleList(
             [
                 ConditionFusionBlock(
                     hidden_dim=hidden_dim,
                     condition_dim=condition_dim,
+                    condition_fusion_type=condition_fusion_type,
                     tf_gca_mode=tf_gca_mode,
                     num_heads=num_heads,
+                    use_lgm=use_lgm,
                     ffn_multiplier=ffn_multiplier,
                     temporal_kernel_size=temporal_kernel_size,
                     frequency_kernel_size=frequency_kernel_size,
@@ -1034,381 +1182,101 @@ class CoarseExtractorBranch(nn.Module):
         return x
 
     def extra_repr(self) -> str:
-        """返回 CE 分支的主要堆叠配置。"""
+        """返回 CE 分支 的主要堆叠配置。"""
         return (
             f"hidden_dim={self.hidden_dim}, num_blocks={self.num_blocks}, "
             f"condition_dim={self.condition_dim}, "
-            f"tf_gca_mode={self.tf_gca_mode!r}"
+            f"condition_fusion_type={self.condition_fusion_type!r}, "
+            f"tf_gca_mode={self.tf_gca_mode!r}, "
+            f"use_lgm={self.use_lgm}"
         )
 
 
-class GridNetV3Block(nn.Module):
+class FTJNF(nn.Module):
+    """沿频率轴和时间轴依次建模的独立 FT-JNF 主干。
+
+    参数:
+        input_dim: 输入融合特征的通道数。
+        n_lstm_hidden1: 频率轴双向 LSTM 的单向隐藏维度。
+        n_lstm_hidden2: 时间轴双向 LSTM 的单向隐藏维度。
+        dropout: 两层 LSTM 输出后的丢弃概率。
+
+    输入:
+        fused_feature: [B, input_dim, F, T] 融合特征。
+
+    输出:
+        [B, 2, F, T] 压缩复数掩码。
     """
-    TF-GridNet 的核心构建块，包含三个主要分支：
-    1. Intra-frame Full-band Module (帧内全频带建模): 利用 BLSTM 在频率轴上滑动，捕捉一帧内所有频带和通道的空间信息。
-    2. Sub-band Temporal Module (子带时序建模): 利用 BLSTM 在时间轴上滑动，独立对每个频率子带的时序动态进行建模。
-    3. Cross-frame Self-Attention (跨帧自注意力): 全局自注意力，捕捉跨越长时序列的上下文信息。
-    """
-
-    def __getitem__(self, key):
-        return getattr(self, key)
-
-    def __init__(
-        self,
-        emb_dim,  # 特征维度 D
-        emb_ks,  # Unfold 内核大小 I
-        emb_hs,  # Unfold 步长 J
-        hidden_channels,  # BLSTM 隐藏层单元数 H
-        n_head=8,  # 注意力头数
-        qk_output_channel=4,  # 注意力 Q,K 映射后的通道数
-        activation="prelu",
-        eps=1e-5,
-    ):
-        super().__init__()
-        assert activation == "prelu"
-
-        in_channels = emb_dim * emb_ks
-
-        # ---------------- Intra-frame (帧内/频率轴) 分支组件 ----------------
-        self.intra_norm = nn.LayerNorm(emb_dim, eps=eps)
-        # 在频率维度扫描的 BLSTM
-        self.intra_rnn = nn.LSTM(
-            in_channels, hidden_channels, 1, batch_first=True, bidirectional=True
-        )
-        # 将 BLSTM 输出映射回原维度
-        if emb_ks == emb_hs:
-            self.intra_linear = nn.Linear(hidden_channels * 2, in_channels)
-        else:
-            self.intra_linear = nn.ConvTranspose1d(
-                hidden_channels * 2, emb_dim, emb_ks, stride=emb_hs
-            )
-
-        # ---------------- Inter-frame (子带/时间轴) 分支组件 ----------------
-        self.inter_norm = nn.LayerNorm(emb_dim, eps=eps)
-        # 在时间维度扫描的 BLSTM
-        self.inter_rnn = nn.LSTM(
-            in_channels, hidden_channels, 1, batch_first=True, bidirectional=True
-        )
-        if emb_ks == emb_hs:
-            self.inter_linear = nn.Linear(hidden_channels * 2, in_channels)
-        else:
-            self.inter_linear = nn.ConvTranspose1d(
-                hidden_channels * 2, emb_dim, emb_ks, stride=emb_hs
-            )
-
-        # ---------------- Cross-frame Self-Attention 分支组件 ----------------
-        E = qk_output_channel
-        assert emb_dim % n_head == 0
-
-        # 计算 Q, K, V 的 2D 卷积 (Point-wise Conv)
-        self.add_module("attn_conv_Q", nn.Conv2d(emb_dim, n_head * E, 1))
-        self.add_module(
-            "attn_norm_Q", AllHeadPReLULayerNormalization4DC((n_head, E), eps=eps)
-        )
-
-        self.add_module("attn_conv_K", nn.Conv2d(emb_dim, n_head * E, 1))
-        self.add_module(
-            "attn_norm_K", AllHeadPReLULayerNormalization4DC((n_head, E), eps=eps)
-        )
-
-        self.add_module(
-            "attn_conv_V", nn.Conv2d(emb_dim, n_head * emb_dim // n_head, 1)
-        )
-        self.add_module(
-            "attn_norm_V",
-            AllHeadPReLULayerNormalization4DC((n_head, emb_dim // n_head), eps=eps),
-        )
-
-        # 注意力头融合后的映射
-        self.add_module(
-            "attn_concat_proj",
-            nn.Sequential(
-                nn.Conv2d(emb_dim, emb_dim, 1),
-                get_layer(activation)(),
-                LayerNormalization(emb_dim, dim=-3, total_dim=4, eps=eps),
-            ),
-        )
-
-        self.emb_dim = emb_dim
-        self.emb_ks = emb_ks
-        self.emb_hs = emb_hs
-        self.n_head = n_head
-
-    def forward(self, x):
-        """
-        x: [B, C, T, F]  (注：在源码中 Q 代表 Freq_bins，即频率维度)
-        """
-        B, C, old_T, old_Q = x.shape
-
-        # 为了防止 Unfold 操作导致维度损失，先在时间(T)和频率(Q)维度进行 Padding
-        olp = self.emb_ks - self.emb_hs
-        T = (
-            math.ceil((old_T + 2 * olp - self.emb_ks) / self.emb_hs) * self.emb_hs
-            + self.emb_ks
-        )
-        Q = (
-            math.ceil((old_Q + 2 * olp - self.emb_ks) / self.emb_hs) * self.emb_hs
-            + self.emb_ks
-        )
-
-        x = x.permute(0, 2, 3, 1)  # [B, old_T, old_Q, C]
-        x = F.pad(x, (0, 0, olp, Q - old_Q - olp, olp, T - old_T - olp))  # [B, T, Q, C]
-
-        # ==================== 1. Intra-frame (帧内全频带建模) ====================
-        # 目标：以每个时间帧为单位，沿频率轴扫过，捕捉谐波结构和空间信息
-        input_ = x
-        intra_rnn = self.intra_norm(input_)  # [B, T, Q, C]
-
-        if self.emb_ks == self.emb_hs:  # 步长 = 核大小 (无重叠)
-            # 将 Batch 和 Time 合并，把频率(Q)作为序列长度
-            intra_rnn = intra_rnn.view([B * T, -1, self.emb_ks * C])  # [BT, Q//I, I*C]
-            intra_rnn, _ = self.intra_rnn(intra_rnn)  # [BT, Q//I, H]
-            intra_rnn = self.intra_linear(intra_rnn)  # [BT, Q//I, I*C]
-            intra_rnn = intra_rnn.view([B, T, Q, C])
-        else:  # 有重叠 (使用 unfold)
-            intra_rnn = intra_rnn.view([B * T, Q, C])  # [BT, Q, C]
-            intra_rnn = intra_rnn.transpose(1, 2)  # [BT, C, Q]
-            # Unfold: 在频率轴上滑动窗口抓取局部特征
-            intra_rnn = F.unfold(
-                intra_rnn[..., None], (self.emb_ks, 1), stride=(self.emb_hs, 1)
-            )  # [BT, C*I, Seq]
-            intra_rnn = intra_rnn.transpose(1, 2)  # [BT, Seq, C*I]
-
-            intra_rnn, _ = self.intra_rnn(intra_rnn)  # BLSTM 沿频率滑动: [BT, Seq, H]
-
-            intra_rnn = intra_rnn.transpose(1, 2)  # [BT, H, Seq]
-            intra_rnn = self.intra_linear(intra_rnn)  # Deconv1D 恢复维度: [BT, C, Q]
-            intra_rnn = intra_rnn.view([B, T, C, Q])
-            intra_rnn = intra_rnn.transpose(-2, -1)  # [B, T, Q, C]
-
-        intra_rnn = intra_rnn + input_  # 残差连接: [B, T, Q, C]
-
-        # 为进入下一阶段准备：调换 T 和 Q，使得在下一步中，T(时间) 成为序列长度
-        intra_rnn = intra_rnn.transpose(1, 2)  # [B, Q, T, C]
-
-        # ==================== 2. Inter-frame (子带时序建模) ====================
-        # 目标：以每个频带为单位，沿时间轴扫过，模拟子带滤波/消除混响拖尾
-        input_ = intra_rnn
-        inter_rnn = self.inter_norm(input_)  # [B, Q, T, C]
-
-        if self.emb_ks == self.emb_hs:
-            # 将 Batch 和 频率(Q) 合并，把时间(T)作为序列长度
-            inter_rnn = inter_rnn.view([B * Q, -1, self.emb_ks * C])  # [BQ, T//I, I*C]
-            inter_rnn, _ = self.inter_rnn(inter_rnn)  # [BQ, T//I, H]
-            inter_rnn = self.inter_linear(inter_rnn)  # [BQ, T//I, I*C]
-            inter_rnn = inter_rnn.view([B, Q, T, C])
-        else:
-            inter_rnn = inter_rnn.view(B * Q, T, C)  # [BQ, T, C]
-            inter_rnn = inter_rnn.transpose(1, 2)  # [BQ, C, T]
-            # Unfold: 在时间轴上滑动窗口
-            inter_rnn = F.unfold(
-                inter_rnn[..., None], (self.emb_ks, 1), stride=(self.emb_hs, 1)
-            )  # [BQ, C*I, Seq]
-            inter_rnn = inter_rnn.transpose(1, 2)  # [BQ, Seq, C*I]
-
-            inter_rnn, _ = self.inter_rnn(inter_rnn)  # BLSTM 沿时间滑动: [BQ, Seq, H]
-
-            inter_rnn = inter_rnn.transpose(1, 2)  # [BQ, H, Seq]
-            inter_rnn = self.inter_linear(inter_rnn)  # [BQ, C, T]
-            inter_rnn = inter_rnn.view([B, Q, C, T])
-            inter_rnn = inter_rnn.transpose(-2, -1)  # [B, Q, T, C]
-
-        inter_rnn = inter_rnn + input_  # 残差连接: [B, Q, T, C]
-
-        # 调回原始维度顺序 [B, C, T, Q]，去除 padding
-        inter_rnn = inter_rnn.permute(0, 3, 2, 1)  # [B, C, T, Q]
-        inter_rnn = inter_rnn[..., olp : olp + old_T, olp : olp + old_Q]
-        batch = inter_rnn
-
-        # ==================== 3. Cross-frame Self-Attention (跨帧自注意力) ====================
-        # 目标：对整个话语级别进行注意力计算，弥补 BLSTM 感受野信息流动慢的问题
-        Q_ten = self["attn_norm_Q"](self["attn_conv_Q"](batch))  # [B, n_head, C, T, Q]
-        K_ten = self["attn_norm_K"](self["attn_conv_K"](batch))  # [B, n_head, C, T, Q]
-        V_ten = self["attn_norm_V"](self["attn_conv_V"](batch))  # [B, n_head, C, T, Q]
-
-        Q_ten = Q_ten.view(-1, *Q_ten.shape[2:])  # [B*n_head, C, T, Q]
-        K_ten = K_ten.view(-1, *K_ten.shape[2:])  # [B*n_head, C, T, Q]
-        V_ten = V_ten.view(-1, *V_ten.shape[2:])  # [B*n_head, C, T, Q]
-
-        # 将 C(通道) 和 Q(频率) 维度合并，把 T 作为主要序列单元进行 Attention
-        Q_ten = Q_ten.transpose(1, 2).flatten(start_dim=2)  # [B*n_head, T, C*Q]
-
-        K_ten = (
-            K_ten.transpose(2, 3).contiguous().view([B * self.n_head, -1, old_T])
-        )  # [B*n_head, C*Q, T]
-
-        V_ten = V_ten.transpose(1, 2)  # [B*n_head, T, C, Q]
-        old_shape = V_ten.shape
-        V_ten = V_ten.flatten(start_dim=2)  # [B*n_head, T, C*Q]
-
-        emb_dim_attn = Q_ten.shape[-1]
-
-        # Attention Matrix = Softmax(Q * K^T / sqrt(d))
-        attn_mat = torch.matmul(Q_ten, K_ten) / (emb_dim_attn**0.5)  # [B*n_head, T, T]
-        attn_mat = F.softmax(attn_mat, dim=2)  # [B*n_head, T, T]
-
-        # 融合 Value
-        V_ten = torch.matmul(attn_mat, V_ten)  # [B*n_head, T, C*Q]
-
-        # 还原形状
-        V_ten = V_ten.reshape(old_shape)  # [B*n_head, T, C, Q]
-        V_ten = V_ten.transpose(1, 2)  # [B*n_head, C, T, Q]
-        emb_dim_attn = V_ten.shape[1]
-
-        # 多头拼接合并
-        batch = V_ten.contiguous().view(
-            [B, self.n_head * emb_dim_attn, old_T, old_Q]
-        )  # [B, C, T, Q])
-        batch = self["attn_concat_proj"](batch)  # 经过线性层融合: [B, C, T, Q])
-
-        out = batch + inter_rnn  # 最终残差连接
-        return out
-
-
-# ---------- (以下为归一化组件和测试脚本，逻辑较直观) ----------
-class LayerNormalization(nn.Module):
-    # 标准的沿指定维度的 LayerNorm
-    def __init__(self, input_dim, dim=1, total_dim=4, eps=1e-5):
-        super().__init__()
-        self.dim = dim if dim >= 0 else total_dim + dim
-        param_size = [1 if ii != self.dim else input_dim for ii in range(total_dim)]
-        self.gamma = nn.Parameter(torch.Tensor(*param_size).to(torch.float32))
-        self.beta = nn.Parameter(torch.Tensor(*param_size).to(torch.float32))
-        nn.init.ones_(self.gamma)
-        nn.init.zeros_(self.beta)
-        self.eps = eps
-
-    @torch.amp.autocast("cuda", enabled=False)
-    def forward(self, x):
-        if x.ndim - 1 < self.dim:
-            raise ValueError(
-                f"Expect x to have {self.dim + 1} dimensions, but got {x.ndim}"
-            )
-        if x.dtype in HALF_PRECISION_DTYPES:
-            dtype = x.dtype
-            x = x.float()
-        else:
-            dtype = None
-        mu_ = x.mean(dim=self.dim, keepdim=True)
-        std_ = torch.sqrt(x.var(dim=self.dim, unbiased=False, keepdim=True) + self.eps)
-        x_hat = ((x - mu_) / std_) * self.gamma + self.beta
-        return x_hat.to(dtype=dtype) if dtype else x_hat
-
-
-class AllHeadPReLULayerNormalization4DC(nn.Module):
-    # 针对自注意力多头设计的专属归一化模块
-    def __init__(self, input_dimension, eps=1e-5):
-        super().__init__()
-        assert len(input_dimension) == 2, input_dimension
-        H, E = input_dimension
-        param_size = [1, H, E, 1, 1]
-        self.gamma = Parameter(torch.Tensor(*param_size).to(torch.float32))
-        self.beta = Parameter(torch.Tensor(*param_size).to(torch.float32))
-        init.ones_(self.gamma)
-        init.zeros_(self.beta)
-        self.act = nn.PReLU(num_parameters=H, init=0.25)
-        self.eps = eps
-        self.H = H
-        self.E = E
-
-    def forward(self, x):
-        assert x.ndim == 4
-        B, _, T, F = x.shape
-        x = x.view([B, self.H, self.E, T, F])
-        x = self.act(x)  # [B,H,E,T,F]
-        stat_dim = (2,)
-        mu_ = x.mean(dim=stat_dim, keepdim=True)  # [B,H,1,T,1]
-        std_ = torch.sqrt(
-            x.var(dim=stat_dim, unbiased=False, keepdim=True) + self.eps
-        )  # [B,H,1,T,1]
-        x = ((x - mu_) / std_) * self.gamma + self.beta  # [B,H,E,T,F]
-        return x
-
-
-class TFGridNet(nn.Module):
-    """特征域 TF-GridNet 主干，输出单通道复数频谱。"""
 
     def __init__(
         self,
         input_dim: int,
-        n_layers: int = 6,
-        lstm_hidden_units: int = 192,
-        attn_n_head: int = 4,
-        attn_qk_output_channel: int = 4,
-        emb_dim: int = 48,
-        emb_ks: int = 4,
-        emb_hs: int = 1,
-        activation: str = "prelu",
-        eps: float = 1.0e-5,
+        n_lstm_hidden1: int = 256,
+        n_lstm_hidden2: int = 128,
+        dropout: float = 0.0,
     ):
-        """初始化 TF-GridNet 的卷积、时频块和复频谱输出层。"""
+        """初始化频率与时间维度的 JNF 增强网络。"""
         super().__init__()
         if input_dim <= 0:
             raise ValueError(f"input_dim 必须为正数，当前为 {input_dim}")
-        if n_layers <= 0:
-            raise ValueError(f"n_layers 必须为正数，当前为 {n_layers}")
-        if lstm_hidden_units <= 0:
-            raise ValueError(
-                f"lstm_hidden_units 必须为正数，当前为 {lstm_hidden_units}"
-            )
-        if attn_n_head <= 0:
-            raise ValueError(f"attn_n_head 必须为正数，当前为 {attn_n_head}")
-        if emb_dim <= 0 or emb_dim % attn_n_head != 0:
-            raise ValueError(
-                f"emb_dim 必须为正数且能被 attn_n_head 整除，当前为 "
-                f"emb_dim={emb_dim}, attn_n_head={attn_n_head}"
-            )
-        if emb_ks <= 0 or emb_hs <= 0 or emb_hs > emb_ks:
-            raise ValueError(
-                f"必须满足 emb_ks>=emb_hs>0，当前为 emb_ks={emb_ks}, emb_hs={emb_hs}"
-            )
-        if eps <= 0:
-            raise ValueError(f"eps 必须为正数，当前为 {eps}")
+        if n_lstm_hidden1 <= 0:
+            raise ValueError(f"n_lstm_hidden1 必须为正数，当前为 {n_lstm_hidden1}")
+        if n_lstm_hidden2 <= 0:
+            raise ValueError(f"n_lstm_hidden2 必须为正数，当前为 {n_lstm_hidden2}")
+        if not 0.0 <= dropout <= 1.0:
+            raise ValueError(f"dropout 必须位于 [0, 1]，当前为 {dropout}")
 
-        t_ksize = 3
-        ks, padding = (t_ksize, 3), (t_ksize // 2, 1)
         self.input_dim = input_dim
-        self.emb_dim = emb_dim
-        self.n_layers = n_layers
-        self.conv = nn.Sequential(
-            nn.Conv2d(input_dim, emb_dim, ks, padding=padding),
-            nn.GroupNorm(1, emb_dim, eps=eps),
+        self.lstm1 = nn.LSTM(
+            input_size=input_dim,
+            hidden_size=n_lstm_hidden1,
+            bidirectional=True,
+            batch_first=False,
         )
-        self.blocks = nn.ModuleList(
-            [
-                GridNetV3Block(
-                    emb_dim,
-                    emb_ks,
-                    emb_hs,
-                    lstm_hidden_units,
-                    n_head=attn_n_head,
-                    qk_output_channel=attn_qk_output_channel,
-                    activation=activation,
-                    eps=eps,
-                )
-                for _ in range(n_layers)
-            ]
+        self.lstm1_out = 2 * n_lstm_hidden1
+        self.lstm2 = nn.LSTM(
+            input_size=self.lstm1_out,
+            hidden_size=n_lstm_hidden2,
+            bidirectional=True,
+            batch_first=False,
         )
-        self.deconv = nn.ConvTranspose2d(emb_dim, 2, ks, padding=padding)
+        self.lstm2_out = 2 * n_lstm_hidden2
+        self.dropout_layer = nn.Dropout(dropout)
+        self.ff = nn.Linear(self.lstm2_out, 2)
+        self.mask_activation = nn.Tanh()
 
     def forward(self, fused_feature: torch.Tensor) -> torch.Tensor:
-        """将 [B,C,F,T] 融合特征映射为 [B,F,T] 复数频谱。"""
+        """将 [B, C, F, T] 融合特征映射为两通道 CRM。"""
         if fused_feature.ndim != 4 or fused_feature.shape[1] != self.input_dim:
             raise ValueError(
-                "fused_feature 必须为 [B,input_dim,F,T]，且 "
+                "fused_feature 必须为 [B, input_dim, F, T]，且 "
                 f"input_dim={self.input_dim}，当前为 {tuple(fused_feature.shape)}"
             )
-        batch = fused_feature.transpose(2, 3).contiguous()
-        batch = self.conv(batch)
-        for block in self.blocks:
-            batch = block(batch)
-        batch = self.deconv(batch)
-        batch = batch.transpose(2, 3).contiguous()
-        return torch.complex(batch[:, 0], batch[:, 1])
+
+        n_batch, n_channel, n_freq, n_times = fused_feature.shape
+        x = fused_feature.permute(2, 0, 3, 1).reshape(
+            n_freq,
+            n_batch * n_times,
+            n_channel,
+        )
+        x, _ = self.lstm1(x)
+        x = self.dropout_layer(x)
+
+        x = (
+            x.reshape(n_freq, n_batch, n_times, self.lstm1_out)
+            .permute(2, 1, 0, 3)
+            .reshape(n_times, n_batch * n_freq, self.lstm1_out)
+        )
+        x, _ = self.lstm2(x)
+        x = self.dropout_layer(x)
+
+        x = self.ff(x)
+        x = x.reshape(n_times, n_batch, n_freq, 2).permute(1, 3, 2, 0)
+        return self.mask_activation(x)
 
 
 class CORE(nn.Module):
-    """组装可选 CE 分支与 TF-GridNet 精细增强器 FE 的 CORE。
+    """组装可选频谱/IPD分支、CE 分支 与 FT-JNF 的 CORE-DSE。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1436,8 +1304,10 @@ class CORE(nn.Module):
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
         spherical_order: int = 5,
+        condition_fusion_type: str = "concat",
         tf_gca_mode: str = "swapped_explicit",
         num_heads: int = 4,
+        use_lgm: bool = False,
         ffn_multiplier: int = 1,
         conv_mode: str = "T-GConv",
         conv_groups: int | None = 16,
@@ -1445,14 +1315,6 @@ class CORE(nn.Module):
         frequency_kernel_size: int = 3,
         dropout: float = 0.0,
         fe_projection_dim: int | None = None,
-        tfgridnet_n_layers: int = 2,
-        tfgridnet_lstm_hidden_units: int = 128,
-        tfgridnet_attn_n_head: int = 4,
-        tfgridnet_attn_qk_output_channel: int = 4,
-        tfgridnet_emb_dim: int = 64,
-        tfgridnet_emb_ks: int = 2,
-        tfgridnet_emb_hs: int = 1,
-        tfgridnet_activation: str = "prelu",
     ):
         """初始化可配置的 CORE-DSE。
 
@@ -1473,17 +1335,19 @@ class CORE(nn.Module):
             one_hot_num_classes: one-hot 编码的方向类别数。
             fourier_order: Fourier 编码采用的最高展开阶数。
             spherical_order: 球谐编码阶数。
+            condition_fusion_type: 条件融合块 的条件融合类型，可选 tf_gca、
+                film 或 concat；默认使用 tf_gca 以保持原有行为。
             tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
                 standard_explicit、swapped_explicit、swapped_folded。
-            num_heads: 每个条件融合块中 TF-GCA 的注意力头数。
+            num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
+            use_lgm: 是否在条件融合后启用 LGM。
             ffn_multiplier: LGM 的内部通道扩张倍数。
             conv_mode: 两个分支共享的 LGM 卷积模式。
             conv_groups: 分组卷积组数；为 None 时采用深度卷积。
             temporal_kernel_size: 时间轴卷积核大小。
             frequency_kernel_size: 频率轴卷积核大小。
-            dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
+            dropout: 两个 CE 分支中条件融合层与 LGM 的丢弃概率。
             fe_projection_dim: 主干输入投影维度；为 None 时不使用投影。
-            tfgridnet_*：TF-GridNet 主干的层数、BLSTM、注意力和嵌入配置。
         """
         super().__init__()
         if stft_length <= 0:
@@ -1499,7 +1363,12 @@ class CORE(nn.Module):
                 f"encoding_type 必须是 {CONDITION_ENCODING_TYPES} 之一，"
                 f"当前为 {encoding_type!r}"
             )
-        if tf_gca_mode not in TF_GCA_MODES:
+        if condition_fusion_type not in CONDITION_FUSION_TYPES:
+            raise ValueError(
+                f"condition_fusion_type 必须是 {CONDITION_FUSION_TYPES} 之一，"
+                f"当前为 {condition_fusion_type!r}"
+            )
+        if condition_fusion_type == "tf_gca" and tf_gca_mode not in TF_GCA_MODES:
             raise ValueError(
                 f"tf_gca_mode 必须是 {TF_GCA_MODES} 之一，" f"当前为 {tf_gca_mode!r}"
             )
@@ -1529,6 +1398,8 @@ class CORE(nn.Module):
             raise TypeError("use_spectral_branch 必须是 bool")
         if not isinstance(use_ipd_branch, bool):
             raise TypeError("use_ipd_branch 必须是 bool")
+        if not isinstance(use_lgm, bool):
+            raise TypeError("use_lgm 必须是 bool")
         if not use_spectral_branch and not use_ipd_branch:
             raise ValueError("频谱分支和 IPD 分支不能同时关闭")
         if fe_projection_dim is not None:
@@ -1560,8 +1431,12 @@ class CORE(nn.Module):
         )
         self.fe_projection_dim = fe_projection_dim
         self.encoding_type = encoding_type
+        self.condition_fusion_type = condition_fusion_type
         self.tf_gca_mode = tf_gca_mode
+        self.use_lgm = use_lgm
         self.conv_mode = conv_mode
+        self.cirm_K = 10.0
+        self.cirm_C = 0.1
 
         self.register_buffer(
             "window",
@@ -1599,8 +1474,10 @@ class CORE(nn.Module):
 
         shared_stack_kwargs = {
             "condition_dim": self.condition_dim,
+            "condition_fusion_type": condition_fusion_type,
             "tf_gca_mode": tf_gca_mode,
             "num_heads": num_heads,
+            "use_lgm": use_lgm,
             "ffn_multiplier": ffn_multiplier,
             "temporal_kernel_size": temporal_kernel_size,
             "frequency_kernel_size": frequency_kernel_size,
@@ -1663,27 +1540,19 @@ class CORE(nn.Module):
                 fe_projection_dim,
                 kernel_size=1,
             )
-        self.tf_gridnet = TFGridNet(
-            input_dim=self.fe_input_dim,
-            n_layers=tfgridnet_n_layers,
-            lstm_hidden_units=tfgridnet_lstm_hidden_units,
-            attn_n_head=tfgridnet_attn_n_head,
-            attn_qk_output_channel=tfgridnet_attn_qk_output_channel,
-            emb_dim=tfgridnet_emb_dim,
-            emb_ks=tfgridnet_emb_ks,
-            emb_hs=tfgridnet_emb_hs,
-            activation=tfgridnet_activation,
-        )
+        self.ft_jnf = FTJNF(input_dim=self.fe_input_dim)
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
         """将 [B, C, samples] 时域信号转换为复数 STFT。"""
         if td_signal.ndim != 3:
             raise ValueError("noisy_td 必须为 [B, C, samples]")
-        n_batch, n_channels, n_samples = td_signal.shape
+        batch, n_channels, samples = td_signal.shape
         if n_channels != self.n_channels:
-            raise ValueError(f"期望 {self.n_channels} 个通道，当前为 {n_channels}")
-        stft = torch.stft(
-            td_signal.reshape(n_batch * n_channels, n_samples),
+            raise ValueError(
+                f"期望 {self.n_channels} 个通道，当前为 {n_channels}"
+            )
+        spectrum = torch.stft(
+            td_signal.reshape(batch * n_channels, samples),
             self.stft_length,
             self.stft_shift,
             window=self.window,
@@ -1691,12 +1560,7 @@ class CORE(nn.Module):
             onesided=True,
             return_complex=True,
         )
-        return stft.reshape(
-            n_batch,
-            n_channels,
-            stft.shape[-2],
-            stft.shape[-1],
-        )
+        return spectrum.reshape(batch, n_channels, *spectrum.shape[-2:])
 
     def _build_ipd_features(self, noisy_stft: torch.Tensor) -> torch.Tensor:
         """构建环形相邻麦克风对的归一化 sin/cos IPD 特征。"""
@@ -1712,7 +1576,10 @@ class CORE(nn.Module):
         original_length: int,
     ) -> torch.Tensor:
         """将增强后的参考通道 STFT 恢复为指定长度的波形。"""
-        return torch.istft(
+        leading_shape = stft.shape[:-2]
+        if stft.ndim > 3:
+            stft = stft.reshape(math.prod(leading_shape), *stft.shape[-2:])
+        waveform = torch.istft(
             stft,
             self.stft_length,
             self.stft_shift,
@@ -1721,6 +1588,20 @@ class CORE(nn.Module):
             onesided=True,
             return_complex=False,
             length=original_length,
+        )
+        if len(leading_shape) > 1:
+            waveform = waveform.reshape(*leading_shape, original_length)
+        return waveform
+
+    def _get_complex_masks_from_stacked(
+        self,
+        real_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """将压缩的两通道实值掩码恢复为复数掩码。"""
+        compressed_mask = real_mask[:, 0, ...] + 1j * real_mask[:, 1, ...]
+        return (-1 / self.cirm_C) * torch.log(
+            (self.cirm_K - self.cirm_K * compressed_mask)
+            / (self.cirm_K + self.cirm_K * compressed_mask)
         )
 
     def _extract_ce_feature_from_stft(
@@ -1784,17 +1665,19 @@ class CORE(nn.Module):
         noisy_td: torch.Tensor,
         target_dirs: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """执行可选分支融合、复频谱映射和参考通道波形重建。"""
+        """执行可选分支融合、CRM 估计和参考通道波形重建。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
         fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
         if self.fe_input_projection is not None:
             fused_feature = self.fe_input_projection(fused_feature)
-        estimated_stft = self.tf_gridnet(fused_feature)
+        compressed_mask = self.ft_jnf(fused_feature)
+        speech_mask = self._get_complex_masks_from_stacked(compressed_mask)
+        estimated_stft = noisy_stft[:, 0, ...] * speech_mask
         return self._get_istft(estimated_stft, original_length)
 
     def extra_repr(self) -> str:
-        """返回可选 CE 分支与 TF-GridNet 精细增强器的主要配置。"""
+        """返回可选分支、CE 分支 与 FT-JNF 的主要配置。"""
         return (
             f"n_channels={self.n_channels}, "
             f"spectral_ce_hidden_dim={self.spectral_ce_hidden_dim}, "
@@ -1805,10 +1688,74 @@ class CORE(nn.Module):
             f"use_ipd_branch={self.use_ipd_branch}, "
             f"concat_direct_doa_feature={self.concat_direct_doa_feature}, "
             f"encoding_type={self.encoding_type!r}, "
+            f"condition_fusion_type={self.condition_fusion_type!r}, "
             f"tf_gca_mode={self.tf_gca_mode!r}, "
+            f"use_lgm={self.use_lgm}, "
             f"ce_output_dim={self.ce_output_dim}, "
             f"fe_input_dim={self.fe_input_dim}"
         )
+
+
+class _ComplexityReport:
+    """设置复杂度报告的列宽、数值单位和显示格式。"""
+
+    _COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+
+    @staticmethod
+    def _print_table(title, columns, rows):
+        """统一左对齐行名、右对齐统计值。"""
+        widths = [
+            max(minimum, len(heading), *(len(row[index]) for row in rows))
+            for index, (heading, minimum) in enumerate(columns)
+        ]
+
+        def format_row(row):
+            """按列宽补齐一行。"""
+            label, *values = row
+            return " | ".join([
+                label.ljust(widths[0]),
+                *(value.rjust(width) for value, width in zip(values, widths[1:])),
+            ])
+
+        header = format_row([heading for heading, _ in columns])
+        rule = "-+-".join("-" * width for width in widths)
+        print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+
+    @staticmethod
+    def _format_count(value, scale):
+        """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+        return "N/A" if value is None else f"{value / scale:.3f}"
+
+    @staticmethod
+    def _format_share(value, total):
+        """按未舍入的统计值计算占比。"""
+        return "N/A" if value is None or not total else f"{value / total:.1%}"
+
+    @classmethod
+    def print_breakdown(cls, title, stats, rows, *, total_key):
+        """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
+        total_macs = stats[f"{total_key}_macs"]
+        total_params = stats[f"{total_key}_params"]
+        formatted = []
+        for label, key in rows:
+            macs = stats.get(f"{key}_macs")
+            params = stats.get(f"{key}_params")
+            if macs is None and params is None:
+                raise KeyError(f"缺少模块 {key} 的复杂度统计")
+            formatted.append((
+                label,
+                cls._format_count(macs, 1e9),
+                cls._format_count(params, 1e6),
+                cls._format_share(macs, total_macs),
+                cls._format_share(params, total_params),
+            ))
+        columns = (
+            ("Module", 24),
+            *cls._COUNT_COLUMNS,
+            ("MACs (%)", 10),
+            ("Params (%)", 10),
+        )
+        cls._print_table(title, columns, formatted)
 
 
 class COREComplexityProfiler:
@@ -1820,16 +1767,18 @@ class COREComplexityProfiler:
         batch_size: 统计所对应的 batch 大小；MACs 随其线性缩放。
 
     统计边界:
-        Frontend 包含已启用的分支输入投影、CoarseExtractorBranch 和可选主干输入投影，
-        不包含 STFT、IPD、ConditionEncoder 或 ISTFT；Total 为
-        Frontend 与 Backbone 之和。TF-GCA 的投影、门控、权重折叠和 BMM
-        按所选模式由自定义 ptflops Hook 统一统计。
+        CE 包含已启用的分支输入投影、CoarseExtractorBranch 和可选主干输入投影，
+        不包含 STFT、IPD、ConditionEncoder、CRM 恢复或 ISTFT；Total 为
+        CE 与 FE 之和。TF-GCA 与 FiLM 的条件投影和逐点运算
+        按所选类型由自定义 ptflops Hook 统一统计；concat 纯拼接不计 MACs，
+        但会统计拼接后的 1×1 卷积投影。
     """
 
-    class _TFGCAProfileWrapper(nn.Module):
-        """将双输入 TF-GCA 适配为 ptflops 所需的单输入模块。"""
+    class _ConditionFusionProfileWrapper(nn.Module):
+        """将双输入条件融合层适配为 ptflops 所需的单输入模块。"""
 
         def __init__(self, module: nn.Module):
+            """初始化条件融合复杂度统计的模块包装。"""
             super().__init__()
             self.module = module
             self.register_buffer(
@@ -1838,7 +1787,7 @@ class COREComplexityProfiler:
             )
 
         def forward(self, main_feature: torch.Tensor) -> torch.Tensor:
-            """扩展固定条件特征并调用 TF-GCA。"""
+            """扩展固定条件特征并调用条件融合层。"""
             condition_feature = self.condition_feature.expand(
                 main_feature.shape[0],
                 -1,
@@ -1851,6 +1800,7 @@ class COREComplexityProfiler:
         n_samples: int = 16000,
         batch_size: int = 1,
     ):
+        """配置待统计模型、输入长度及批量大小。"""
         if not isinstance(model, CORE):
             raise TypeError("model 必须是 CORE 实例")
         if n_samples <= 0 or batch_size <= 0:
@@ -1904,6 +1854,20 @@ class COREComplexityProfiler:
             )
         module.__flops__ += int(total_macs)
 
+    @staticmethod
+    def _film_macs_hook(
+        module: nn.Module,
+        inputs: tuple[torch.Tensor, ...],
+        output: torch.Tensor,
+    ) -> None:
+        """统计 FiLM 的双投影、逐通道缩放和偏移 MACs。"""
+        del output
+        main_feature = inputs[0]
+        n_batch, _, n_freq, n_times = main_feature.shape
+        projection_macs = 2 * n_batch * module.condition_dim * module.hidden_dim
+        modulation_macs = 2 * n_batch * module.hidden_dim * n_freq * n_times
+        module.__flops__ += int(projection_macs + modulation_macs)
+
     def _profile_module(
         self,
         module: nn.Module,
@@ -1930,19 +1894,24 @@ class COREComplexityProfiler:
             )
         return int(macs * self.batch_size), int(params)
 
-    def _profile_tf_gca(self, module: nn.Module) -> tuple[int, int]:
-        """通过单输入适配器统计一个 TF-GCA。"""
-        wrapper = self._TFGCAProfileWrapper(module)
+    def _profile_condition_fusion(self, module: nn.Module) -> tuple[int, int]:
+        """通过单输入适配器统计一个 TF-GCA 或 FiLM。"""
+        wrapper = self._ConditionFusionProfileWrapper(module)
+        hook = (
+            self._tf_gca_macs_hook
+            if isinstance(module, TFGCA)
+            else self._film_macs_hook
+        )
         return self._profile_module(
             wrapper,
             (module.hidden_dim, self.n_freq, self.n_times),
             custom_modules_hooks={
-                type(module): self._tf_gca_macs_hook,
+                type(module): hook,
             },
         )
 
     def profile(self) -> dict[str, float | int]:
-        """统计分支投影、CE、主干输入投影和 Backbone。"""
+        """统计分支投影、CE、主干输入投影和 FE。"""
         input_projection_macs = 0
         input_projection_params = 0
         projections = (
@@ -1961,6 +1930,10 @@ class COREComplexityProfiler:
 
         tf_gca_macs = 0
         tf_gca_params = 0
+        film_macs = 0
+        film_params = 0
+        concat_projection_macs = 0
+        concat_projection_params = 0
         lgm_macs = 0
         lgm_params = 0
         ce_branches = (
@@ -1971,17 +1944,36 @@ class COREComplexityProfiler:
             if ce_branch is None:
                 continue
             for block in ce_branch.blocks:
-                macs, params = self._profile_tf_gca(block.tf_gca)
-                tf_gca_macs += macs
-                tf_gca_params += params
+                if block.tf_gca is not None:
+                    macs, params = self._profile_condition_fusion(block.tf_gca)
+                    tf_gca_macs += macs
+                    tf_gca_params += params
+                elif block.film is not None:
+                    macs, params = self._profile_condition_fusion(block.film)
+                    film_macs += macs
+                    film_params += params
+
+                concat_projection = block.concat_projection
+                if concat_projection is not None:
+                    macs, params = self._profile_module(
+                        concat_projection,
+                        (
+                            concat_projection.in_channels,
+                            self.n_freq,
+                            self.n_times,
+                        ),
+                    )
+                    concat_projection_macs += macs
+                    concat_projection_params += params
 
                 lgm = block.lgm
-                macs, params = self._profile_module(
-                    lgm,
-                    (lgm.hidden_dim, self.n_freq, self.n_times),
-                )
-                lgm_macs += macs
-                lgm_params += params
+                if lgm is not None:
+                    macs, params = self._profile_module(
+                        lgm,
+                        (lgm.hidden_dim, self.n_freq, self.n_times),
+                    )
+                    lgm_macs += macs
+                    lgm_params += params
 
         fe_projection_macs = 0
         fe_projection_params = 0
@@ -1995,26 +1987,26 @@ class COREComplexityProfiler:
         ce_macs = (
             input_projection_macs
             + tf_gca_macs
+            + film_macs
+            + concat_projection_macs
             + lgm_macs
             + fe_projection_macs
         )
         ce_params = (
             input_projection_params
             + tf_gca_params
+            + film_params
+            + concat_projection_params
             + lgm_params
             + fe_projection_params
         )
         fe_macs, fe_params = self._profile_module(
-            self.model.tf_gridnet,
+            self.model.ft_jnf,
             (self.model.fe_input_dim, self.n_freq, self.n_times),
         )
         total_macs = ce_macs + fe_macs
         total_params = ce_params + fe_params
-        unique_model_params = sum(
-            parameter.numel()
-            for parameter in self.model.parameters()
-            if parameter.requires_grad
-        )
+        unique_model_params = sum(parameter.numel() for parameter in self.model.parameters() if parameter.requires_grad)
         if total_params != unique_model_params:
             raise RuntimeError(
                 "分模块参数量之和与模型唯一可训练参数量不一致，请检查参数共享"
@@ -2023,6 +2015,8 @@ class COREComplexityProfiler:
         return {
             "input_projection_macs": input_projection_macs,
             "tf_gca_macs": tf_gca_macs,
+            "film_macs": film_macs,
+            "concat_projection_macs": concat_projection_macs,
             "lgm_macs": lgm_macs,
             "fe_projection_macs": fe_projection_macs,
             "ce_macs": ce_macs,
@@ -2030,6 +2024,8 @@ class COREComplexityProfiler:
             "total_macs": total_macs,
             "input_projection_params": input_projection_params,
             "tf_gca_params": tf_gca_params,
+            "film_params": film_params,
+            "concat_projection_params": concat_projection_params,
             "lgm_params": lgm_params,
             "fe_projection_params": fe_projection_params,
             "ce_params": ce_params,
@@ -2040,6 +2036,14 @@ class COREComplexityProfiler:
             ),
             "tf_gca_macs_ratio": (
                 tf_gca_macs / ce_macs if ce_macs > 0 else 0.0
+            ),
+            "film_macs_ratio": (
+                film_macs / ce_macs if ce_macs > 0 else 0.0
+            ),
+            "concat_projection_macs_ratio": (
+                concat_projection_macs / ce_macs
+                if ce_macs > 0
+                else 0.0
             ),
             "lgm_macs_ratio": (
                 lgm_macs / ce_macs if ce_macs > 0 else 0.0
@@ -2055,6 +2059,14 @@ class COREComplexityProfiler:
             "tf_gca_params_ratio": (
                 tf_gca_params / ce_params if ce_params > 0 else 0.0
             ),
+            "film_params_ratio": (
+                film_params / ce_params if ce_params > 0 else 0.0
+            ),
+            "concat_projection_params_ratio": (
+                concat_projection_params / ce_params
+                if ce_params > 0
+                else 0.0
+            ),
             "lgm_params_ratio": (
                 lgm_params / ce_params if ce_params > 0 else 0.0
             ),
@@ -2069,25 +2081,22 @@ class COREComplexityProfiler:
 
     def print_report(self) -> dict[str, float | int]:
         """打印各模块的复杂度表并返回原始统计。"""
-        if __package__:
-            from .complexity_report import print_complexity_table
-        else:
-            from complexity_report import print_complexity_table
-
         stats = self.profile()
-        print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "CE Breakdown",
             stats,
             (
                 ("Input Projection", "input_projection"),
                 ("TF-GCA", "tf_gca"),
+                ("FiLM", "film"),
+                ("Concat Projection", "concat_projection"),
                 ("LGM", "lgm"),
                 ("FE Input Projection", "fe_projection"),
                 ("CE", "ce"),
             ),
             total_key="ce",
         )
-        print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "Total Complexity (ptflops)",
             stats,
             (("CE", "ce"), ("FE", "fe"), ("Total", "total")),

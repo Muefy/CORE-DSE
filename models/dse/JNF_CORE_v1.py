@@ -1,9 +1,4 @@
-# CORE-DSE v5 Probe：参考通道频谱模型，支持 gate/掩码捕获与冻结 CE 特征提取。
-"""CORE-DSE v5 Probe：频谱分支使用参考通道幅度或实虚部的独立端到端增强模型。
-
-IPD 分支保留多通道空间特征，支持分支选择、CE 绕过和主干输入投影。
-观测默认关闭；开启后仅缓存激活后的 gate 与最终掩码，并可单独提取 CE 特征用于 Probe。
-"""
+"""CORE-DSE：支持分支选择、CE 绕过和主干输入投影的 FT-JNF 增强模型。"""
 
 import copy
 import math
@@ -11,16 +6,8 @@ import math
 import torch
 from torch import nn
 
-CONDITION_ENCODING_TYPES = (
-    "one_hot",
-    "complex_exp",
-    "fourier",
-    "spherical_harmonic",
-)
-SPECTRAL_INPUT_TYPES = (
-    "magnitude",
-    "real_imag",
-)
+
+CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
 TF_GCA_MODES = (
     "standard_folded",
     "standard_explicit",
@@ -160,10 +147,10 @@ class _FourierEncoder(nn.Module):
         return torch.cat((torch.cos(phase), torch.sin(phase)), dim=-1)
 
 
-class _SphericalHarmonicEncoder(nn.Module):
+class SphericalHarmonicEncoder(nn.Module):
     """将一维或二维 DOA 编码为复球谐系数的实值堆叠。"""
 
-    def __init__(self, spherical_order: int = 7):
+    def __init__(self, spherical_order: int = 5):
         """初始化球谐方向编码阶数和输出维度。"""
         super().__init__()
         if spherical_order < 0:
@@ -292,13 +279,13 @@ class _SphericalHarmonicEncoder(nn.Module):
 
 
 class ConditionEncoder(nn.Module):
-    """将原始 DOA 转换为供 CE 分支 使用的多类型条件特征。
+    """将原始 DOA 转换为供 CE 分支使用的多类型条件特征。
 
     参数:
         encoding_type: 条件编码类型，支持 one-hot、复指数、Fourier 和球谐。
         one_hot_num_classes: one-hot 编码的方向类别数。
         fourier_order: Fourier 编码采用的最高展开阶数。
-        spherical_order: 球谐编码阶数，默认 7 阶，对应 128 维输出。
+        spherical_order: 球谐编码阶数，默认 5 阶，对应 72 维输出。
         stft_length: 复指数编码使用的 STFT 点数。
         sample_rate: 复指数编码使用的采样率。
     """
@@ -308,7 +295,7 @@ class ConditionEncoder(nn.Module):
         encoding_type: str = "spherical_harmonic",
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
-        spherical_order: int = 7,
+        spherical_order: int = 5,
         stft_length: int = 512,
         sample_rate: int = 16000,
     ):
@@ -334,7 +321,7 @@ class ConditionEncoder(nn.Module):
                 fourier_order=fourier_order,
             )
         else:
-            self.encoder = _SphericalHarmonicEncoder(
+            self.encoder = SphericalHarmonicEncoder(
                 spherical_order=spherical_order,
             )
         self.output_dim = self.encoder.output_dim
@@ -445,24 +432,6 @@ class TFGCA(nn.Module):
             bias=bias,
         )
         self.output_dropout = nn.Dropout(dropout)
-        # 观测缓存不属于参数或持久 buffer，不进入 state_dict。
-        self.capture_gate = False
-        self.last_gates = None
-
-    def _record_gate(
-        self,
-        gates: torch.Tensor,
-    ) -> None:
-        """在推理观测开启时仅缓存 [B, H, F, T] 的激活后 gate。"""
-        if not self.capture_gate:
-            return
-        if gates.ndim != 4:
-            raise RuntimeError(
-                "TF-GCA gate 在记录前必须整理为 [B, H, F, T]，"
-                f"当前为 gates={tuple(gates.shape)}"
-            )
-        self.last_gates = gates.detach().float().cpu()
-
 
     def _build_standard_dynamic_gate(
         self,
@@ -570,9 +539,6 @@ class TFGCA(nn.Module):
             torch.bmm(dynamic_gate_weight, query_flat) + dynamic_gate_bias.unsqueeze(-1)
         ) * self.scale
         gates = self.gate_activation(gate_logits)
-        self._record_gate(
-            gates.reshape(n_batch, self.num_heads, n_freq, n_times),
-        )
 
         dynamic_output_basis = self._build_dynamic_output_basis(value_heads)
         attention_output = torch.bmm(dynamic_output_basis, gates)
@@ -617,7 +583,6 @@ class TFGCA(nn.Module):
         )
         gate_logits = (query_heads * key_heads).sum(dim=2) * self.scale
         gates = self.gate_activation(gate_logits).unsqueeze(2)
-        self._record_gate(gates.squeeze(2))
         gated_value = (gates * value_heads).reshape(
             n_batch,
             self.hidden_dim,
@@ -656,7 +621,6 @@ class TFGCA(nn.Module):
         )
         gate_logits = (query_heads * key_heads).sum(dim=2) * self.scale
         gates = self.gate_activation(gate_logits).unsqueeze(2)
-        self._record_gate(gates.squeeze(2))
         gated_value = (gates * value_heads).reshape(
             n_batch,
             self.hidden_dim,
@@ -691,9 +655,6 @@ class TFGCA(nn.Module):
             1,
             n_freq,
             n_times,
-        )
-        self._record_gate(
-            gates.squeeze(2),
         )
 
         value_heads = self.value_projection(feature_norm).reshape(
@@ -1157,9 +1118,7 @@ class FTJNF(nn.Module):
 
 
 class CORE(nn.Module):
-    """组装参考通道频谱分支、多通道 IPD 分支与 FT-JNF 的 CORE-DSE v5 Probe。
-
-    频谱分支仅使用 0 号通道的原始幅度或实虚部，IPD 分支保留全部通道。
+    """组装可选频谱/IPD分支、CE 分支 与 FT-JNF 的 CORE-DSE。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1187,7 +1146,7 @@ class CORE(nn.Module):
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
         spherical_order: int = 5,
-        tf_gca_mode: str = "swapped_explicit",
+        tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
         ffn_multiplier: int = 1,
         conv_mode: str = "T-GConv",
@@ -1196,9 +1155,8 @@ class CORE(nn.Module):
         frequency_kernel_size: int = 3,
         dropout: float = 0.0,
         fe_projection_dim: int | None = None,
-        spectral_input_type: str = "magnitude",
     ):
-        """初始化支持两种参考通道频谱输入的独立 CORE-DSE v5 Probe。
+        """初始化可配置的 CORE-DSE。
 
         参数:
             stft_length: STFT 窗长和 FFT 点数。
@@ -1227,8 +1185,6 @@ class CORE(nn.Module):
             frequency_kernel_size: 频率轴卷积核大小。
             dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
             fe_projection_dim: 主干输入投影维度；为 None 时不使用投影。
-            spectral_input_type: 参考通道频谱输入类型；magnitude 使用 1 路原始
-                幅度，real_imag 使用实部、虚部依次拼接的 2 路特征，默认使用 magnitude。
         """
         super().__init__()
         if stft_length <= 0:
@@ -1239,11 +1195,6 @@ class CORE(nn.Module):
             raise ValueError(f"n_channels 必须至少为 2，当前为 {n_channels}")
         if sample_rate <= 0:
             raise ValueError(f"sample_rate 必须为正数，当前为 {sample_rate}")
-        if spectral_input_type not in SPECTRAL_INPUT_TYPES:
-            raise ValueError(
-                f"spectral_input_type 必须是 {SPECTRAL_INPUT_TYPES} 之一，"
-                f"当前为 {spectral_input_type!r}"
-            )
         if encoding_type not in CONDITION_ENCODING_TYPES:
             raise ValueError(
                 f"encoding_type 必须是 {CONDITION_ENCODING_TYPES} 之一，"
@@ -1296,9 +1247,6 @@ class CORE(nn.Module):
         self.stft_shift = stft_shift
         self.n_channels = n_channels
         self.sample_rate = sample_rate
-        self.spectral_input_type = spectral_input_type
-        self.spectral_input_dim = 1 if spectral_input_type == "magnitude" else 2
-        self.ipd_input_dim = 2 * n_channels
         self.spectral_ce_hidden_dim = spectral_ce_hidden_dim
         self.ipd_ce_hidden_dim = ipd_ce_hidden_dim
         self.spectral_num_blocks = spectral_num_blocks
@@ -1335,6 +1283,7 @@ class CORE(nn.Module):
             persistent=False,
         )
 
+        input_feature_dim = 2 * n_channels
         self.condition_encoder = None
         self.condition_dim = 0
         uses_ce = (use_spectral_branch and spectral_num_blocks > 0) or (
@@ -1368,7 +1317,7 @@ class CORE(nn.Module):
         self.spectral_ce_branch = None
         if use_spectral_branch and spectral_num_blocks > 0:
             self.spectral_feature_projection = nn.Conv2d(
-                self.spectral_input_dim,
+                input_feature_dim,
                 spectral_ce_hidden_dim,
                 kernel_size=1,
             )
@@ -1382,7 +1331,7 @@ class CORE(nn.Module):
         self.spatial_ce_branch = None
         if use_ipd_branch and ipd_num_blocks > 0:
             self.spatial_feature_projection = nn.Conv2d(
-                self.ipd_input_dim,
+                input_feature_dim,
                 ipd_ce_hidden_dim,
                 kernel_size=1,
             )
@@ -1397,11 +1346,11 @@ class CORE(nn.Module):
             self.ce_output_dim += (
                 spectral_ce_hidden_dim
                 if spectral_num_blocks > 0
-                else self.spectral_input_dim
+                else input_feature_dim
             )
         if use_ipd_branch:
             self.ce_output_dim += (
-                ipd_ce_hidden_dim if ipd_num_blocks > 0 else self.ipd_input_dim
+                ipd_ce_hidden_dim if ipd_num_blocks > 0 else input_feature_dim
             )
         if self.concat_direct_doa_feature:
             self.ce_output_dim += self.condition_dim
@@ -1418,63 +1367,18 @@ class CORE(nn.Module):
                 kernel_size=1,
             )
         self.ft_jnf = FTJNF(input_dim=self.fe_input_dim)
-        # 捕获结果只用于分析，默认不产生额外的 CPU 缓存。
-        self.capture_gates = False
-        self.capture_masks = False
-        self.gate_captures = {}
-        self.mask_captures = {}
-
-    def set_capture(
-        self,
-        capture_gates: bool = True,
-        capture_masks: bool = True,
-    ) -> None:
-        """配置推理阶段的 gate 与模型输出掩码捕获。"""
-        if not isinstance(capture_gates, bool):
-            raise TypeError("capture_gates 必须是 bool")
-        if not isinstance(capture_masks, bool):
-            raise TypeError("capture_masks 必须是 bool")
-        self.capture_gates = capture_gates
-        self.capture_masks = capture_masks
-        self.gate_captures = {}
-        self.mask_captures = {}
-        for module in self.modules():
-            if isinstance(module, TFGCA):
-                module.capture_gate = capture_gates
-                module.last_gates = None
-
-
-    def _collect_gate_captures(self) -> None:
-        """收集各个分支和 条件融合块 的 TF-GCA gate。"""
-        captures = {}
-        for name, module in self.named_modules():
-            if not isinstance(module, TFGCA) or not module.capture_gate:
-                continue
-            if module.last_gates is None:
-                continue
-            captures[name] = {
-                "gates": module.last_gates,
-            }
-        self.gate_captures = captures
-
-
-    def get_captures(self) -> dict:
-        """返回最近一次推理缓存的 gate 与输出掩码。"""
-        return {
-            "gates": self.gate_captures,
-            "masks": self.mask_captures,
-        }
-
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
         """将 [B, C, samples] 时域信号转换为复数 STFT。"""
         if td_signal.ndim != 3:
             raise ValueError("noisy_td 必须为 [B, C, samples]")
-        n_batch, n_channels, n_samples = td_signal.shape
+        batch, n_channels, samples = td_signal.shape
         if n_channels != self.n_channels:
-            raise ValueError(f"期望 {self.n_channels} 个通道，当前为 {n_channels}")
-        stft = torch.stft(
-            td_signal.reshape(n_batch * n_channels, n_samples),
+            raise ValueError(
+                f"期望 {self.n_channels} 个通道，当前为 {n_channels}"
+            )
+        spectrum = torch.stft(
+            td_signal.reshape(batch * n_channels, samples),
             self.stft_length,
             self.stft_shift,
             window=self.window,
@@ -1482,19 +1386,7 @@ class CORE(nn.Module):
             onesided=True,
             return_complex=True,
         )
-        return stft.reshape(
-            n_batch,
-            n_channels,
-            stft.shape[-2],
-            stft.shape[-1],
-        )
-
-    def _build_spectral_features(self, noisy_stft: torch.Tensor) -> torch.Tensor:
-        """构建 0 号参考通道的 [B, 1/2, F, T] 幅度或实虚特征。"""
-        reference_stft = noisy_stft[:, 0:1, ...]
-        if self.spectral_input_type == "magnitude":
-            return reference_stft.abs()
-        return torch.cat((reference_stft.real, reference_stft.imag), dim=1)
+        return spectrum.reshape(batch, n_channels, *spectrum.shape[-2:])
 
     def _build_ipd_features(self, noisy_stft: torch.Tensor) -> torch.Tensor:
         """构建环形相邻麦克风对的归一化 sin/cos IPD 特征。"""
@@ -1510,7 +1402,10 @@ class CORE(nn.Module):
         original_length: int,
     ) -> torch.Tensor:
         """将增强后的参考通道 STFT 恢复为指定长度的波形。"""
-        return torch.istft(
+        leading_shape = stft.shape[:-2]
+        if stft.ndim > 3:
+            stft = stft.reshape(math.prod(leading_shape), *stft.shape[-2:])
+        waveform = torch.istft(
             stft,
             self.stft_length,
             self.stft_shift,
@@ -1520,6 +1415,9 @@ class CORE(nn.Module):
             return_complex=False,
             length=original_length,
         )
+        if len(leading_shape) > 1:
+            waveform = waveform.reshape(*leading_shape, original_length)
+        return waveform
 
     def _get_complex_masks_from_stacked(
         self,
@@ -1554,7 +1452,10 @@ class CORE(nn.Module):
 
         branch_outputs = []
         if self.use_spectral_branch:
-            spectral_feature = self._build_spectral_features(noisy_stft)
+            spectral_feature = torch.cat(
+                (noisy_stft.real, noisy_stft.imag),
+                dim=1,
+            )
             if self.spectral_num_blocks > 0:
                 spectral_feature = self.spectral_feature_projection(spectral_feature)
                 spectral_feature = self.spectral_ce_branch(
@@ -1585,65 +1486,26 @@ class CORE(nn.Module):
 
         return torch.cat(branch_outputs, dim=1)
 
-    def extract_ce_feature(
-        self,
-        noisy_td: torch.Tensor,
-        target_dirs: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """提取主干输入投影之前的 Coarse Extractor 融合特征。
-
-        参数:
-            noisy_td: [B, n_channels, samples] 多通道时域信号。
-            target_dirs: 目标 DOA，格式与 forward 保持一致。
-
-        返回:
-            [B, ce_output_dim, F, T] 的 CE 输出；不执行主干、CRM
-            解码或 iSTFT，可用于冻结 CE 的轻量 Probe 训练。
-        """
-        if self.capture_gates:
-            self.gate_captures = {}
-        noisy_stft = self._get_stft(noisy_td)
-        ce_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
-        if self.capture_gates:
-            self._collect_gate_captures()
-        return ce_feature
-
-
     def forward(
         self,
         noisy_td: torch.Tensor,
         target_dirs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """执行可选分支融合、CRM 估计和参考通道波形重建。"""
-        if self.capture_gates:
-            self.gate_captures = {}
-        if self.capture_masks:
-            self.mask_captures = {}
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
         fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
-        if self.capture_gates:
-            self._collect_gate_captures()
         if self.fe_input_projection is not None:
             fused_feature = self.fe_input_projection(fused_feature)
         compressed_mask = self.ft_jnf(fused_feature)
         speech_mask = self._get_complex_masks_from_stacked(compressed_mask)
-        if self.capture_masks:
-            self.mask_captures = {
-                "compressed_mask": compressed_mask.detach().float().cpu(),
-                "complex_mask": speech_mask.detach().cpu(),
-            }
         estimated_stft = noisy_stft[:, 0, ...] * speech_mask
         return self._get_istft(estimated_stft, original_length)
-
 
     def extra_repr(self) -> str:
         """返回可选分支、CE 分支 与 FT-JNF 的主要配置。"""
         return (
             f"n_channels={self.n_channels}, "
-            f"spectral_input_type={self.spectral_input_type!r}, "
-            f"spectral_input_dim={self.spectral_input_dim}, "
-            f"ipd_input_dim={self.ipd_input_dim}, "
             f"spectral_ce_hidden_dim={self.spectral_ce_hidden_dim}, "
             f"ipd_ce_hidden_dim={self.ipd_ce_hidden_dim}, "
             f"spectral_num_blocks={self.spectral_num_blocks}, "
@@ -1656,6 +1518,68 @@ class CORE(nn.Module):
             f"ce_output_dim={self.ce_output_dim}, "
             f"fe_input_dim={self.fe_input_dim}"
         )
+
+
+class _ComplexityReport:
+    """设置复杂度报告的列宽、数值单位和显示格式。"""
+
+    _COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+
+    @staticmethod
+    def _print_table(title, columns, rows):
+        """统一左对齐行名、右对齐统计值。"""
+        widths = [
+            max(minimum, len(heading), *(len(row[index]) for row in rows))
+            for index, (heading, minimum) in enumerate(columns)
+        ]
+
+        def format_row(row):
+            """按列宽补齐一行。"""
+            label, *values = row
+            return " | ".join([
+                label.ljust(widths[0]),
+                *(value.rjust(width) for value, width in zip(values, widths[1:])),
+            ])
+
+        header = format_row([heading for heading, _ in columns])
+        rule = "-+-".join("-" * width for width in widths)
+        print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+
+    @staticmethod
+    def _format_count(value, scale):
+        """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+        return "N/A" if value is None else f"{value / scale:.3f}"
+
+    @staticmethod
+    def _format_share(value, total):
+        """按未舍入的统计值计算占比。"""
+        return "N/A" if value is None or not total else f"{value / total:.1%}"
+
+    @classmethod
+    def print_breakdown(cls, title, stats, rows, *, total_key):
+        """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
+        total_macs = stats[f"{total_key}_macs"]
+        total_params = stats[f"{total_key}_params"]
+        formatted = []
+        for label, key in rows:
+            macs = stats.get(f"{key}_macs")
+            params = stats.get(f"{key}_params")
+            if macs is None and params is None:
+                raise KeyError(f"缺少模块 {key} 的复杂度统计")
+            formatted.append((
+                label,
+                cls._format_count(macs, 1e9),
+                cls._format_count(params, 1e6),
+                cls._format_share(macs, total_macs),
+                cls._format_share(params, total_params),
+            ))
+        columns = (
+            ("Module", 24),
+            *cls._COUNT_COLUMNS,
+            ("MACs (%)", 10),
+            ("Params (%)", 10),
+        )
+        cls._print_table(title, columns, formatted)
 
 
 class COREComplexityProfiler:
@@ -1859,11 +1783,7 @@ class COREComplexityProfiler:
         )
         total_macs = ce_macs + fe_macs
         total_params = ce_params + fe_params
-        unique_model_params = sum(
-            parameter.numel()
-            for parameter in self.model.parameters()
-            if parameter.requires_grad
-        )
+        unique_model_params = sum(parameter.numel() for parameter in self.model.parameters() if parameter.requires_grad)
         if total_params != unique_model_params:
             raise RuntimeError(
                 "分模块参数量之和与模型唯一可训练参数量不一致，请检查参数共享"
@@ -1918,13 +1838,8 @@ class COREComplexityProfiler:
 
     def print_report(self) -> dict[str, float | int]:
         """打印各模块的复杂度表并返回原始统计。"""
-        if __package__:
-            from .complexity_report import print_complexity_table
-        else:
-            from complexity_report import print_complexity_table
-
         stats = self.profile()
-        print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "CE Breakdown",
             stats,
             (
@@ -1936,7 +1851,7 @@ class COREComplexityProfiler:
             ),
             total_key="ce",
         )
-        print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "Total Complexity (ptflops)",
             stats,
             (("CE", "ce"), ("FE", "fe"), ("Total", "total")),
@@ -1946,23 +1861,10 @@ class COREComplexityProfiler:
 
 
 if __name__ == "__main__":
-    # 修改字典即可切换频谱输入方式及复杂度统计配置。
-    args = {
-        "spectral_input_type": "real_imag",  # magnitude：幅度；real_imag：实虚部。
-        "seed": 16,  # 随机种子。
-        "n_samples": 16000,  # 复杂度统计使用的输入采样点数。
-        "batch_size": 1,  # 复杂度统计使用的批大小。
-    }
-    torch.manual_seed(args["seed"])
-    core_net = CORE(
-        spectral_input_type=args["spectral_input_type"],
-    ).cpu().eval()
-    print(core_net.extra_repr())
+    # 直接使用模型与统一统计类的默认参数。
+    torch.manual_seed(16)
+    core_net = CORE().cpu().eval()
     try:
-        COREComplexityProfiler(
-            core_net,
-            n_samples=args["n_samples"],
-            batch_size=args["batch_size"],
-        ).print_report()
+        COREComplexityProfiler(core_net).print_report()
     except Exception as error:
         print(f"ptflops complexity check failed (optional): {error}")

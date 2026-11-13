@@ -9,15 +9,20 @@ network_config:
   n_channels: 6  # 输入麦克风通道数
   ce_hidden_dim: 64  # 粗提取器隐藏通道数
   num_blocks: 1  # 粗提取器处理块数
+  encoding_type: spherical_harmonic  # 目标方向编码方式
   spherical_order: 5  # 球谐方向编码阶数
   num_heads: 4  # 方向注意力头数
   ffn_multiplier: 1  # 局部门控前馈维度倍率
   temporal_kernel_size: 5  # 时间卷积核大小
+  frequency_kernel_size: 3  # 频率卷积核大小
+  conv_mode: T-GConv  # 局部门控模块的卷积模式
   conv_groups: 16  # 时间卷积分组数
   dropout: 0.0  # 模型随机丢弃概率
 
 data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Easy_2D_ArrayA  # 二维阵列 A 数据集根目录
 exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC  # 实验结果根目录，使用服务器硬盘绝对路径
+
+target_type: null  # 训练和验证共用：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径

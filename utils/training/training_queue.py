@@ -21,7 +21,9 @@ import psutil
 import yaml
 from omegaconf import OmegaConf
 
-from utils.training.training_config import apply_config_overrides, format_yaml_sections, resolve_experiment_paths
+from utils.training.training_config import (
+    apply_config_overrides, format_yaml_sections, resolve_experiment_paths, validate_resume_target_type,
+)
 from utils.training.automatic_evaluation import (
     MANAGED_ENV, load_completed_training, run_automatic_evaluation, validate_completed_resume,
     reconcile_completed_training,
@@ -221,9 +223,12 @@ def _prepare_jobs(options, gpu_count):
                 epochs += probe_epochs
         if type(batch) is not int or type(micro) is not int or min(batch, micro) < 1 or batch % (gpu_count * micro):
             raise ValueError(f"任务 {name} 的 global_batch_size 必须能被 GPU 数 × micro_batch_size 整除")
+        fingerprint_config = definition.copy()
+        if fingerprint_config.get("target_type") is None:
+            fingerprint_config.pop("target_type", None)
         fingerprint = {
             "entry": str(entry),
-            "configuration": definition, "overrides": overrides, "replace_sections": replacements,
+            "configuration": fingerprint_config, "overrides": overrides, "replace_sections": replacements,
         }
         legacy_entry = _legacy_entry(entry)
         legacy_hash = _definition_hash({**fingerprint, "entry": str(legacy_entry)}) if legacy_entry else None
@@ -360,6 +365,7 @@ def _attempt_configuration(job, record, gpu_count):
         if not entry.is_relative_to(directory / "codes") or not entry.is_file():
             raise ValueError(f"冻结入口不存在或越界：{entry}")
         configuration = yaml.safe_load((directory / "config.yaml").read_text(encoding="utf-8"))
+        validate_resume_target_type(OmegaConf.create(job["configuration"]), configuration)
         configuration = _gpu_configuration(configuration, gpu_count, directory)
         target = int(configuration["trainer"]["epochs"])
         if configuration.get("workflow_kind"):
@@ -397,6 +403,7 @@ def _recover_completed_job(job, record):
     completed = load_completed_training(experiment, job["target_epochs"])
     if completed is None:
         return False
+    validate_resume_target_type(OmegaConf.create(job["configuration"]), completed["config"])
     validate_completed_resume(completed, completed["config"], Path(experiment) / "codes")
     reconcile_completed_training(experiment)
     record.update(status="completed", phase="completed", experiment_dir=str(Path(experiment).resolve()),

@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+from utils.data.metadata_cache import target_annotation_sha256
 from utils.training.atomic_io import replace_file, read_json
 
 import torch
@@ -197,7 +198,7 @@ def _environment_info(imported_packages=()):
 
 
 def _data_index_info(config):
-    """记录外部训练和验证索引的路径、SHA256 与行数，不复制原索引。"""
+    """记录外部索引及实际使用标注的路径和 SHA256。"""
     indices = {}
     for split, key in (("train", "train_dataset"), ("validation", "validation_dataset")):
         options = config.get(key, {})
@@ -211,6 +212,10 @@ def _data_index_info(config):
             next(reader, None)
             count = sum(1 for row in reader if row)
         indices[split] = {"path": str(path), "sha256": _sha256(path), "rows": count}
+        target_type = options.get("target_type")
+        if target_type is not None:
+            indices[split]["annotations"] = {"path": str(path.parent / "annotations.jsonl"),
+                                              "sha256": target_annotation_sha256(path, target_type)}
     return indices
 
 
@@ -354,6 +359,7 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
             "entry": inference_entry.name,
             "config": "configs/cfg_infer.yaml", "code_root": str(codes), "code_sha256": inference_manifest,
             "resource_root": resource_root,
+            "supports_reference_target_type": True,
         },
         "environment": _environment_info(training_packages | inference_packages),
         "data_indices": _data_index_info(config),

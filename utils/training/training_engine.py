@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 from utils.data.batch_adapter import to_device
 from utils.data.data_contract import get_target_count
-from utils.data.metadata_cache import prepared_csv_sha256
+from utils.data.metadata_cache import prepared_csv_sha256, target_annotation_sha256
 from utils.training.checkpoint_manager import CheckpointManager
 from utils.training.automatic_evaluation import capture_execution_device
 from utils.training.distributed_training import (
@@ -25,11 +25,15 @@ from utils.training.validation_progress import ValidationProgress
 
 
 def _dataset_identity(dataset, options):
-    """用索引内容与读取规则辨别数据，允许音频根目录迁移。"""
+    """用索引、选用的目标标注与读取规则辨别数据，允许音频根目录迁移。"""
     rules = {key: value for key, value in options.items() if key != "csv_path"}
-    return {"class": f"{type(dataset).__module__}.{type(dataset).__qualname__}",
-            "count": len(dataset), "rules": rules,
-            "csv_sha256": prepared_csv_sha256(options["csv_path"]) or hashlib.sha256(Path(options["csv_path"]).read_bytes()).hexdigest()}
+    path = options["csv_path"]
+    identity = {"class": f"{type(dataset).__module__}.{type(dataset).__qualname__}",
+                "count": len(dataset), "rules": rules,
+                "csv_sha256": prepared_csv_sha256(path) or hashlib.sha256(Path(path).read_bytes()).hexdigest()}
+    if options.get("target_type") is not None:
+        identity["annotations_sha256"] = target_annotation_sha256(path, options["target_type"])
+    return identity
 
 
 def _qualified_mean(records, key):

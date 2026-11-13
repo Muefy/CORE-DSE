@@ -508,28 +508,35 @@ class SCFusionJNF(nn.Module):
         if noisy_td.ndim != 3 or noisy_td.shape[1] != self.n_channels:
             raise ValueError("noisy_td 必须为 [B, n_channels, samples]")
         batch, channels, samples = noisy_td.shape
-        stft = torch.stft(
+        spectrum = torch.stft(
             noisy_td.reshape(batch * channels, samples),
-            n_fft=self.stft_length,
-            hop_length=self.stft_shift,
+            self.stft_length,
+            self.stft_shift,
             window=self.window,
             center=True,
             onesided=True,
             return_complex=True,
         )
-        return stft.reshape(batch, channels, stft.shape[-2], stft.shape[-1])
+        return spectrum.reshape(batch, channels, *spectrum.shape[-2:])
 
     def _get_istft(self, stft: torch.Tensor, original_length: int) -> torch.Tensor:
         """将 mic0 复谱恢复为指定长度的时域波形。"""
-        return torch.istft(
+        leading_shape = stft.shape[:-2]
+        if stft.ndim > 3:
+            stft = stft.reshape(math.prod(leading_shape), *stft.shape[-2:])
+        waveform = torch.istft(
             stft,
-            n_fft=self.stft_length,
-            hop_length=self.stft_shift,
+            self.stft_length,
+            self.stft_shift,
             window=self.window,
             center=True,
             onesided=True,
+            return_complex=False,
             length=original_length,
         )
+        if len(leading_shape) > 1:
+            waveform = waveform.reshape(*leading_shape, original_length)
+        return waveform
 
     def _get_complex_masks_from_stacked(self, compressed_mask: torch.Tensor) -> torch.Tensor:
         """将两通道压缩 CRM 恢复为复数掩码。"""
@@ -567,6 +574,68 @@ class SCFusionJNF(nn.Module):
         speech_mask = self._get_complex_masks_from_stacked(compressed_mask)
         estimated_stft = noisy_stft[:, 0] * speech_mask
         return self._get_istft(estimated_stft, original_length)
+
+
+class _ComplexityReport:
+    """设置复杂度报告的列宽、数值单位和显示格式。"""
+
+    _COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+
+    @staticmethod
+    def _print_table(title, columns, rows):
+        """统一左对齐行名、右对齐统计值。"""
+        widths = [
+            max(minimum, len(heading), *(len(row[index]) for row in rows))
+            for index, (heading, minimum) in enumerate(columns)
+        ]
+
+        def format_row(row):
+            """按列宽补齐一行。"""
+            label, *values = row
+            return " | ".join([
+                label.ljust(widths[0]),
+                *(value.rjust(width) for value, width in zip(values, widths[1:])),
+            ])
+
+        header = format_row([heading for heading, _ in columns])
+        rule = "-+-".join("-" * width for width in widths)
+        print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+
+    @staticmethod
+    def _format_count(value, scale):
+        """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+        return "N/A" if value is None else f"{value / scale:.3f}"
+
+    @staticmethod
+    def _format_share(value, total):
+        """按未舍入的统计值计算占比。"""
+        return "N/A" if value is None or not total else f"{value / total:.1%}"
+
+    @classmethod
+    def print_breakdown(cls, title, stats, rows, *, total_key):
+        """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
+        total_macs = stats[f"{total_key}_macs"]
+        total_params = stats[f"{total_key}_params"]
+        formatted = []
+        for label, key in rows:
+            macs = stats.get(f"{key}_macs")
+            params = stats.get(f"{key}_params")
+            if macs is None and params is None:
+                raise KeyError(f"缺少模块 {key} 的复杂度统计")
+            formatted.append((
+                label,
+                cls._format_count(macs, 1e9),
+                cls._format_count(params, 1e6),
+                cls._format_share(macs, total_macs),
+                cls._format_share(params, total_params),
+            ))
+        columns = (
+            ("Module", 24),
+            *cls._COUNT_COLUMNS,
+            ("MACs (%)", 10),
+            ("Params (%)", 10),
+        )
+        cls._print_table(title, columns, formatted)
 
 
 class SCFusionJNFComplexityProfiler:
@@ -610,11 +679,13 @@ class SCFusionJNFComplexityProfiler:
             from ptflops import get_model_complexity_info
         except ImportError as error:
             raise ImportError("复杂度统计需要安装 ptflops") from error
-        profiled = copy.deepcopy(module).cpu().eval()
+
+        profiled_module = copy.deepcopy(module).cpu().eval()
         with torch.no_grad():
             macs, params = get_model_complexity_info(
-                profiled,
+                profiled_module,
                 input_res,
+                custom_modules_hooks={},
                 as_strings=False,
                 print_per_layer_stat=False,
                 verbose=False,
@@ -662,11 +733,7 @@ class SCFusionJNFComplexityProfiler:
         )
         frontend_params = main_params + band_params + fe_projection_params
         total_params = frontend_params + fe_params
-        unique_model_params = sum(
-            parameter.numel()
-            for parameter in self.model.parameters()
-            if parameter.requires_grad
-        )
+        unique_model_params = sum(parameter.numel() for parameter in self.model.parameters() if parameter.requires_grad)
         if total_params != unique_model_params:
             raise RuntimeError(
                 "分模块参数量之和与模型唯一可训练参数量不一致，请检查参数共享"
@@ -711,13 +778,8 @@ class SCFusionJNFComplexityProfiler:
 
     def print_report(self) -> dict[str, int | float]:
         """打印各模块的复杂度表并返回原始统计。"""
-        if __package__:
-            from .complexity_report import print_complexity_table
-        else:
-            from complexity_report import print_complexity_table
-
         stats = self.profile()
-        print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "Frontend Breakdown",
             stats,
             (
@@ -730,7 +792,7 @@ class SCFusionJNFComplexityProfiler:
             ),
             total_key="frontend",
         )
-        print_complexity_table(
+        _ComplexityReport.print_breakdown(
             "Total Complexity (ptflops)",
             stats,
             (("Frontend", "frontend"), ("FE", "fe"), ("Total", "total")),
