@@ -69,6 +69,8 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 推理结果按 `<权重名>_outputs/<测试集名称>/<输出名>_output/` 保存，例如 `Easy_2D_ArrayA/model_output/` 和 `Easy_2D_ArrayA/probe_ce_output/`。`datasets[].name: auto` 从 CSV 所属数据集目录取名，跳过 `test` 等划分目录；也可显式指定唯一名称。配置中的 `output_names` 仍填写 `model`、`probe_ce` 等逻辑名称。
 
+`audio/` 中的音频按完整测试 CSV 的样本顺序从 1 编号，位数由该测试集的样本总数决定：1000 条使用 `0001_enhanced.wav` 至 `1000_enhanced.wav`，多目标输出对应 `0001_target_01.wav` 等。多 GPU 和各输出分支共用相同的样本编号，清单中的原始 `sample_id` 保持不变。
+
 测试集目录中的 `summary.csv` 和 `summary.txt` 按 PESQ、ESTOI、SDR 系列、SAR、SIR、DNSMOS 系列、NISQA 系列、SRMR 排列；文本指标保留四位小数。`overall.txt` 仅展示主模型的总体结果，ESTOI 转为百分数，带单位的信号指标标注 dB，数值保留两位小数。
 
 ### Probe 可视化

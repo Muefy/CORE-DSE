@@ -1,4 +1,4 @@
-"""统一输出分支目录，原子发布预测清单并校验槽位及实际 PCM16 音频。"""
+"""统一输出目录与测试集自适应编号，原子发布清单并校验槽位及 PCM16 音频。"""
 
 import csv
 import json
@@ -22,6 +22,15 @@ PREDICTION_FIELDS = ("sample_id", "prediction_index", "prediction_count", "mixtu
 def output_directory(output_name):
     """将模型或探针的逻辑输出名映射为对应的落盘目录名。"""
     return f"{output_name}_output"
+
+
+def audio_sample_stems(samples):
+    """按完整测试清单顺序编号，位数取样本总数的十进制位数。"""
+    width = len(str(len(samples)))
+    stems = {sample["sample_id"]: f"{index:0{width}d}" for index, sample in enumerate(samples, 1)}
+    if len(stems) != len(samples):
+        raise ValueError("音频编号要求测试样本 sample_id 唯一")
+    return stems
 
 
 def _replace(temporary, path):
