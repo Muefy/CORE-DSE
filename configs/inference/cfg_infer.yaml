@@ -14,7 +14,7 @@ checkpoint:
   file: null  # 显式权重文件；相对路径以实验 checkpoints 为基准，优先于榜单
 
 datasets:
-  - name: test  # 当前 run 中唯一的测试集名称
+  - name: auto  # auto 按 CSV 所属数据集目录取名，也可显式指定唯一名称
     root: null  # 相对 CSV 路径的基准，null 使用实验目录
     csv_path: auto  # auto 使用训练数据集的 test/test.csv；也可填写其他测试集 CSV
     dimension: null  # 2 或 3；null 沿用训练方向维度

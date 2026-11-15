@@ -67,6 +67,10 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。DNSMOS 和 NISQA 权重随项目提供，来源和校验值见 [评估权重说明](utils/evaluation/pretrained/README.md)。手动评估通过顶层 `target_type` 选择 `dry`、`early_reb` 或 `null`。`dry` 和 `early_reb` 从测试 CSV 同目录的 `annotations.jsonl` 读取参考，`null` 使用 CSV 的目标路径。自动测试使用同一份推理配置确定测试集，并以训练实验记录的 `target_type` 为参考选择。显式选择参考类型需要支持该功能的冻结推理入口。
 
+推理结果按 `<权重名>_outputs/<测试集名称>/<输出名>_output/` 保存，例如 `Easy_2D_ArrayA/model_output/` 和 `Easy_2D_ArrayA/probe_ce_output/`。`datasets[].name: auto` 从 CSV 所属数据集目录取名，跳过 `test` 等划分目录；也可显式指定唯一名称。配置中的 `output_names` 仍填写 `model`、`probe_ce` 等逻辑名称。
+
+测试集目录中的 `summary.csv` 和 `summary.txt` 按 PESQ、ESTOI、SDR 系列、SAR、SIR、DNSMOS 系列、NISQA 系列、SRMR 排列；文本指标保留四位小数。`overall.txt` 仅展示主模型的总体结果，ESTOI 转为百分数，带单位的信号指标标注 dB，数值保留两位小数。
+
 ### Probe 可视化
 
 在 [cfg_visualize_probe.yaml](configs/visualization/cfg_visualize_probe.yaml) 填写 Probe 实验目录、带参考的测试集 CSV 和 `sample_ids`，再运行 [二维或三维可视化入口](scripts/visualization/)。

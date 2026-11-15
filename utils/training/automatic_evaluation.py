@@ -243,7 +243,7 @@ def stop_owned_processes(state):
 def _automatic_dataset_names(directory, information, target_type):
     """只展开冻结推理配置中的测试集名称，避免将缺失测试集误判为全部完成。"""
     from omegaconf import OmegaConf
-    from utils.inference.inference_config import read_inference_options
+    from utils.inference.inference_config import read_inference_options, resolve_auto_test_csv
 
     codes = Path(directory) / "codes"
     path = (codes / information["inference"]["config"]).resolve()
@@ -253,6 +253,7 @@ def _automatic_dataset_names(directory, information, target_type):
     if target_type is not None or information["inference"].get("supports_reference_target_type"):
         overrides["target_type"] = target_type
     options = read_inference_options(path, overrides=overrides)
+    resolve_auto_test_csv(options, directory)
     datasets = OmegaConf.to_container(options.datasets, resolve=True, throw_on_missing=True)
     names = [item["name"] for item in datasets]
     if not names or len(names) != len(set(names)):

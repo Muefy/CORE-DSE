@@ -1,4 +1,4 @@
-"""原子发布不可重排的原始预测清单，严格校验输出槽位及实际 PCM16 音频。"""
+"""统一输出分支目录，原子发布预测清单并校验槽位及实际 PCM16 音频。"""
 
 import csv
 import json
@@ -17,6 +17,11 @@ from utils.inference.inference_data import waveform_sha256
 PREDICTION_FIELDS = ("sample_id", "prediction_index", "prediction_count", "mixture_path",
                      "prediction_path", "sample_rate", "num_samples", "waveform_sha256",
                      "output_peak", "clipped_samples")
+
+
+def output_directory(output_name):
+    """将模型或探针的逻辑输出名映射为对应的落盘目录名。"""
+    return f"{output_name}_output"
 
 
 def _replace(temporary, path):
@@ -157,7 +162,7 @@ def inspect_output_states(root, dataset_names=None, output_names=None):
         states[name] = {}
         for output in outputs:
             state = dict(info.get("outputs", {}).get(output, {}))
-            manifest = root / name / output / "outputs.csv"
+            manifest = root / name / output_directory(output) / "outputs.csv"
             ready = state.get("inference_status") == "completed" and manifest.is_file()
             if ready:
                 ready = hashlib.sha256(manifest.read_bytes()).hexdigest() == state.get("manifest_sha256")
