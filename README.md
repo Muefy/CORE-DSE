@@ -55,6 +55,10 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 在 [训练入口](scripts/training/) 选择脚本，例如 `train_2D.py`、`train_3D.py` 或 `train_doa_separation.py`。修改 [对应的 YAML](configs/training/) 中的 `data_root`、`exp_root` 和通道数，再运行脚本。`exp_root` 使用项目目录之外的绝对路径，服务器默认值为 `/data/ssd1/yifei.yang/EXP_Results/SimMC`；`trainer.exp_path` 通过 `${exp_root}/${network}` 生成实验目录前缀，启动时自动追加时间戳。训练队列的独立状态与日志默认保存到 `/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training`。增强和盲分离训练入口仍需绑定模型。
 
+串行训练可直接配置 [schedule_training_queue.py](scripts/training/schedule_training_queue.py) 的 `args`，然后运行该脚本。每项任务通过 `entry` 和 `config_path` 复用普通训练或 Probe 的完整 YAML，仅在 `overrides` 中填写参数差异。默认 `dry_run: True` 只预览和校验，改为 `False` 才会启动任务。
+
+队列终端按“任务 i/n”显示任务名、模型标签和监督目标，并显示 GPU 组、日志及实验目录，报告完成、失败或取消状态。基础训练和 Probe 的完整进度字段以周期文本实时转发到终端，保留非交互输出原有的 5 秒节流及阶段边界提示；初始化仍仅显示关键就绪提示。每次尝试的完整训练输出保存在调度目录下的 `attempts/<任务标识>/<尝试编号>/worker.log`。训练结束后的自动推理评估沿用原流程，评估结束后执行下一项；评估失败会记录原因，训练失败会停止队列。
+
 训练 YAML 的 `target_type` 同时控制训练、验证和 Probe 两阶段的监督目标。`dry` 读取对齐干声，`early_reb` 读取早期混响，两者都通过原 CSV 所在目录的 `annotations.jsonl` 定位 WAV。`null` 或省略时按主 CSV 的 `target_paths` 读取，适用于只有主索引的数据。更换监督类型时启动新实验。训练结束后的自动测试使用实验记录的同一目标类型。
 
 训练 YAML 的 `trainer.checkpoint_interval_ratio` 控制周期权重的保留比例，范围为 `(0,1]`，默认或省略时为 `0.1`（每 10%）；`0.05` 表示每 5%，`0.2` 表示每 20%。各比例位置对应的 epoch 向上取整，并始终保留最后一轮。完整续训断点 `progress.tar` 仍每轮更新，验证榜单的 `keep_top_k` 独立生效。Probe 配置中的该参数仅控制底座阶段 stage1；阶段二仍为每个 head 保留唯一 MSE-best。旧冻结实验续训仍使用原有的 10% 策略，调整比例需新建实验。

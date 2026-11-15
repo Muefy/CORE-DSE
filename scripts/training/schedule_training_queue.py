@@ -1,4 +1,7 @@
-"""在固定 GPU 组内顺序执行训练，将调度记录保存到数据盘，默认预览 SpatialNet K6 Probe 任务。"""
+"""通过 args 在固定 GPU 组内串行训练和自动评估，默认预览 SpatialNet K6 Probe 任务。
+
+终端显示任务边界并实时转发基础训练及 Probe 的周期文本，完整训练输出保存在 worker.log。
+"""
 
 import sys
 from pathlib import Path
@@ -12,9 +15,9 @@ from utils.training.training_queue import run_training_queue
 
 args = {
     "gpu_ids": [0],  # 父进程可见设备中的 GPU 编号，该组内任务依次执行。
-    "state_dir": "/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training",  # 数据盘上的独立调度状态与任务日志目录。
+    "state_dir": "/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training",  # 独立调度状态目录，每次尝试的完整训练输出保存在其 worker.log。
     "dry_run": True,  # True 只校验和显示，False 才启动训练。
-    "jobs": [  # 每项任务复用完整 YAML，只填写该任务的参数差异。
+    "jobs": [  # 普通训练和 Probe 均复用各自完整 YAML，只填写该任务的参数差异。
         {
             "name": "spatialnet_probe_k6",  # 当前调度目录内稳定且唯一的任务名。
             "entry": "scripts/training/train_3D_probe.py",  # 同一入口可复用完整配置执行其他K深度。
