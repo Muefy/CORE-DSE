@@ -6,18 +6,45 @@ network: SpatialNet_CORE  # 自定义模型或实验名称，用于输出目录�
 network_config:
   stft_length: 512  # STFT 窗长及 FFT 点数
   stft_shift: 256  # STFT 帧移采样点数
+  sample_rate: 16000  # 模型实际音频采样率，单位 Hz
   n_channels: 6  # 输入麦克风通道数
-  ce_hidden_dim: 64  # 粗提取器隐藏通道数
-  num_blocks: 1  # 粗提取器处理块数
-  encoding_type: spherical_harmonic  # 目标方向编码方式
+  use_spectral_branch: true  # 启用频谱分支
+  spectral_num_blocks: 1  # 频谱分支条件融合块数
+  spectral_ce_hidden_dim: 64  # 频谱分支隐藏通道数
+  use_ipd_branch: true  # 启用空间 IPD 分支
+  ipd_num_blocks: 1  # 空间分支条件融合块数
+  ipd_ce_hidden_dim: 64  # 空间分支隐藏通道数
+  encoding_type: spherical_harmonic  # 条件方向编码方式
+  one_hot_num_classes: 360  # one-hot 方位角类别数
+  fourier_order: 16  # Fourier 方向编码阶数
   spherical_order: 5  # 球谐方向编码阶数
-  num_heads: 4  # 方向注意力头数
-  ffn_multiplier: 1  # 局部门控前馈维度倍率
+  condition_fusion_type: tf_gca  # 前端与主干条件融合类型
+  tf_gca_mode: standard_folded  # TF-GCA 计算方式
+  num_heads: 4  # 前端与主干条件融合块的注意力头数
+  use_lgm: true  # 条件融合后启用 LGM
+  ffn_multiplier: 1.0  # LGM 隐藏通道扩张倍率
+  conv_mode: T-GConv  # 前端与主干共用的 LGM 卷积模式
+  conv_groups: 16  # LGM 局部卷积分组数，null 使用深度卷积
   temporal_kernel_size: 5  # 时间卷积核大小
   frequency_kernel_size: 3  # 频率卷积核大小
-  conv_mode: T-GConv  # 局部门控模块的卷积模式
-  conv_groups: 16  # 时间卷积分组数
-  dropout: 0.0  # 模型随机丢弃概率
+  dropout: 0.0  # 条件融合层与 LGM 的丢弃概率
+  fe_projection_dim: null  # 主干输入投影维度，null 保持原维度
+  projection_groups: 2  # LGM 输入和输出投影的分组数
+  use_channel_shuffle: false  # 在 LGM 输入投影前重排通道
+  bypass_ratio: 0.0  # LGM 隐藏通道旁路比例
+  use_low_rank_fusion: false  # 启用低秩跨组残差融合
+  low_rank_dim: 16  # 低秩融合的中间通道数
+  spatialnet_num_layers: 6  # SpatialNet 主干层数
+  spatialnet_dim_hidden: 128  # 主干隐藏特征维度
+  spatialnet_dim_ffn: 256  # 主干时间卷积前馈层中间维度
+  spatialnet_dim_squeeze: 4  # 主干全频线性模块压缩维度
+  spatialnet_num_heads: 4  # 主干自注意力头数，独立于条件融合头数
+  spatialnet_dropout: [0, 0, 0]  # 主干注意力、时间前馈、全频模块的丢弃概率
+  spatialnet_kernel_size: [5, 3]  # 主干频率卷积和时间卷积的核大小
+  spatialnet_conv_groups: [8, 8]  # 主干频率卷积和时间卷积的分组数
+  spatialnet_padding: zeros  # 主干频率卷积的边界填充方式
+  spatialnet_full_share: 0  # 编号大于该值的层共享上一层全频线性参数
+  spatialnet_encoder_kernel_size: 5  # 主干输入时间卷积编码器的核大小
 
 data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA  # 三维阵列 A 数据集根目录
 exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC  # 实验结果根目录，使用服务器硬盘绝对路径
