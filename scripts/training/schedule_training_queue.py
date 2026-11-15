@@ -1,6 +1,7 @@
 """通过 args 在固定 GPU 组内串行训练和自动评估，默认预览 SpatialNet K6 Probe 任务。
 
-终端显示任务边界并实时转发基础训练及 Probe 的周期文本，完整训练输出保存在 worker.log。
+POSIX 交互终端通过伪终端转发基础训练和 Probe 的 Rich 实时表格；重定向或管道降级为周期文本。
+在 tmux 中直接运行队列且不套 tee；worker.log 独立保存去控制序列的可读日志，退出或取消时恢复光标。
 """
 
 import sys
@@ -15,7 +16,7 @@ from utils.training.training_queue import run_training_queue
 
 args = {
     "gpu_ids": [0],  # 父进程可见设备中的 GPU 编号，该组内任务依次执行。
-    "state_dir": "/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training",  # 独立调度状态目录，每次尝试的完整训练输出保存在其 worker.log。
+    "state_dir": "/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training",  # 独立调度状态目录，每次尝试的可读日志保存到其 worker.log。
     "dry_run": True,  # True 只校验和显示，False 才启动训练。
     "jobs": [  # 普通训练和 Probe 均复用各自完整 YAML，只填写该任务的参数差异。
         {
