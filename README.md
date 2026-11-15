@@ -57,6 +57,8 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 训练 YAML 的 `target_type` 同时控制训练、验证和 Probe 两阶段的监督目标。`dry` 读取对齐干声，`early_reb` 读取早期混响，两者都通过原 CSV 所在目录的 `annotations.jsonl` 定位 WAV。`null` 或省略时按主 CSV 的 `target_paths` 读取，适用于只有主索引的数据。更换监督类型时启动新实验。训练结束后的自动测试使用实验记录的同一目标类型。
 
+训练 YAML 的 `trainer.checkpoint_interval_ratio` 控制周期权重的保留比例，范围为 `(0,1]`，默认或省略时为 `0.1`（每 10%）；`0.05` 表示每 5%，`0.2` 表示每 20%。各比例位置对应的 epoch 向上取整，并始终保留最后一轮。完整续训断点 `progress.tar` 仍每轮更新，验证榜单的 `keep_top_k` 独立生效。Probe 配置中的该参数仅控制底座阶段 stage1；阶段二仍为每个 head 保留唯一 MSE-best。旧冻结实验续训仍使用原有的 10% 策略，调整比例需新建实验。
+
 在 [models/bss/](models/bss/) 可直接运行 FT-JNF、EaBNet、SpatialNet 和 TF-GridNet V2 自检。四个模型接收多麦混合波形和已知人数 `target_count`，返回对应的 1～5 路波形。
 
 训练会在启动 GPU worker 前统一校验训练、验证 CSV 及全部候选音频路径，并在本机临时目录准备索引。各 GPU 进程和 Probe 两阶段复用本次结果，无须新增配置；每次重新启动任务都会重新校验。启动终端仅提示数据准备完成、模型与并行设置就绪及首批训练数据就绪，Probe 按底座和探针阶段分别提示，不显示索引实时进度。任务执行期间应保持 CSV、WAV 和符号链接不变。完整协调进度与耗时见实验的 `logs/startup.log`，各进程初始化及首批等待见 `logs/startup/rank_<rank>.log`。这些临时索引不进入检查点身份，也不会用于后续自动推理。

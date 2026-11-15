@@ -1,4 +1,4 @@
-"""原子保存三榜、周期权重与完整 epoch，仅为当前 LOSS-best 添加 best_ 前缀。"""
+"""按可配置总轮次比例原子保存周期权重、三榜与完整进度，标记当前 LOSS-best。"""
 
 import copy
 import json
@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import uuid
+from fractions import Fraction
 from pathlib import Path
 
 from utils.training.atomic_io import replace_file, read_json
@@ -92,8 +93,9 @@ def _weight_entries(rankings):
 class CheckpointManager:
     """管理每项指标前 K 名、周期权重及最新完整训练状态。"""
 
-    def __init__(self, experiment_dir, keep_top_k=3, checkpoint_dir=None, *, total_epochs=None):
-        """按总轮次生成周期轮次集合，仅读取断点时可省略总轮次。"""
+    def __init__(self, experiment_dir, keep_top_k=3, checkpoint_dir=None, *, total_epochs=None,
+                 checkpoint_interval_ratio=0.1):
+        """按总轮次比例向上取整生成周期轮次，始终包含最后一轮，仅读取时可省略总轮次。"""
         self.experiment_dir = Path(experiment_dir).resolve()
         root = self.experiment_dir / "checkpoints"
         selected = Path(checkpoint_dir).expanduser() if checkpoint_dir is not None else root
@@ -110,9 +112,16 @@ class CheckpointManager:
             raise ValueError("keep_top_k 必须为正整数")
         if total_epochs is not None and (type(total_epochs) is not int or total_epochs < 1):
             raise ValueError("total_epochs 必须为正整数")
-        self.periodic_epochs = (
-            {(index * total_epochs + 9) // 10 for index in range(1, 11)} if total_epochs is not None else set()
-        )
+        if type(checkpoint_interval_ratio) not in (int, float) or not 0 < checkpoint_interval_ratio <= 1:
+            raise ValueError("checkpoint_interval_ratio 必须为 (0, 1] 范围内的数值")
+        self.periodic_epochs = set()
+        if total_epochs is not None:
+            ratio = Fraction(str(checkpoint_interval_ratio))
+            interval = ratio * total_epochs
+            self.periodic_epochs = set(range(1, total_epochs + 1)) if interval <= 1 else {
+                math.ceil(index * interval) for index in range(1, ratio.denominator // ratio.numerator + 1)
+            }
+            self.periodic_epochs.add(total_epochs)
         self.progress_path = self.directory / "progress.tar"
         self.rankings_path = self.directory / "rankings.json"
         self.rankings = _empty_rankings()

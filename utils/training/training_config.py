@@ -1,4 +1,4 @@
-"""读取完整 YAML，展开覆盖参数并校验任务、训练参数及项目之外的实验输出路径。"""
+"""读取完整 YAML，兼容周期保存比例默认值，校验任务、训练参数及外部实验输出路径。"""
 
 import copy
 import inspect
@@ -209,7 +209,7 @@ def load_training_config(
     if not isinstance(config["network"], str) or not config["network"].strip():
         raise ValueError("network 必须是非空名称字符串，可与模型模块名不同")
     schemas = {
-        "trainer": {"epochs", "exp_path", "global_batch_size", "micro_batch_size", "validation_batch_size", "samples_per_epoch", "clip_grad_norm", "keep_top_k"},
+        "trainer": {"epochs", "exp_path", "global_batch_size", "micro_batch_size", "validation_batch_size", "samples_per_epoch", "clip_grad_norm", "keep_top_k", "checkpoint_interval_ratio"},
         "runtime": {"device", "gpu_ids", "cpu_processes", "num_workers", "seed", "deterministic", "resume_path", "init_checkpoint", "log_interval", "tensorboard", "cpu_threads", "auto_evaluate"},
         "scheduler": {"type", "warmup_ratio", "min_lr", "factor", "patience", "threshold", "threshold_mode", "cooldown", "eps"},
     }
@@ -217,6 +217,8 @@ def load_training_config(
         if not isinstance(config[section], dict):
             raise ValueError(f"{section} 必须是映射")
         required = keys if section != "scheduler" else {"type", "min_lr"}
+        if section == "trainer":
+            required = keys - {"checkpoint_interval_ratio"}
         if section == "runtime":
             required = keys - {"log_interval"}
         if section == "scheduler" and config[section].get("type") == "warmup_cosine":
@@ -237,6 +239,9 @@ def load_training_config(
             raise ValueError(f"trainer.{key} 必须为正整数")
     if config["trainer"]["keep_top_k"] not in {3, 5}:
         raise ValueError("新实验固定保留每榜前3，旧版配置可使用 5")
+    ratio = config["trainer"].setdefault("checkpoint_interval_ratio", 0.1)
+    if type(ratio) not in (int, float) or not 0 < ratio <= 1:
+        raise ValueError("trainer.checkpoint_interval_ratio 必须为 (0, 1] 范围内的数值")
     runtime = config["runtime"]
     runtime.setdefault("log_interval", 5)
     for field in ("resume_path", "init_checkpoint"):
@@ -252,6 +257,10 @@ def load_training_config(
         if type(saved_keep_top_k) is not int or saved_keep_top_k not in {3, 5}:
             raise ValueError("原始实验的 trainer.keep_top_k 不合法")
         config["trainer"]["keep_top_k"] = saved_keep_top_k
+        if "checkpoint_interval_ratio" not in saved["trainer"]:
+            if ratio != 0.1:
+                raise ValueError("旧冻结实验仅支持 10% 周期保存，调整比例须新建实验")
+            config["trainer"].pop("checkpoint_interval_ratio")
     else:
         config["trainer"]["keep_top_k"] = 3
     if runtime["device"] not in {"auto", "cpu", "cuda"}:

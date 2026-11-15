@@ -1,4 +1,4 @@
-"""接收训练组件和共享数据身份，记录首批等待并执行公共循环及完整 epoch 恢复。"""
+"""接收训练组件和共享数据身份，执行公共循环、可配置周期保存及完整 epoch 恢复。"""
 
 import contextlib
 import hashlib
@@ -95,6 +95,7 @@ class TrainingEngine:
         self.checkpoints = CheckpointManager(
             self.experiment_dir, keep_top_k=self.trainer["keep_top_k"], checkpoint_dir=checkpoint_dir,
             total_epochs=self.trainer["epochs"],
+            checkpoint_interval_ratio=self.trainer.get("checkpoint_interval_ratio", 0.1),
         )
         if stage is not None:
             resume = self.checkpoints.progress_path.is_file()

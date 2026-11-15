@@ -1,4 +1,4 @@
-"""共享任务索引并编排底座与冻结 Probe 训练，记录启动耗时及各阶段完整进度。"""
+"""共享任务索引并编排底座与冻结 Probe 训练，分离保存策略和训练身份并记录完整进度。"""
 
 import copy
 import hashlib
@@ -54,7 +54,7 @@ def workflow_identity(config, components, index_sha256=None, *, annotations_sha2
             )
     definition = {"schema": 1, "workflow_kind": config["workflow_kind"], "components": components,
                   "task": config["task"], "network_config": config["network_config"], "probe": config["probe"],
-                  "trainer": {key: value for key, value in config["trainer"].items() if key not in {"exp_path", "micro_batch_size", "validation_batch_size"}},
+                  "trainer": {key: value for key, value in config["trainer"].items() if key not in {"exp_path", "micro_batch_size", "validation_batch_size", "checkpoint_interval_ratio"}},
                   "optimizer": config["optimizer"], "scheduler": config["scheduler"], "loss": config["loss"],
                   "runtime": {key: config["runtime"][key] for key in ("seed", "deterministic")}, "data": data}
     return hashlib.sha256(json.dumps(definition, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")).hexdigest()
