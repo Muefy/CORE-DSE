@@ -1,14 +1,23 @@
-"""用官方 FT-JNF 的频率轴和时间轴 BiLSTM 构建多通道盲分离模型。
+"""用官方 FT-JNF 的频率轴和时间轴 BiLSTM 构建盲分离模型，并统计整体复杂度。
 
 主干对照 sp-uhh/deep-non-linear-filter 的固定版本：
 https://github.com/sp-uhh/deep-non-linear-filter/blob/ddbd620d8e31f1e20bb93ef09bcf4c3f40063c7a/src/models/models.py#L135
 多路复掩码参考 JNF-DS（https://arxiv.org/html/2304.12023#S5）。
+复杂度仅统计网络本体，不含 STFT、iSTFT 和输出掩码恢复。
 """
 
 import math
+import sys
+from pathlib import Path
 
 import torch
 from torch import Tensor, nn
+
+CODE_ROOT = Path(__file__).resolve().parents[2]
+if str(CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(CODE_ROOT))
+
+from utils.bss_complexity import BSSComplexityProfiler
 
 
 class FTJNF(nn.Module):
@@ -144,18 +153,28 @@ class FTJNFSeparator(nn.Module):
         return self._get_istft(estimate, mixture.shape[-1])
 
 
+class FTJNFComplexityProfiler(BSSComplexityProfiler):
+    """统计 FT-JNF 整体网络复杂度，双向 LSTM 沿用 ptflops 内建计数。"""
+
+
 if __name__ == "__main__":
     args = {
         "n_channels": 6,  # 输入麦克风数量。
         "max_sources": 5,  # 网络输出槽数。
         "target_count": 2,  # 本次自检的已知说话人数。
-        "samples": 1027,  # 随机输入的采样点数，用于验证原长恢复。
+        "self_check_samples": 1027,  # 自检输入的采样点数，用于验证原长恢复。
+        "n_samples": 16000,  # 复杂度统计的输入采样点数，默认对应 1 秒语音。
+        "batch_size": 1,  # 自检与复杂度统计的批大小，MACs 按该值线性缩放。
     }
     torch.set_num_threads(1)
     model = FTJNFSeparator(n_channels=args["n_channels"], max_sources=args["max_sources"]).eval()
-    mixture = torch.randn(1, args["n_channels"], args["samples"])
+    mixture = torch.randn(args["batch_size"], args["n_channels"], args["self_check_samples"])
     with torch.no_grad():
         separated = model(mixture, target_count=args["target_count"])
-    if separated.shape != (1, args["target_count"], args["samples"]) or not torch.isfinite(separated).all():
+    if separated.shape != (args["batch_size"], args["target_count"], args["self_check_samples"]) or not torch.isfinite(separated).all():
         raise RuntimeError("FT-JNF 自检的输出形状或数值无效")
     print(f"FT-JNF 分离输出：{tuple(separated.shape)}")
+    FTJNFComplexityProfiler(
+        model, n_samples=args["n_samples"], batch_size=args["batch_size"],
+        target_count=args["target_count"],
+    ).print_report()

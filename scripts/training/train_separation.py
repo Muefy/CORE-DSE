@@ -1,4 +1,4 @@
-"""组装待接入真实模型的盲多路分离的训练组件，支持单文件 YAML 配置及公共启动计时。"""
+"""组装 FT-JNF 盲多路分离训练组件，默认使用 HybridLoss 执行 PIT。"""
 
 import sys
 from pathlib import Path
@@ -13,9 +13,8 @@ import torch
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
-Model = None  # 接入时直接导入真实模型，并填写配置中的 network_config。
 from utils.data.dataloader_separation import SeparationDataset as Dataset
-from utils.losses.loss_si_sdr import SISDRLoss as Loss
+from utils.losses.loss_hybrid import HybridLoss as Loss
 from utils.tasks.task_separation import SeparationTask as Task
 from utils.data.batch_adapter import collate_batch
 from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler
@@ -27,6 +26,8 @@ from utils.training.training_config import configuration_path, load_training_con
 from utils.training.training_engine import TrainingEngine
 from utils.training.training_launcher import launch_training, training_process
 from utils.training.startup_logger import startup_span
+
+from models.bss.FTJNF import FTJNFSeparator as Model
 
 args = {
     "config_path": configuration_path(__file__, "configs/training/cfg_train_separation.yaml"),  # 本次实验的完整配置路径。
@@ -94,8 +95,6 @@ def run(rank, config, world_size, port):
 
 def main(config_path=None, overrides=None, replace_sections=None):
     """加载所选配置及外部覆盖，返回本次单进程或分布式启动结果。"""
-    if Model is None:
-        raise ValueError("此入口尚未绑定实际模型，请先直接导入 Model 并填写 network_config")
     config = load_training_config(
         args["config_path"] if config_path is None else config_path, Model, Dataset, Loss, "separation",
         overrides=overrides, replace_sections=replace_sections,

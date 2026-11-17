@@ -1,28 +1,47 @@
 exp_info: |  # 可自由填写的多行实验描述
-  接入入口：请直接导入实际模型，并补齐模型构造参数。
+  数据集：Easy_2D_ArrayA；模型：FTJNF。盲分离。
 
-network: Separation  # 自定义模型或实验名称，用于输出目录及记录
+network: FTJNF  # 自定义模型或实验名称，用于输出目录及记录
 
-network_config: {}  # 接入实际模型后填写对应构造参数
+network_config:
+  stft_length: 512  # STFT 窗长及 FFT 点数
+  stft_shift: 256  # STFT 帧移采样点数
+  sample_rate: 16000  # 模型实际音频采样率，单位 Hz
+  n_channels: 6  # 输入麦克风通道数
+  max_sources: 5  # 最大输出槽数，按当前 batch 的已知人数读取有效输出
+  n_lstm_hidden1: 256  # 频率轴双向 LSTM 的单向隐藏维度
+  n_lstm_hidden2: 128  # 时间轴双向 LSTM 的单向隐藏维度
+  dropout: 0.0  # 两层 LSTM 输出的丢弃概率
+  cirm_K: 10.0  # 复数掩码压缩幅度常数
+  cirm_C: 0.1  # 复数掩码压缩斜率常数
 
-data_root: /path/to/offline_separation  # 数据集根目录，训练与验证路径在下方引用
-exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC  # 实验结果根目录，使用服务器硬盘绝对路径
+data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Easy_2D_ArrayA  # 数据集根目录
+exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Easy_2D_ArrayA  # 实验结果根目录
 
-target_type: null  # 训练和验证共用：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
+target_type: early_reb  # 训练和验证共用：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
   sample_rate: 16000  # 音频采样率，单位 Hz
   length_in_seconds: 4  # 截取片段长度，单位秒
   random_start_point: false  # 训练是否随机裁剪；验证必须为 false
+  require_doa: false  # 盲分离不使用目标方向
 
 validation_dataset:
   csv_path: ${data_root}/valid/valid.csv  # 对应索引 CSV 路径
   sample_rate: 16000  # 音频采样率，单位 Hz
   length_in_seconds: 4  # 截取片段长度，单位秒
   random_start_point: false  # 训练是否随机裁剪；验证必须为 false
+  require_doa: false  # 盲分离不使用目标方向
 
-loss: {}  # 使用所选损失函数的默认参数
+loss:
+  n_fft: 512  # 损失频谱的 FFT 点数
+  hop_len: 256  # 损失频谱的帧移采样点数
+  win_len: 512  # 损失频谱的窗长采样点数
+  compress_factor: 0.3  # 复频谱幅度压缩指数
+  eps: 1.0e-12  # 数值稳定项
+  lamda_ri: 30  # 实部与虚部损失权重
+  lamda_mag: 70  # 幅度谱损失权重
 
 trainer:
   epochs: 250  # 完整训练 epoch 数
@@ -33,6 +52,7 @@ trainer:
   samples_per_epoch: 10000  # 每个 epoch 无放回抽取的 mixture 数
   clip_grad_norm: 3.0  # 梯度范数裁剪上限
   keep_top_k: 3  # 各验证榜单保留前 3 名
+  checkpoint_interval_ratio: 0.1  # 按总 epoch 的比例保留周期权重，范围 (0,1]，默认 10%
 
 optimizer:
   type: Adam  # 优化器：Adam 或 AdamW

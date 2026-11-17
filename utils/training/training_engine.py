@@ -1,4 +1,4 @@
-"""接收训练组件和共享数据身份，记录首批等待并执行公共循环及完整 epoch 恢复。"""
+"""执行公共训练循环及完整 epoch 恢复，盲分离验证指标与测试统一按 SI-SDR 配对。"""
 
 import contextlib
 import hashlib
@@ -95,6 +95,7 @@ class TrainingEngine:
         self.checkpoints = CheckpointManager(
             self.experiment_dir, keep_top_k=self.trainer["keep_top_k"], checkpoint_dir=checkpoint_dir,
             total_epochs=self.trainer["epochs"],
+            checkpoint_interval_ratio=self.trainer.get("checkpoint_interval_ratio", 0.1),
         )
         if stage is not None:
             resume = self.checkpoints.progress_path.is_file()
@@ -208,7 +209,7 @@ class TrainingEngine:
 
     @torch.no_grad()
     def _validate_epoch(self, epoch):
-        """无重复验证并保持损失匹配下的 PESQ 和 SI-SDR 统计一致。"""
+        """无重复验证，盲分离的损失与指标分别使用训练损失和 SI-SDR 配对。"""
         self.task.eval()
         synchronize_buffers(self.task)
         self.valid_dataset.set_epoch(0)
@@ -219,10 +220,14 @@ class TrainingEngine:
                                 self.rank, self.runtime["log_interval"], started) as progress:
             for batch in batches:
                 batch = to_device(batch, self.device)
-                losses, aligned = self._forward_objective(batch, self.task, f"验证epoch={epoch}")
+                match_sources = self.config["task"] == "separation"
+                losses, aligned = self._forward_objective(
+                    batch, self.task, f"验证epoch={epoch}", return_prediction=match_sources,
+                )
                 if not torch.isfinite(losses).all():
                     raise FloatingPointError(f"验证loss非有限，样本={batch['sample_id']}")
-                rows = self.metrics.evaluate(aligned, batch)
+                metric_options = {"match_sources": True} if match_sources else {}
+                rows = self.metrics.evaluate(aligned, batch, **metric_options)
                 for row, loss in zip(rows, losses.cpu().tolist()):
                     row["loss"] = loss
                 records.extend(rows)
@@ -253,11 +258,12 @@ class TrainingEngine:
                         "pesq_eligible_samples": sum(row["pesq_eligible"] for row in records),
                         "validation_seconds": time.perf_counter() - started}
 
-    def _forward_objective(self, batch, forward, phase):
-        """为模型前向和损失错误补齐阶段、实际模型与样本定位信息。"""
+    def _forward_objective(self, batch, forward, phase, *, return_prediction=False):
+        """计算任务损失，可保留原始输出供指标独立配对，并补齐错误定位信息。"""
         try:
             prediction = forward(batch)
-            return self.task.objective(prediction, batch)
+            losses, aligned = self.task.objective(prediction, batch)
+            return losses, prediction if return_prediction else aligned
         except (RuntimeError, ValueError, FloatingPointError) as error:
             model = type(self.task.model)
             raise RuntimeError(

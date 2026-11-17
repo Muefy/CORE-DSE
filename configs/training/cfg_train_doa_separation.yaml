@@ -53,6 +53,7 @@ trainer:
   samples_per_epoch: 10000  # 每个 epoch 无放回抽取的 mixture 数
   clip_grad_norm: 3.0  # 梯度范数裁剪上限
   keep_top_k: 3  # 各验证榜单保留前 3 名
+  checkpoint_interval_ratio: 0.1  # 按总 epoch 的比例保留周期权重，范围 (0,1]，默认 10%
 
 optimizer:
   type: Adam  # 优化器：Adam 或 AdamW

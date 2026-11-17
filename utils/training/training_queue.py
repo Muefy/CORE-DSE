@@ -1,7 +1,9 @@
-"""预检外部实验路径，在固定 GPU 组内依次训练和自动评估，分别恢复训练与后处理状态。"""
+"""串行调度训练与评估，交互终端保留基础训练实时表格，独立保存可读日志和恢复状态。"""
 
 import copy
 import ast
+import codecs
+import errno
 import hashlib
 import json
 import os
@@ -38,6 +40,179 @@ BUILTIN_ENTRY_NAMES = {
     "train_2D.py", "train_3D.py", "train_2D_probe.py", "train_3D_probe.py",
     "train_enhancement.py", "train_separation.py", "train_doa_separation.py",
 }
+
+
+def _console_write(text):
+    """及时输出终端文本，输出流关闭时继续保存日志和监管训练。"""
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def _queue_message(text):
+    """以统一前缀显示简洁的队列阶段及任务状态。"""
+    _console_write(f"[队列] {text}\n")
+
+
+def _relay_worker_log(stream, decoder, *, final=False):
+    """按偏移增量转发 UTF-8 日志，结束时补齐尾部及跨块字符。"""
+    content = stream.read() if final else stream.read(1024 * 1024)
+    text = decoder.decode(content, final=final)
+    if text:
+        _console_write(text)
+
+
+class _WorkerOutput:
+    """交互终端使用伪终端转发动态表格，其他输出流沿用文本日志转发。"""
+
+    def __init__(self, path):
+        """为本次尝试准备终端通道和独立日志，终端尺寸跟随当前窗口。"""
+        self.terminal = (os.name == "posix" and sys.stdout.isatty()
+                         and os.environ.get("TERM") != "dumb")
+        self.master, self.slave, self.reader = None, None, None
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.escape, self.carriage_return = "", False
+        self.size, self.forwarded, self.eof = None, False, False
+        self.log = Path(path).open("w", encoding="utf-8", newline="\n")
+        try:
+            if self.terminal:
+                import pty
+
+                self.master, self.slave = pty.openpty()
+                os.set_blocking(self.master, False)
+                self._resize()
+            else:
+                self.reader = Path(path).open("rb")
+        except BaseException:
+            for descriptor in (self.master, self.slave):
+                if descriptor is not None:
+                    os.close(descriptor)
+            self.log.close()
+            raise
+
+    @property
+    def destination(self):
+        """返回传给训练子进程 stdout 和 stderr 的同一个落点。"""
+        return self.slave if self.terminal else self.log
+
+    def spawned(self):
+        """子进程接管输出后关闭父侧 slave，允许主端正确收到结束信号。"""
+        if self.slave is not None:
+            os.close(self.slave)
+            self.slave = None
+
+    def _resize(self):
+        """将当前交互窗口尺寸同步到伪终端，支持 tmux 调整大小。"""
+        import fcntl
+        import struct
+        import termios
+
+        try:
+            size = os.get_terminal_size(sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            size = os.terminal_size((80, 24))
+        if size != self.size:
+            fcntl.ioctl(self.master, termios.TIOCSWINSZ,
+                        struct.pack("HHHH", size.lines, size.columns, 0, 0))
+            self.size = size
+
+    def _plain_text(self, text, *, final=False):
+        """跨块过滤 ANSI 控制序列，并将终端回车整理成可读日志换行。"""
+        result = []
+        for character in text:
+            if self.escape:
+                if self.escape == "escape":
+                    if character == "[":
+                        self.escape = "csi"
+                    elif character in "]P^_":
+                        self.escape = "string"
+                    elif not " " <= character <= "/":
+                        self.escape = ""
+                elif self.escape == "csi":
+                    if "@" <= character <= "~":
+                        self.escape = ""
+                elif self.escape == "string":
+                    if character == "\a":
+                        self.escape = ""
+                    elif character == "\x1b":
+                        self.escape = "string_end"
+                elif self.escape == "string_end":
+                    self.escape = "" if character == "\\" else "string"
+                continue
+            if character == "\x1b":
+                self.escape = "escape"
+                continue
+            if self.carriage_return:
+                if character != "\n":
+                    result.append("\n")
+                self.carriage_return = False
+            if character == "\r":
+                self.carriage_return = True
+            elif character in "\n\t" or character >= " ":
+                result.append(character)
+        if final and self.carriage_return:
+            result.append("\n")
+            self.carriage_return = False
+        return "".join(result)
+
+    def relay(self, *, final=False):
+        """有界读取新增输出，终端保留控制序列，日志仅保留可读文本。"""
+        if not self.terminal:
+            _relay_worker_log(self.reader, self.decoder, final=final)
+            return
+        self._resize()
+        remaining = 1024 * 1024
+        while remaining and not self.eof:
+            try:
+                content = os.read(self.master, min(65536, remaining))
+            except BlockingIOError:
+                break
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                content = b""
+            if not content:
+                self.eof = True
+                break
+            remaining -= len(content)
+            text = self.decoder.decode(content)
+            if text:
+                _console_write(text)
+                self.forwarded = True
+                self.log.write(self._plain_text(text))
+        if final:
+            text = self.decoder.decode(b"", final=True)
+            if text:
+                _console_write(text)
+            self.log.write(self._plain_text(text, final=True))
+        self.log.flush()
+
+    def close(self):
+        """补读末尾输出并释放所有句柄，恢复终端样式及光标。"""
+        try:
+            self.relay(final=True)
+        finally:
+            for descriptor in (self.master, self.slave):
+                if descriptor is not None:
+                    os.close(descriptor)
+            if self.reader is not None:
+                self.reader.close()
+            self.log.close()
+            if self.terminal:
+                _console_write("\x1b[0m\x1b[?25h\n")
+
+
+def _job_summary(job, label):
+    """显示任务的实验标签、监督目标和总轮数，不改变原始配置。"""
+    configuration = job["configuration"]
+    dataset = configuration.get("train_dataset")
+    target_type = configuration.get("target_type") if "target_type" in configuration else (
+        dataset.get("target_type") if isinstance(dataset, dict) else None
+    )
+    return (f"{label} | 实验={configuration.get('network', '--')} | "
+            f"目标={target_type or 'CSV目标'} | 总轮数={job['target_epochs']}")
 
 
 def _timestamp():
@@ -424,14 +599,16 @@ def _run_job_evaluation(job, record, state, state_path):
         enabled = OmegaConf.select(OmegaConf.create(job["configuration"]), "runtime.auto_evaluate", default=False)
         result = run_automatic_evaluation(record["experiment_dir"], on_state=changed, enabled=enabled)
         if result.get("status") == "eval_failed":
-            print(f"训练已完成，自动推理评估失败，继续队列：{job['name']}；{result.get('error')}")
+            _queue_message(f"{job['name']} 自动推理评估失败，继续队列：{result.get('error')}")
+        elif result.get("status") == "disabled":
+            _queue_message(f"{job['name']} 未启用自动推理评估")
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as error:
         evaluation = record.setdefault("automatic_evaluation", {})
         evaluation.update(status="eval_failed", error=f"{type(error).__name__}: {error}")
         changed(evaluation)
-        print(f"训练已完成，自动推理评估失败：{job['name']}；{error}")
+        _queue_message(f"{job['name']} 自动推理评估失败：{error}")
     # 仅资源或指标失败可以继续；仍存活的进程必须阻止下一项占用同一 GPU 组。
     _check_previous_processes({"jobs": {job["name"]: record}})
 
@@ -463,7 +640,7 @@ def _initialize_state(path, jobs, gpu_ids):
 
 
 def _run_attempt(job, state, state_path, state_dir, devices, poll_interval):
-    """运行一个隔离尝试，确认进程树结束和完整训练完成后再返回。"""
+    """隔离执行并保留基础训练的终端能力，进程树退出后核验终轮及补读日志。"""
     record = state["jobs"][job["name"]]
     entry, configuration, target_epochs, mode, previous_experiment = _attempt_configuration(job, record, len(devices))
     job_folder = hashlib.sha256(job["name"].encode("utf-8")).hexdigest()[:16]
@@ -498,39 +675,51 @@ def _run_attempt(job, state, state_path, state_dir, devices, poll_interval):
     environment[MANAGED_ENV] = "1"
     environment["PYTHONIOENCODING"] = "utf-8"
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    environment["PYTHONUNBUFFERED"] = "1"
     entry_path = Path(entry)
     working_directory = PROJECT_ROOT if _legacy_entry(entry_path) else entry_path.parent
-    process, known = None, {}
+    process, known, output = None, {}, None
+    announced_experiment = previous_experiment
+    _queue_message(f"{'恢复训练' if mode == 'resume' else '新建训练'} | 日志：{attempt_dir / 'worker.log'}")
+    if announced_experiment:
+        _queue_message(f"实验目录：{announced_experiment}")
     try:
-        with (attempt_dir / "worker.log").open("w", encoding="utf-8", newline="\n") as log:
+        output = _WorkerOutput(attempt_dir / "worker.log")
+        try:
             process = subprocess.Popen(
-                [sys.executable, str(Path(__file__).with_name("training_queue_worker.py")), str(spec_path)],
-                cwd=working_directory, env=environment, stdout=log, stderr=subprocess.STDOUT,
+                [sys.executable, "-u", "-B", str(Path(__file__).with_name("training_queue_worker.py")), str(spec_path)],
+                cwd=working_directory, env=environment, stdout=output.destination, stderr=subprocess.STDOUT,
                 close_fds=True, start_new_session=os.name != "nt",
             )
-            try:
-                identity = _process_identity(psutil.Process(process.pid))
-                record.update(identity)
-                known[(identity["pid"], identity["create_time"])] = identity
-            except psutil.NoSuchProcess:
-                identity = {"pid": process.pid, "create_time": None}
-            while True:
-                record["processes"] = _collect_processes(identity, known)
-                reported = _event_directory(event_path)
-                if reported:
-                    record["experiment_dir"] = reported
-                state["updated_at"] = _timestamp()
-                _atomic_json(state_path, state)
-                return_code = process.poll()
-                if return_code is not None and return_code != 0 and record["processes"]:
-                    _terminate_processes(record["processes"])
-                    record["processes"] = []
-                if return_code is not None and _control_processes_only(record["processes"]):
-                    _terminate_processes(record["processes"])
-                    record["processes"] = []
-                if return_code is not None and not record["processes"]:
-                    break
-                time.sleep(poll_interval)
+        finally:
+            output.spawned()
+        try:
+            identity = _process_identity(psutil.Process(process.pid))
+            record.update(identity)
+            known[(identity["pid"], identity["create_time"])] = identity
+        except psutil.NoSuchProcess:
+            identity = {"pid": process.pid, "create_time": None}
+        while True:
+            record["processes"] = _collect_processes(identity, known)
+            reported = _event_directory(event_path)
+            if reported:
+                record["experiment_dir"] = reported
+                if reported != announced_experiment and (not output.terminal or not output.forwarded):
+                    _queue_message(f"实验目录：{reported}")
+                    announced_experiment = reported
+            output.relay()
+            state["updated_at"] = _timestamp()
+            _atomic_json(state_path, state)
+            return_code = process.poll()
+            if return_code is not None and return_code != 0 and record["processes"]:
+                _terminate_processes(record["processes"])
+                record["processes"] = []
+            if return_code is not None and _control_processes_only(record["processes"]):
+                _terminate_processes(record["processes"])
+                record["processes"] = []
+            if return_code is not None and not record["processes"]:
+                break
+            time.sleep(poll_interval)
         result = _read_json(result_path) if result_path.is_file() else {}
         if return_code != 0 or not result.get("ok"):
             raise RuntimeError(result.get("error") or f"训练进程退出码={return_code}，请查看 {attempt_dir / 'worker.log'}")
@@ -554,13 +743,19 @@ def _run_attempt(job, state, state_path, state_dir, devices, poll_interval):
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
     finally:
-        attempt["finished_at"] = _timestamp()
-        remaining = [details for details in known.values() if _same_process(details) is not None]
-        record["processes"] = remaining
-        if not remaining:
-            record.update(pid=None, create_time=None)
-        state["updated_at"] = _timestamp()
-        _atomic_json(state_path, state)
+        try:
+            if output is not None:
+                output.close()
+            if record.get("experiment_dir") and record["experiment_dir"] != announced_experiment:
+                _queue_message(f"实验目录：{record['experiment_dir']}")
+        finally:
+            attempt["finished_at"] = _timestamp()
+            remaining = [details for details in known.values() if _same_process(details) is not None]
+            record["processes"] = remaining
+            if not remaining:
+                record.update(pid=None, create_time=None)
+            state["updated_at"] = _timestamp()
+            _atomic_json(state_path, state)
     return record["status"] == "completed"
 
 
@@ -585,15 +780,17 @@ def run_training_queue(args):
         state = _initialize_state(state_path, prepared, args["gpu_ids"])
         state["dry_run"] = True
         state["visible_devices"] = devices
-        print(f"dry_run：GPU组={args['gpu_ids']}，子进程可见设备={devices}，任务数={len(prepared)}")
-        for job in prepared:
-            print(f"  {job['name']}: {job['entry']} | {job['config_path']}")
+        _queue_message(f"仅预览 | 任务数={len(prepared)} | GPU组={','.join(devices)}")
+        for index, job in enumerate(prepared, 1):
+            _queue_message(_job_summary(job, f"任务 {index}/{len(prepared)} · {job['name']}"))
+            _queue_message(f"入口：{job['entry']} | 配置：{job['config_path']}")
         return state
     state_dir.mkdir(parents=True, exist_ok=True)
     with _state_lock(state_dir):
         state = _initialize_state(state_path, prepared, args["gpu_ids"])
         state["status"] = "running"
         _atomic_json(state_path, state)
+        _queue_message(f"任务数={len(prepared)} | GPU组={','.join(devices)} | 状态目录：{state_dir}")
         old_term = None
         if threading.current_thread() is threading.main_thread():
             old_term = signal.getsignal(signal.SIGTERM)
@@ -602,40 +799,48 @@ def run_training_queue(args):
                 raise KeyboardInterrupt("队列收到终止信号")
             signal.signal(signal.SIGTERM, interrupted)
         try:
-            for job in prepared:
+            for index, job in enumerate(prepared, 1):
                 record = state["jobs"][job["name"]]
+                label = f"任务 {index}/{len(prepared)} · {job['name']}"
+                _queue_message(_job_summary(job, label))
                 if record["status"] != "completed":
                     try:
                         _recover_completed_job(job, record)
                     except Exception as error:
                         record.update(status="failed", last_error=f"{type(error).__name__}: {error}")
                         state["status"] = "failed"
+                        _queue_message(f"{label} 恢复检查失败，停止队列：{record['last_error']}")
                         break
                 if record["status"] == "completed":
-                    print(f"跳过已完成训练：{job['name']}")
+                    _queue_message(f"{label} 训练已完成，跳过训练")
                     succeeded = True
                 else:
-                    print(f"启动任务：{job['name']}，GPU组={args['gpu_ids']}")
                     record["phase"] = "training"
                     try:
                         succeeded = _run_attempt(job, state, state_path, state_dir, devices, interval)
                     except Exception as error:
                         record.update(status="failed", last_error=f"{type(error).__name__}: {error}")
                         succeeded = False
+                    if succeeded:
+                        _queue_message(f"{label} 训练完成")
                 if not succeeded:
                     state["status"] = "failed"
-                    print(f"任务失败，停止本队列：{job['name']}；{state['jobs'][job['name']]['last_error']}")
+                    _queue_message(f"{label} 训练失败，停止队列，后续任务未启动：{record['last_error']}")
                     break
                 _atomic_json(state_path, state)
                 try:
                     _run_job_evaluation(job, record, state, state_path)
                 except Exception as error:
                     state.update(status="failed", last_error=f"后处理进程未结束，队列停止：{error}")
+                    _queue_message(f"{label} 后处理未结束，停止队列：{error}")
                     break
+                _queue_message(f"{label} 已结束")
             else:
                 state["status"] = "completed"
+                _queue_message(f"全部 {len(prepared)} 项任务已结束")
         except (KeyboardInterrupt, SystemExit):
             state["status"] = "cancelled"
+            _queue_message("已中断队列，后续任务未启动")
             raise
         finally:
             if old_term is not None:

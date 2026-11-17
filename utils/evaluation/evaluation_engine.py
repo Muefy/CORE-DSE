@@ -1,4 +1,4 @@
-"""按测试集和输出分支原位评估原始波形，报告进度并保留原始预测。"""
+"""按测试集和独立输出目录原位评估波形，报告进度并保留原始预测。"""
 
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ import soundfile as sf
 from utils.evaluation.evaluation_output import METRIC_FIELDS
 from utils.inference.inference_config import read_json
 from utils.inference.inference_data import annotation_identity, file_sha256, json_sha256, read_sample
-from utils.inference.inference_output import read_predictions, write_csv
+from utils.inference.inference_output import output_directory, read_predictions, write_csv
 
 MAPPING_FIELDS = ("sample_id", "target_index", "prediction_index", "target_count", "target_path",
                   "prediction_path", "speaker_doa_deg", "matching")
@@ -50,7 +50,7 @@ def prepare_evaluation(config, datasets, definitions, identities, expected_root)
                 current["input_sha256"] = json_sha256({"task": definitions[output]["task"], "samples": current["samples"]})
             if state.get("input_identity", {}).get("input_sha256") != current["input_sha256"]:
                 raise ValueError(f"已有输出 {name}/{output} 的实际混合或模型查询已改变")
-            manifest = root / name / output / "outputs.csv"
+            manifest = root / name / output_directory(output) / "outputs.csv"
             if not manifest.is_file() or file_sha256(manifest) != state.get("manifest_sha256"):
                 raise ValueError(f"已有原始输出清单缺失或已改变：{manifest}")
             result[name][output] = read_predictions(manifest, samples)
@@ -123,7 +123,7 @@ def evaluate_sample(task, dataset, sample, rows, suite):
 def write_evaluation(dataset_dir, output_name, mapping, metrics):
     """由评估主进程发布配对、指标和失败诊断。"""
     directory = Path(dataset_dir)
-    folder = directory / output_name
+    folder = directory / output_directory(output_name)
     mapping_path, metrics_path = folder / "target_mapping.csv", folder / "metrics.csv"
     try:
         write_csv(mapping_path, mapping, MAPPING_FIELDS)

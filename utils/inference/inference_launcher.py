@@ -130,6 +130,42 @@ def _frozen_entry(experiment, kind="inference"):
     return entry, inference
 
 
+def _uses_output_suffix(directory, inference):
+    """从校验过的冻结源码识别测试集命名及输出目录规则。"""
+    relative = Path("utils/inference/inference_output.py")
+    codes = (directory / "codes").resolve()
+    path = (codes / relative).resolve()
+    checksum = inference.get("code_sha256", {}).get(relative.as_posix())
+    if not path.is_relative_to(codes) or not checksum:
+        raise ValueError("冻结推理输出模块不存在或未记录")
+    source = path.read_bytes()
+    if hashlib.sha256(source).hexdigest() != checksum:
+        raise ValueError("冻结推理输出模块的 SHA256 不一致")
+    syntax = ast.parse(source, filename=str(path))
+    # 自动数据集命名与输出后缀在同一版本引入。
+    return any(isinstance(node, ast.FunctionDef) and node.name == "output_directory" for node in syntax.body)
+
+
+def resolve_frozen_test_csv(options, experiment, inference, prediction_run=None):
+    """与冻结入口对齐测试集名称，并识别早期启动器生成的兼容目录。"""
+    legacy_layout = not _uses_output_suffix(experiment, inference)
+    resolve_auto_test_csv(options, experiment, preserve_test_name=legacy_layout)
+    if legacy_layout and prediction_run:
+        root = absolute_path(prediction_run, experiment)
+        datasets = options.get("datasets")
+        if (OmegaConf.is_list(datasets) and not (root / "test" / "run.json").is_file()
+                and any(OmegaConf.is_dict(dataset) and dataset.get("name") == "test" for dataset in datasets)):
+            candidate = OmegaConf.create(OmegaConf.to_container(options, resolve=False))
+            resolve_auto_test_csv(candidate, experiment)
+            # 仅已有清单的运行沿用当时新启动器预先解析的名称。
+            for dataset, resolved in zip(datasets, candidate["datasets"]):
+                if OmegaConf.is_dict(dataset) and dataset.get("name") == "test":
+                    name = resolved.get("name")
+                    if name and (root / name / "model" / "outputs.csv").is_file():
+                        dataset["name"] = name
+    return legacy_layout
+
+
 def _monitor_process(process, identity, known, event_file, result, on_started, on_event,
                      progress_file=None, display=None):
     """监控冻结入口的生命周期与独立显示流，异常时先清理子进程。"""
@@ -190,7 +226,7 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
             raise ValueError("自动原始输出复用只适用于 infer_evaluate 且 output_names=[model]")
         options["experiment_dir"] = str(experiment)
         if tool == "inference":
-            resolve_auto_test_csv(options, experiment)
+            resolve_frozen_test_csv(options, experiment, inference, options.get("prediction_run"))
             supply_legacy_metric_switches(options)
             if not inference.get("supports_reference_target_type"):
                 if options.get("target_type") is not None and options.get("mode") != "infer":

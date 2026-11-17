@@ -1,4 +1,4 @@
-"""原子发布不可重排的原始预测清单，严格校验输出槽位及实际 PCM16 音频。"""
+"""统一输出目录与测试集自适应编号，原子发布清单并校验槽位及 PCM16 音频。"""
 
 import csv
 import json
@@ -17,6 +17,20 @@ from utils.inference.inference_data import waveform_sha256
 PREDICTION_FIELDS = ("sample_id", "prediction_index", "prediction_count", "mixture_path",
                      "prediction_path", "sample_rate", "num_samples", "waveform_sha256",
                      "output_peak", "clipped_samples")
+
+
+def output_directory(output_name):
+    """将模型或探针的逻辑输出名映射为对应的落盘目录名。"""
+    return f"{output_name}_output"
+
+
+def audio_sample_stems(samples):
+    """按完整测试清单顺序编号，位数取样本总数的十进制位数。"""
+    width = len(str(len(samples)))
+    stems = {sample["sample_id"]: f"{index:0{width}d}" for index, sample in enumerate(samples, 1)}
+    if len(stems) != len(samples):
+        raise ValueError("音频编号要求测试样本 sample_id 唯一")
+    return stems
 
 
 def _replace(temporary, path):
@@ -143,8 +157,8 @@ def publish_output(staged, destination, rows, samples):
     return read_predictions(destination / "outputs.csv", samples)
 
 
-def inspect_output_states(root, dataset_names=None, output_names=None):
-    """只读当前测试集与输出状态及清单SHA，供自动恢复选择推理或纯评估。"""
+def inspect_output_states(root, dataset_names=None, output_names=None, *, legacy_layout=False):
+    """按冻结目录规则核对清单 SHA，供自动恢复选择推理或纯评估。"""
     import hashlib
 
     root = Path(root).expanduser().resolve()
@@ -157,7 +171,8 @@ def inspect_output_states(root, dataset_names=None, output_names=None):
         states[name] = {}
         for output in outputs:
             state = dict(info.get("outputs", {}).get(output, {}))
-            manifest = root / name / output / "outputs.csv"
+            directory = output if legacy_layout else output_directory(output)
+            manifest = root / name / directory / "outputs.csv"
             ready = state.get("inference_status") == "completed" and manifest.is_file()
             if ready:
                 ready = hashlib.sha256(manifest.read_bytes()).hexdigest() == state.get("manifest_sha256")

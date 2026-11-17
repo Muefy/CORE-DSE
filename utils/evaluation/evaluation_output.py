@@ -1,15 +1,57 @@
-"""保存逐目标评估记录，先在混合内平均目标，再按混合等权汇总。"""
+"""按混合等权汇总评估，统一指标顺序并保存完整摘要和模型总体指标。"""
 
 import math
 from collections import defaultdict
 from pathlib import Path
 
 from utils.data.data_contract import get_target_count
-from utils.inference.inference_output import write_csv
+from utils.inference.inference_output import output_directory, write_csv
 
 
 METRIC_FIELDS = ("sample_id", "target_index", "prediction_index", "metric", "value", "status", "reason")
 SUMMARY_FIELDS = ("dataset", "output_name", "target_count", "num_speakers", "metric", "mean", "total_mixtures", "successful_mixtures", "failed_mixtures", "not_applicable_mixtures", "valid_targets", "failed_targets", "not_applicable_targets")
+METRIC_ORDER = (
+    "PESQ", "ESTOI", "SDR", "SDRi", "SI-SDR", "SI-SDRi", "SAR", "SIR",
+    "DNSMOS_OVRL", "DNSMOS_SIG", "DNSMOS_BAK", "DNSMOS_P808_MOS",
+    "NISQA_MOS", "NISQA_NOISINESS", "NISQA_DISCONTINUITY", "NISQA_COLORATION", "NISQA_LOUDNESS",
+    "SRMR",
+)
+_METRIC_RANKS = {name.casefold(): index for index, name in enumerate(METRIC_ORDER)}
+_METRIC_RANKS.update({"wb-pesq": 0, "nb-pesq": 0})
+_DECIBEL_METRICS = {"SDR", "SDRi", "SI-SDR", "SI-SDRi", "SAR", "SIR"}
+
+
+def _ordered_summary_rows(rows):
+    """保留各统计分组的出现顺序，并在组内按指标顺序稳定排列。"""
+    groups = defaultdict(list)
+    for row in rows:
+        key = tuple(str(row[name]) for name in ("dataset", "output_name", "target_count", "num_speakers"))
+        groups[key].append(row)
+    result = []
+    for group in groups.values():
+        result.extend(sorted(group, key=lambda row: (
+            _METRIC_RANKS.get(str(row["metric"]).casefold(), len(METRIC_ORDER)),
+            str(row["metric"]).casefold(),
+        )))
+    return result
+
+
+def _format_metric_value(value, precision, scale=1.0):
+    """按指定精度显示有效指标，缺失及非有限结果明确标为 N/A。"""
+    if value is None or not math.isfinite(float(value)):
+        return "N/A"
+    return f"{float(value) * scale:.{precision}f}"
+
+
+def _overall_metric_label(metric):
+    """给总体指标补充百分比或分贝单位，未知指标沿用原名称。"""
+    if str(metric).upper() in {"PESQ", "WB-PESQ", "NB-PESQ"}:
+        return str(metric).upper(), 1.0
+    rank = _METRIC_RANKS.get(str(metric).casefold())
+    name = str(metric) if rank is None else METRIC_ORDER[rank]
+    if name == "ESTOI":
+        return "ESTOI(%)", 100.0
+    return (f"{name}(dB)" if name in _DECIBEL_METRICS else name), 1.0
 
 
 def _summarize_group(dataset_name, samples, rows, target_count="all", num_speakers="all"):
@@ -66,14 +108,19 @@ def summarize_metrics(dataset_name, samples, rows):
 
 
 def write_summary(run_dir, rows):
-    """同时保存可筛选 CSV 与可直接阅读的文本摘要。"""
+    """保存原精度 CSV、四位完整摘要和两位模型总体指标。"""
     directory = Path(run_dir)
+    rows = _ordered_summary_rows(rows)
     write_csv(directory / "summary.csv", rows, SUMMARY_FIELDS)
-    lines = []
+    lines, overall = [], []
     for row in rows:
-        value = "N/A" if row["mean"] is None else f"{row['mean']:.6f}"
-        lines.append(f"{row['dataset']} | output={row['output_name']} targets={row['target_count']} speakers={row['num_speakers']} | {row['metric']}: {value} | mixture ok={row['successful_mixtures']}/{row['total_mixtures']} failed={row['failed_mixtures']} not_applicable={row['not_applicable_mixtures']}")
+        value = _format_metric_value(row["mean"], 4)
+        lines.append(f"{row['dataset']} | output={row['output_name']} targets={row['target_count']} speakers={row['num_speakers']} | {row['metric']}: {value}")
+        if row["output_name"] == "model" and str(row["target_count"]) == "all" and str(row["num_speakers"]) == "all":
+            label, scale = _overall_metric_label(row["metric"])
+            overall.append(f"{label}: {_format_metric_value(row['mean'], 2, scale)}")
     (directory / "summary.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    (directory / "overall.txt").write_text("\n".join(overall) + ("\n" if overall else ""), encoding="utf-8")
 
 
 def rebuild_summary(dataset_dir, dataset_name, output_states):
@@ -85,7 +132,7 @@ def rebuild_summary(dataset_dir, dataset_name, output_states):
         if state.get("evaluation_status") != "completed":
             continue
         samples = state.get("evaluation_samples", [])
-        path = directory / name / "metrics.csv"
+        path = directory / output_directory(name) / "metrics.csv"
         if not path.is_file() or not samples:
             raise ValueError(f"已完成分支 {name} 缺少指标或样本声明")
         with path.open(encoding="utf-8-sig", newline="") as stream:

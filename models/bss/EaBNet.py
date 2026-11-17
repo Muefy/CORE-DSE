@@ -1,13 +1,23 @@
-"""实现多麦克风多说话人盲分离的 EaBNet。
+"""实现多麦克风多说话人盲分离的 EaBNet，并统计整体网络复杂度。
 
 嵌入模块与波束形成参考官方 EaBNet 实现
 基于本项目既有 EaBNet 主干，按以下固定上游版本核对：
 https://github.com/Andong-Li-speech/EaBNet/blob/719f764bbc5128df8cf5eaf59d91e7a2a577939d/EaBNet.py
 采用 U²-Net、S-TCN 与复系数跨麦求和，每个输出源使用独立的一组滤波系数。
+复杂度仅统计网络本体，不含 STFT、iSTFT 和末端复数波束形成的信号恢复。
 """
+
+import sys
+from pathlib import Path
 
 import torch
 from torch import nn
+
+CODE_ROOT = Path(__file__).resolve().parents[2]
+if str(CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(CODE_ROOT))
+
+from utils.bss_complexity import BSSComplexityProfiler
 
 
 class U2NetEncoder(nn.Module):
@@ -565,6 +575,10 @@ class EaBNetSeparator(nn.Module):
         return self._get_istft(estimated, samples)
 
 
+class EaBNetComplexityProfiler(BSSComplexityProfiler):
+    """统计 EaBNet 整体网络复杂度，LSTM 使用内建计数且不计末端复数信号恢复。"""
+
+
 if __name__ == "__main__":
     args = {
         "model": {
@@ -576,15 +590,21 @@ if __name__ == "__main__":
             "bf_type": "lstm",  # "lstm" 使用 R-BF，"cnn" 使用 C-BF。
         },
         "target_count": 2,  # 本次自检的已知说话人数。
-        "samples": 1027,  # 随机输入的采样点数，用于验证原长恢复。
+        "self_check_samples": 1027,  # 自检输入的采样点数，用于验证原长恢复。
+        "n_samples": 16000,  # 复杂度统计的输入采样点数，默认对应 1 秒语音。
+        "batch_size": 1,  # 自检与复杂度统计的批大小，MACs 按该值线性缩放。
     }
     torch.set_num_threads(1)
     torch.manual_seed(16)
     model = EaBNetSeparator(**args["model"]).eval()
-    mixture = torch.randn(1, model.n_channels, args["samples"])
+    mixture = torch.randn(args["batch_size"], model.n_channels, args["self_check_samples"])
     with torch.inference_mode():
         separated = model(mixture, target_count=args["target_count"])
-    expected_shape = (1, args["target_count"], args["samples"])
+    expected_shape = (args["batch_size"], args["target_count"], args["self_check_samples"])
     if separated.shape != expected_shape or not torch.isfinite(separated).all():
         raise RuntimeError("EaBNet 自检的输出形状或数值无效")
     print(f"EaBNet 分离输出形状 {tuple(separated.shape)}")
+    EaBNetComplexityProfiler(
+        model, n_samples=args["n_samples"], batch_size=args["batch_size"],
+        target_count=args["target_count"],
+    ).print_report()

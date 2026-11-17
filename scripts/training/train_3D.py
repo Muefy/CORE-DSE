@@ -1,4 +1,4 @@
-"""组装三维 DOA 目标提取的训练组件，支持单文件 YAML 配置及公共启动计时。"""
+"""组装逐层 SpatialNet 的三维 DOA 目标提取训练，支持单文件 YAML 配置及公共启动计时。"""
 
 import sys
 from pathlib import Path

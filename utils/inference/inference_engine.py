@@ -1,4 +1,4 @@
-"""隔离模型推理与指标评估，汇总各数据集进度并完整发布预测及评估结果。"""
+"""按完整测试集自适应编号发布各输出分支，隔离推理和评估并汇总运行进度。"""
 
 import inspect
 import copy
@@ -30,7 +30,7 @@ from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_out
 from utils.evaluation.evaluation_output import rebuild_summary
 from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
-from utils.inference.inference_output import publish_output, write_json
+from utils.inference.inference_output import audio_sample_stems, output_directory, publish_output, write_json
 from utils.inference.inference_progress import InferenceProgress
 from utils.runtime.processes import collect_processes, process_identity, terminate_processes
 
@@ -175,7 +175,8 @@ def _run_worker(entry, model_class, probe_class, expected_task, spec):
                 for name, prediction in outputs.items():
                     for index, waveform in enumerate(prediction):
                         suffix = "_enhanced.wav" if len(prediction) == 1 else f"_target_{index+1:02d}.wav"
-                        path = Path(spec["run_dir"]) / dataset["name"] / name / "audio" / (sample["sample_id"] + suffix)
+                        stem = spec["audio_stems"][dataset["name"]][sample["sample_id"]]
+                        path = Path(spec["run_dir"]) / dataset["name"] / output_directory(name) / "audio" / (stem + suffix)
                         path.parent.mkdir(parents=True, exist_ok=True)
                         temporary = path.with_name("." + path.name + ".tmp")
                         sf.write(temporary, waveform, sample["sample_rate"], subtype="PCM_16", format="WAV")
@@ -205,6 +206,7 @@ def _run_worker(entry, model_class, probe_class, expected_task, spec):
 def _run_workers(entry, model_class, probe_class, task, datasets, config, train, artifacts, devices, run, progress):
     """隔离 worker 并汇总实际完成数，失败时结束已启动进程。"""
     processes, known, counters = [], {}, []
+    audio_stems = {dataset["name"]: audio_sample_stems(samples) for dataset, samples in datasets}
     current = 0
     progress.start("infer", datasets[0][0], len(datasets[0][1]))
 
@@ -235,7 +237,7 @@ def _run_workers(entry, model_class, probe_class, task, datasets, config, train,
                 partitions = [(dataset, samples[rank::len(devices)]) for dataset, samples in datasets]
                 counters.append((counter, [len(samples) for _, samples in partitions]))
                 spec = {"run_dir": str(run), "rank": rank, "device": device["device"], "config": config,
-                        "train": train, "artifacts": artifacts, "datasets": partitions,
+                        "train": train, "artifacts": artifacts, "datasets": partitions, "audio_stems": audio_stems,
                         "ready_file": str(folder / f"ready_{rank}.json"), "start_file": str(folder / "start.json"),
                         "result_file": str(folder / f"result_{rank}.json"), "counter_file": str(counter)}
                 spec_path = folder / f"worker_{rank}.json"
@@ -406,10 +408,11 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                     previous[name] = {}
                     for output in config["output_names"]:
                         rows = [row for outcome in outcomes for row in outcome["records"][name][output]]
-                        indexed = publish_output(staging / name / output, run / name / output, rows, samples)
+                        output_folder = output_directory(output)
+                        indexed = publish_output(staging / name / output_folder, run / name / output_folder, rows, samples)
                         previous[name][output] = indexed
                         states[name]["outputs"][output].update(inference_status="completed",
-                            manifest_sha256=file_sha256(run / name / output / "outputs.csv"),
+                            manifest_sha256=file_sha256(run / name / output_folder / "outputs.csv"),
                             prediction_counts={sample_id: entries[0]["prediction_count"] for sample_id, entries in indexed.items()})
                 publish("prediction_complete")
         if config["mode"] == "infer":
