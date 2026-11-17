@@ -25,14 +25,14 @@ import torch
 from utils.inference.inference_config import absolute_path, load_inference_config, read_json, write_yaml
 from utils.inference.inference_data import (audio_identity, build_samples, file_sha256, input_identity,
                                              read_sample, waveform_sha256)
-from utils.inference.inference_launcher import (collect_processes, map_device_tokens, process_identity,
-                                                 terminate_processes)
+from utils.inference.inference_launcher import map_device_tokens
 from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_output, prepare_evaluation
 from utils.evaluation.evaluation_output import rebuild_summary
 from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
 from utils.inference.inference_output import publish_output, write_json
 from utils.inference.inference_progress import InferenceProgress
+from utils.runtime.processes import collect_processes, process_identity, terminate_processes
 
 
 def _seed_runtime(runtime, seed):

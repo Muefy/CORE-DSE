@@ -16,8 +16,8 @@ from utils.evaluation.evaluation_engine import evaluate_sample, metric_suite_opt
 from utils.evaluation.metric_suite import MetricSuite
 from utils.inference.inference_config import read_json
 from utils.inference.inference_data import annotation_identity
-from utils.inference.inference_launcher import collect_processes, process_identity, terminate_processes
 from utils.inference.inference_output import write_json
+from utils.runtime.processes import collect_processes, process_identity, terminate_processes
 
 
 WORKER_ENV = "CORE_DSE_EVALUATION_WORKER"
