@@ -1,4 +1,4 @@
-"""多通道 TF-GridNet V2 盲分离模型，支持指定输出语音路数。"""
+"""多通道 TF-GridNet V2 盲分离模型，支持可变输出路数和整体复杂度统计。"""
 
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2017 Johns Hopkins University (Shinji Watanabe)
@@ -8,10 +8,18 @@
 # 本文件将前向适配为本项目的多麦波形接口和可变输出路数。
 
 import math
+import sys
+from pathlib import Path
+
+CODE_ROOT = Path(__file__).resolve().parents[2]
+if str(CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(CODE_ROOT))
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+from utils.bss_complexity import BSSComplexityProfiler
 
 
 class LayerNormalization4DCF(nn.Module):
@@ -297,23 +305,69 @@ class TFGridNetV2Separator(nn.Module):
         return waveform * amplitude
 
 
+class TFGridNetV2ComplexityProfiler(BSSComplexityProfiler):
+    """补充 TF-GridNet V2 自定义归一化和注意力矩阵运算的统计。"""
+
+    @staticmethod
+    def _normalization_macs_hook(module, inputs, output):
+        """按 ptflops 仿射归一化口径统计独立的归一化层。"""
+        del output
+        module.__flops__ += int(2 * inputs[0].numel())
+
+    @staticmethod
+    def _all_head_normalization_macs(module, inputs, output):
+        """仅补充逐头归一化，子 PReLU 仍由 ptflops 独立统计。"""
+        del module, output
+        return int(2 * inputs[0].numel())
+
+    @staticmethod
+    def _attention_macs(module, inputs, output):
+        """补充两次注意力矩阵乘法、缩放及 softmax 的计算量。"""
+        del output
+        batch_size, channels, frames, frequencies = inputs[0].shape
+        qk_channels = module.attn_norm_Q.channels_per_head
+        matrix_macs = batch_size * frames * frames * frequencies * (
+            module.n_head * qk_channels + channels
+        )
+        scaling_and_softmax_macs = 2 * batch_size * module.n_head * frames * frames
+        return int(matrix_macs + scaling_and_softmax_macs)
+
+    def _custom_modules_hooks(self):
+        """仅为叶子归一化层注册 ptflops hook，保留子模块统计。"""
+        return {LayerNormalization4DCF: self._normalization_macs_hook}
+
+    def _additional_macs_hooks(self):
+        """补充含子模块的归一化与注意力，避免覆盖其子模块计数。"""
+        return {
+            AllHeadPReLULayerNormalization4DCF: self._all_head_normalization_macs,
+            GridNetV2Block: self._attention_macs,
+        }
+
+
 if __name__ == "__main__":
     args = {
         "n_channels": 6,  # 输入麦克风数量。
         "target_count": 2,  # 本次自检指定的分离路数。
-        "n_samples": 1024,  # 随机波形采样点数。
-        "n_layers": 1,  # 自检使用的小模型块数。
-        "emb_dim": 16,  # 自检使用的嵌入通道数。
-        "lstm_hidden_units": 16,  # 自检使用的双向 LSTM 单向隐藏维度。
+        "self_check_samples": 1024,  # 短波形自检的采样点数。
+        "n_samples": 16000,  # 整体统计的输入采样点数，默认对应 1 秒。
+        "batch_size": 1,  # 自检及整体 MACs 统计的批大小。
+        "n_layers": 6,  # 与主类默认一致的 GridNet 块数。
+        "emb_dim": 48,  # 与主类默认一致的嵌入通道数。
+        "lstm_hidden_units": 192,  # 与主类默认一致的 LSTM 单向隐藏维度。
     }
+    torch.set_num_threads(1)
     torch.manual_seed(16)
     model = TFGridNetV2Separator(
         n_channels=args["n_channels"], n_layers=args["n_layers"],
         emb_dim=args["emb_dim"], lstm_hidden_units=args["lstm_hidden_units"],
     ).eval()
-    mixture = torch.randn(1, args["n_channels"], args["n_samples"])
+    mixture = torch.randn(args["batch_size"], args["n_channels"], args["self_check_samples"])
     with torch.inference_mode():
         output = model(mixture, target_count=args["target_count"])
-    if output.shape != (1, args["target_count"], args["n_samples"]) or not torch.isfinite(output).all():
+    if output.shape != (args["batch_size"], args["target_count"], args["self_check_samples"]) or not torch.isfinite(output).all():
         raise RuntimeError("TF-GridNet V2 波形自检失败")
     print(f"TF-GridNet V2 波形输出：{tuple(output.shape)}")
+    TFGridNetV2ComplexityProfiler(
+        model, n_samples=args["n_samples"], batch_size=args["batch_size"],
+        target_count=args["target_count"],
+    ).print_report()

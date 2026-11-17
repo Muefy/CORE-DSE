@@ -67,6 +67,10 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 在 [models/bss/](models/bss/) 可直接运行 FT-JNF、EaBNet、SpatialNet 和 TF-GridNet V2 自检。四个模型接收多麦混合波形和已知人数 `target_count`，返回对应的 1～5 路波形。
 
+四个脚本在 CPU 自检后打印整体乘加运算量（MACs，单位 G，即十亿次）和模型总参数量（Params，单位 M，即百万个）。默认统计 16 kHz 的 1 秒波形、批量大小 1、`target_count=2`，统计参数在各脚本的 `args` 中调整；复杂度统计使用 `ptflops`，已验证版本为 `0.7.5`。`max_sources` 决定固定输出头容量，网络仍计算全部槽位，`target_count` 仅裁剪并恢复所需路数，不会减小参数量。
+
+MACs 统计网络本体，包括卷积、全连接、循环层、支持的模块激活与归一化，以及补计的注意力矩阵乘法和分组全频线性映射；不计 STFT/iSTFT、复数掩码反解、逐点复乘与缩放，以及 EaBNet 末端复数波束形成的信号恢复运算。四个模型仅打印整体统计，不拆分模块。
+
 训练会在启动 GPU worker 前统一校验训练、验证 CSV 及全部候选音频路径，并在本机临时目录准备索引。各 GPU 进程和 Probe 两阶段复用本次结果，无须新增配置；每次重新启动任务都会重新校验。启动终端仅提示数据准备完成、模型与并行设置就绪及首批训练数据就绪，Probe 按底座和探针阶段分别提示，不显示索引实时进度。任务执行期间应保持 CSV、WAV 和符号链接不变。完整协调进度与耗时见实验的 `logs/startup.log`，各进程初始化及首批等待见 `logs/startup/rank_<rank>.log`。这些临时索引不进入检查点身份，也不会用于后续自动推理。
 
 新建实验的 TensorBoard 按 `01_Loss` 总损失、`02_Quality` 总体效果、`03_Probe` 各头误差、`04_Optimization` 优化状态、`05_Breakdown` 细分效果、`06_Timing` 耗时排序。分类内依次显示验证与训练损失、SI-SDR 与 PESQ、`ce` 与 `layer_1`～`layer_6` 的验证及训练 MSE、学习率与梯度范数、按说话人数和目标数量递增排列的细分 loss/SI-SDR/PESQ，以及整轮/训练/验证耗时；未知人数分组放最后。Probe 第二阶段的总损失标签使用 `valid_mse_total`、`train_mse_total`。只展示实际存在且有限的白名单指标，不绘制样本数、目标查询数、有效 PESQ 数、丢弃数、累计更新次数和其他未知字段；完整数据仍保留在 CSV 与检查点中。新分类沿用每轮一次的写入频率，不改变 run 或 epoch 横轴，不新增配置参数；布局版本随新实验快照保存，旧实验续训及完成态日志修复继续沿用原标签，不迁移历史 events。
