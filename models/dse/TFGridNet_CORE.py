@@ -1,4 +1,4 @@
-"""实现双分支粗提取与 TF-GridNet 精细增强的 CORE-DSE 模型。"""
+"""实现球谐条件双分支粗提取与 TF-GridNet 精细增强的标准 CORE-DSE 模型。"""
 
 import copy
 import math
@@ -1409,13 +1409,21 @@ class TFGridNet(nn.Module):
 
 
 class CORE(nn.Module):
-    """组装可选 CE 分支与 TF-GridNet 精细增强器 FE 的 CORE。
+    """使用频谱和 IPD 双分支、球谐方向条件和 TF-GridNet 主干完成目标提取。
+
+    参数:
+        stft_length, stft_shift, sample_rate, n_channels: 频谱分析和输入配置。
+        spectral_num_blocks, ipd_num_blocks: 两个 CE 分支的正整数层数。
+        spectral_ce_hidden_dim, ipd_ce_hidden_dim: 两个 CE 分支的通道数。
+        spherical_order, num_heads: 球谐阶数和 TF-GCA 注意力头数。
+        ffn_multiplier, conv_groups, temporal_kernel_size, frequency_kernel_size:
+            CE 中 LGM 的扩张倍数、分组数和卷积核宽度。
+        dropout: CE 的丢弃概率。
+        tfgridnet_*: TF-GridNet 主干的层数、BLSTM、注意力和嵌入配置。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
-        target_dirs: 单位为度；球谐编码支持 [B] 方位角或 [B, 2] 方位角与
-            俯仰角，其他编码仅支持 [B] 水平面方位角。启用任一 CE 或同时
-            旁路频谱/IPD分支时必须提供；仅使用单个旁路分支时可为 None。
+        target_dirs: [B] 方位角或 [B, 2] 方位角与俯仰角，单位为度。
 
     输出:
         [B, samples] 参考通道上的增强波形。
@@ -1427,25 +1435,17 @@ class CORE(nn.Module):
         stft_shift: int = 256,
         sample_rate: int = 16000,
         n_channels: int = 6,
-        use_spectral_branch: bool = True,
         spectral_num_blocks: int = 1,
         spectral_ce_hidden_dim: int = 64,
-        use_ipd_branch: bool = True,
         ipd_num_blocks: int = 1,
         ipd_ce_hidden_dim: int = 64,
-        encoding_type: str = "spherical_harmonic",
-        one_hot_num_classes: int = 360,
-        fourier_order: int = 16,
         spherical_order: int = 5,
-        tf_gca_mode: str = "swapped_explicit",
         num_heads: int = 4,
         ffn_multiplier: int = 1,
-        conv_mode: str = "T-GConv",
         conv_groups: int | None = 16,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         dropout: float = 0.0,
-        fe_projection_dim: int | None = None,
         tfgridnet_n_layers: int = 2,
         tfgridnet_lstm_hidden_units: int = 128,
         tfgridnet_attn_n_head: int = 4,
@@ -1453,39 +1453,8 @@ class CORE(nn.Module):
         tfgridnet_emb_dim: int = 64,
         tfgridnet_emb_ks: int = 2,
         tfgridnet_emb_hs: int = 1,
-        tfgridnet_activation: str = "prelu",
     ):
-        """初始化可配置的 CORE-DSE。
-
-        参数:
-            stft_length: STFT 窗长和 FFT 点数。
-            stft_shift: STFT 帧移。
-            sample_rate: 输入波形采样率，用于复指数 DOA 编码。
-            n_channels: 输入麦克风通道数。
-            use_spectral_branch: 是否启用频谱分支。
-            spectral_num_blocks: 频谱分支的 条件融合块 数量；为 0 时输出
-                原始特征。
-            spectral_ce_hidden_dim: 频谱 CE 分支的特征通道数。
-            use_ipd_branch: 是否启用 IPD 分支。
-            ipd_num_blocks: IPD 分支的 条件融合块 数量；为 0 时输出原始特征。
-            ipd_ce_hidden_dim: IPD CE 分支的特征通道数。
-            encoding_type: DOA 条件编码类型，可选 one_hot、complex_exp、
-                fourier、spherical_harmonic。
-            one_hot_num_classes: one-hot 编码的方向类别数。
-            fourier_order: Fourier 编码采用的最高展开阶数。
-            spherical_order: 球谐编码阶数。
-            tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
-                standard_explicit、swapped_explicit、swapped_folded。
-            num_heads: 每个条件融合块中 TF-GCA 的注意力头数。
-            ffn_multiplier: LGM 的内部通道扩张倍数。
-            conv_mode: 两个分支共享的 LGM 卷积模式。
-            conv_groups: 分组卷积组数；为 None 时采用深度卷积。
-            temporal_kernel_size: 时间轴卷积核大小。
-            frequency_kernel_size: 频率轴卷积核大小。
-            dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
-            fe_projection_dim: 主干输入投影维度；为 None 时不使用投影。
-            tfgridnet_*：TF-GridNet 主干的层数、BLSTM、注意力和嵌入配置。
-        """
+        """构造两个 CE 分支及固定复频谱映射主干。"""
         super().__init__()
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
@@ -1495,53 +1464,15 @@ class CORE(nn.Module):
             raise ValueError(f"n_channels 必须至少为 2，当前为 {n_channels}")
         if sample_rate <= 0:
             raise ValueError(f"sample_rate 必须为正数，当前为 {sample_rate}")
-        if encoding_type not in CONDITION_ENCODING_TYPES:
-            raise ValueError(
-                f"encoding_type 必须是 {CONDITION_ENCODING_TYPES} 之一，"
-                f"当前为 {encoding_type!r}"
-            )
-        if tf_gca_mode not in TF_GCA_MODES:
-            raise ValueError(
-                f"tf_gca_mode 必须是 {TF_GCA_MODES} 之一，" f"当前为 {tf_gca_mode!r}"
-            )
-        hidden_dims = {
+        ce_sizes = {
             "spectral_ce_hidden_dim": spectral_ce_hidden_dim,
             "ipd_ce_hidden_dim": ipd_ce_hidden_dim,
-        }
-        for name, hidden_dim in hidden_dims.items():
-            if (
-                not isinstance(hidden_dim, int)
-                or isinstance(hidden_dim, bool)
-                or hidden_dim <= 0
-            ):
-                raise ValueError(f"{name} 必须为正整数，当前为 {hidden_dim}")
-        branch_block_counts = {
             "spectral_num_blocks": spectral_num_blocks,
             "ipd_num_blocks": ipd_num_blocks,
         }
-        for name, block_count in branch_block_counts.items():
-            if (
-                not isinstance(block_count, int)
-                or isinstance(block_count, bool)
-                or block_count < 0
-            ):
-                raise ValueError(f"{name} 必须为非负整数，当前为 {block_count}")
-        if not isinstance(use_spectral_branch, bool):
-            raise TypeError("use_spectral_branch 必须是 bool")
-        if not isinstance(use_ipd_branch, bool):
-            raise TypeError("use_ipd_branch 必须是 bool")
-        if not use_spectral_branch and not use_ipd_branch:
-            raise ValueError("频谱分支和 IPD 分支不能同时关闭")
-        if fe_projection_dim is not None:
-            if (
-                not isinstance(fe_projection_dim, int)
-                or isinstance(fe_projection_dim, bool)
-                or fe_projection_dim <= 0
-            ):
-                raise ValueError(
-                    "fe_projection_dim 必须为正整数或 None，"
-                    f"当前为 {fe_projection_dim}"
-                )
+        for name, size in ce_sizes.items():
+            if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+                raise ValueError(f"{name} 必须为正整数，当前为 {size}")
 
         self.stft_length = stft_length
         self.stft_shift = stft_shift
@@ -1551,18 +1482,9 @@ class CORE(nn.Module):
         self.ipd_ce_hidden_dim = ipd_ce_hidden_dim
         self.spectral_num_blocks = spectral_num_blocks
         self.ipd_num_blocks = ipd_num_blocks
-        self.use_spectral_branch = use_spectral_branch
-        self.use_ipd_branch = use_ipd_branch
-        self.concat_direct_doa_feature = (
-            use_spectral_branch
-            and spectral_num_blocks == 0
-            and use_ipd_branch
-            and ipd_num_blocks == 0
-        )
-        self.fe_projection_dim = fe_projection_dim
-        self.encoding_type = encoding_type
-        self.tf_gca_mode = tf_gca_mode
-        self.conv_mode = conv_mode
+        self.encoding_type = "spherical_harmonic"
+        self.tf_gca_mode = "swapped_explicit"
+        self.conv_mode = "T-GConv"
 
         self.register_buffer(
             "window",
@@ -1582,88 +1504,40 @@ class CORE(nn.Module):
         )
 
         input_feature_dim = 2 * n_channels
-        self.condition_encoder = None
-        self.condition_dim = 0
-        uses_ce = (use_spectral_branch and spectral_num_blocks > 0) or (
-            use_ipd_branch and ipd_num_blocks > 0
+        self.condition_encoder = ConditionEncoder(
+            encoding_type=self.encoding_type,
+            spherical_order=spherical_order,
         )
-        if uses_ce or self.concat_direct_doa_feature:
-            self.condition_encoder = ConditionEncoder(
-                encoding_type=encoding_type,
-                one_hot_num_classes=one_hot_num_classes,
-                fourier_order=fourier_order,
-                spherical_order=spherical_order,
-                stft_length=stft_length,
-                sample_rate=sample_rate,
-            )
-            self.condition_dim = self.condition_encoder.output_dim
-
+        self.condition_dim = self.condition_encoder.output_dim
         shared_stack_kwargs = {
             "condition_dim": self.condition_dim,
-            "tf_gca_mode": tf_gca_mode,
+            "tf_gca_mode": self.tf_gca_mode,
             "num_heads": num_heads,
             "ffn_multiplier": ffn_multiplier,
             "temporal_kernel_size": temporal_kernel_size,
             "frequency_kernel_size": frequency_kernel_size,
-            "conv_mode": conv_mode,
+            "conv_mode": self.conv_mode,
             "conv_groups": conv_groups,
             "dropout": dropout,
         }
-
-        # CE 消融时不创建无效投影和分支参数，原始特征直接参与拼接。
-        self.spectral_feature_projection = None
-        self.spectral_ce_branch = None
-        if use_spectral_branch and spectral_num_blocks > 0:
-            self.spectral_feature_projection = nn.Conv2d(
-                input_feature_dim,
-                spectral_ce_hidden_dim,
-                kernel_size=1,
-            )
-            self.spectral_ce_branch = CoarseExtractorBranch(
-                hidden_dim=spectral_ce_hidden_dim,
-                num_blocks=spectral_num_blocks,
-                **shared_stack_kwargs,
-            )
-
-        self.spatial_feature_projection = None
-        self.spatial_ce_branch = None
-        if use_ipd_branch and ipd_num_blocks > 0:
-            self.spatial_feature_projection = nn.Conv2d(
-                input_feature_dim,
-                ipd_ce_hidden_dim,
-                kernel_size=1,
-            )
-            self.spatial_ce_branch = CoarseExtractorBranch(
-                hidden_dim=ipd_ce_hidden_dim,
-                num_blocks=ipd_num_blocks,
-                **shared_stack_kwargs,
-            )
-
-        self.ce_output_dim = 0
-        if use_spectral_branch:
-            self.ce_output_dim += (
-                spectral_ce_hidden_dim
-                if spectral_num_blocks > 0
-                else input_feature_dim
-            )
-        if use_ipd_branch:
-            self.ce_output_dim += (
-                ipd_ce_hidden_dim if ipd_num_blocks > 0 else input_feature_dim
-            )
-        if self.concat_direct_doa_feature:
-            self.ce_output_dim += self.condition_dim
-        self.fe_input_dim = (
-            fe_projection_dim
-            if fe_projection_dim is not None
-            else self.ce_output_dim
+        self.spectral_feature_projection = nn.Conv2d(
+            input_feature_dim, spectral_ce_hidden_dim, kernel_size=1,
         )
-        self.fe_input_projection = None
-        if fe_projection_dim is not None:
-            self.fe_input_projection = nn.Conv2d(
-                self.ce_output_dim,
-                fe_projection_dim,
-                kernel_size=1,
-            )
+        self.spectral_ce_branch = CoarseExtractorBranch(
+            hidden_dim=spectral_ce_hidden_dim,
+            num_blocks=spectral_num_blocks,
+            **shared_stack_kwargs,
+        )
+        self.spatial_feature_projection = nn.Conv2d(
+            input_feature_dim, ipd_ce_hidden_dim, kernel_size=1,
+        )
+        self.spatial_ce_branch = CoarseExtractorBranch(
+            hidden_dim=ipd_ce_hidden_dim,
+            num_blocks=ipd_num_blocks,
+            **shared_stack_kwargs,
+        )
+        self.ce_output_dim = spectral_ce_hidden_dim + ipd_ce_hidden_dim
+        self.fe_input_dim = self.ce_output_dim
         self.tf_gridnet = TFGridNet(
             input_dim=self.fe_input_dim,
             n_layers=tfgridnet_n_layers,
@@ -1673,7 +1547,7 @@ class CORE(nn.Module):
             emb_dim=tfgridnet_emb_dim,
             emb_ks=tfgridnet_emb_ks,
             emb_hs=tfgridnet_emb_hs,
-            activation=tfgridnet_activation,
+            activation="prelu",
         )
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
@@ -1730,88 +1604,47 @@ class CORE(nn.Module):
     def _extract_ce_feature_from_stft(
         self,
         noisy_stft: torch.Tensor,
-        target_dirs: torch.Tensor | None,
+        target_dirs: torch.Tensor,
     ) -> torch.Tensor:
-        """生成分支特征，并在双分支旁路时直接拼接 DOA 编码。"""
-        condition_feature = None
-        uses_ce = (self.use_spectral_branch and self.spectral_num_blocks > 0) or (
-            self.use_ipd_branch and self.ipd_num_blocks > 0
+        """用同一球谐编码调制频谱与 IPD 特征，再按通道拼接。"""
+        if target_dirs is None:
+            raise ValueError("TF-GridNet CORE 必须提供 target_dirs")
+        condition_feature = self.condition_encoder(target_dirs).to(
+            device=noisy_stft.device,
+            dtype=noisy_stft.real.dtype,
         )
-        if uses_ce or self.concat_direct_doa_feature:
-            if target_dirs is None:
-                raise ValueError(
-                    "启用 CE 或同时旁路频谱/IPD分支时必须提供 target_dirs"
-                )
-            condition_feature = self.condition_encoder(target_dirs).to(
-                device=noisy_stft.device,
-                dtype=noisy_stft.real.dtype,
-            )
-
-        branch_outputs = []
-        if self.use_spectral_branch:
-            spectral_feature = torch.cat(
-                (noisy_stft.real, noisy_stft.imag),
-                dim=1,
-            )
-            if self.spectral_num_blocks > 0:
-                spectral_feature = self.spectral_feature_projection(spectral_feature)
-                spectral_feature = self.spectral_ce_branch(
-                    spectral_feature,
-                    condition_feature,
-                )
-            branch_outputs.append(spectral_feature)
-
-        if self.use_ipd_branch:
-            spatial_feature = self._build_ipd_features(noisy_stft)
-            if self.ipd_num_blocks > 0:
-                spatial_feature = self.spatial_feature_projection(spatial_feature)
-                spatial_feature = self.spatial_ce_branch(
-                    spatial_feature,
-                    condition_feature,
-                )
-            branch_outputs.append(spatial_feature)
-
-        if self.concat_direct_doa_feature:
-            n_freq, n_times = noisy_stft.shape[-2:]
-            doa_feature = condition_feature[:, :, None, None].expand(
-                -1,
-                -1,
-                n_freq,
-                n_times,
-            )
-            branch_outputs.append(doa_feature)
-
-        return torch.cat(branch_outputs, dim=1)
+        spectral_feature = torch.cat((noisy_stft.real, noisy_stft.imag), dim=1)
+        spectral_feature = self.spectral_ce_branch(
+            self.spectral_feature_projection(spectral_feature), condition_feature,
+        )
+        spatial_feature = self.spatial_ce_branch(
+            self.spatial_feature_projection(self._build_ipd_features(noisy_stft)),
+            condition_feature,
+        )
+        return torch.cat((spectral_feature, spatial_feature), dim=1)
 
     def forward(
         self,
         noisy_td: torch.Tensor,
-        target_dirs: torch.Tensor | None = None,
+        target_dirs: torch.Tensor,
     ) -> torch.Tensor:
-        """执行可选分支融合、复频谱映射和参考通道波形重建。"""
+        """执行条件融合、复频谱映射和参考通道波形重建。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
         fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
-        if self.fe_input_projection is not None:
-            fused_feature = self.fe_input_projection(fused_feature)
         estimated_stft = self.tf_gridnet(fused_feature)
         return self._get_istft(estimated_stft, original_length)
 
     def extra_repr(self) -> str:
-        """返回可选 CE 分支与 TF-GridNet 精细增强器的主要配置。"""
+        """返回标准 CE 与 TF-GridNet 精细增强器的主要配置。"""
         return (
             f"n_channels={self.n_channels}, "
             f"spectral_ce_hidden_dim={self.spectral_ce_hidden_dim}, "
             f"ipd_ce_hidden_dim={self.ipd_ce_hidden_dim}, "
             f"spectral_num_blocks={self.spectral_num_blocks}, "
             f"ipd_num_blocks={self.ipd_num_blocks}, conv_mode={self.conv_mode!r}, "
-            f"use_spectral_branch={self.use_spectral_branch}, "
-            f"use_ipd_branch={self.use_ipd_branch}, "
-            f"concat_direct_doa_feature={self.concat_direct_doa_feature}, "
             f"encoding_type={self.encoding_type!r}, "
-            f"tf_gca_mode={self.tf_gca_mode!r}, "
-            f"ce_output_dim={self.ce_output_dim}, "
-            f"fe_input_dim={self.fe_input_dim}"
+            f"tf_gca_mode={self.tf_gca_mode!r}, ce_output_dim={self.ce_output_dim}"
         )
 
 
@@ -1886,7 +1719,7 @@ class COREComplexityProfiler:
         batch_size: 统计所对应的 batch 大小；MACs 随其线性缩放。
 
     统计边界:
-        Frontend 包含已启用的分支输入投影、CoarseExtractorBranch 和可选主干输入投影，
+        Frontend 包含两个分支的输入投影和 CoarseExtractorBranch，
         不包含 STFT、IPD、ConditionEncoder 或 ISTFT；Total 为
         Frontend 与 Backbone 之和。TF-GCA 的投影、门控、权重折叠和 BMM
         按所选模式由自定义 ptflops Hook 统一统计。
@@ -2008,7 +1841,7 @@ class COREComplexityProfiler:
         )
 
     def profile(self) -> dict[str, float | int]:
-        """统计分支投影、CE、主干输入投影和 Backbone。"""
+        """统计分支投影、CE 和 TF-GridNet 主干。"""
         input_projection_macs = 0
         input_projection_params = 0
         projections = (
@@ -2016,8 +1849,6 @@ class COREComplexityProfiler:
             self.model.spatial_feature_projection,
         )
         for projection in projections:
-            if projection is None:
-                continue
             macs, params = self._profile_module(
                 projection,
                 (projection.in_channels, self.n_freq, self.n_times),
@@ -2034,8 +1865,6 @@ class COREComplexityProfiler:
             self.model.spatial_ce_branch,
         )
         for ce_branch in ce_branches:
-            if ce_branch is None:
-                continue
             for block in ce_branch.blocks:
                 macs, params = self._profile_tf_gca(block.tf_gca)
                 tf_gca_macs += macs
@@ -2051,25 +1880,8 @@ class COREComplexityProfiler:
 
         fe_projection_macs = 0
         fe_projection_params = 0
-        if self.model.fe_input_projection is not None:
-            projection = self.model.fe_input_projection
-            fe_projection_macs, fe_projection_params = self._profile_module(
-                projection,
-                (projection.in_channels, self.n_freq, self.n_times),
-            )
-
-        ce_macs = (
-            input_projection_macs
-            + tf_gca_macs
-            + lgm_macs
-            + fe_projection_macs
-        )
-        ce_params = (
-            input_projection_params
-            + tf_gca_params
-            + lgm_params
-            + fe_projection_params
-        )
+        ce_macs = input_projection_macs + tf_gca_macs + lgm_macs
+        ce_params = input_projection_params + tf_gca_params + lgm_params
         fe_macs, fe_params = self._profile_module(
             self.model.tf_gridnet,
             (self.model.fe_input_dim, self.n_freq, self.n_times),

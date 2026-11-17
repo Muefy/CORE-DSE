@@ -1,4 +1,4 @@
-"""SC-Fusion-JNF v1：可切换空间特征和 BandSplit 消融的增强模型。
+"""SC-Fusion-JNF 消融模型，支持切换空间特征、BandSplit 和主干输入投影。
 
 本脚本在 SoundCompass 风格单主特征前端上提供 SPIN、环形相邻麦克风
 IPD 和无空间特征三种模式，并支持移除 31 个重叠频带的消融配置。
@@ -587,8 +587,8 @@ class SCFusionJNF(nn.Module):
         n_lstm_hidden2: int = 128,
         dropout: float = 0.0,
         fe_projection_dim: int | None = 128,
-        spatial_feature_mode: str = "none",
-        use_band_split: bool = False,
+        spatial_feature_mode: str = "spin",
+        use_band_split: bool = True,
     ):
         """初始化空间特征、方向融合与 JNF 增强网络。"""
         super().__init__()

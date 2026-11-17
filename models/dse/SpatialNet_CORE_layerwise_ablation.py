@@ -1,9 +1,6 @@
-# SpatialNet-CORE v5 large：内置完整前端与大规模 SpatialNet 主干的独立端到端模型。
-"""SpatialNet-CORE v5 large：暴露 SpatialNet 主干参数，保留 v4 的轻量 LGM。
+"""SpatialNet-CORE 逐层消融模型，支持粗提取器消融及主干方向注入深度对照。
 
-前端与各 SpatialNetLayer 的独立 ConditionFusionBlock 共享 LGM 配置。
-主干默认使用历史 large 配置：10 层、192 维隐藏特征、384 维 FFN、16 维全频压缩。
-SpatialNet 配置由主类的 spatialnet_* 参数设置，前端默认配置沿用 v4。
+保留轻量 LGM 配置和可调主干，默认使用六层标准尺寸。
 """
 
 import copy
@@ -378,7 +375,7 @@ class FiLM(nn.Module):
         condition_dim: int,
         dropout: float = 0.0,
     ):
-        """初始化条件特征的缩放与偏移投影。"""
+        """初始化由方向条件生成的缩放与偏移投影。"""
         super().__init__()
         if hidden_dim <= 0 or condition_dim <= 0:
             raise ValueError("hidden_dim 和 condition_dim 必须为正数")
@@ -451,7 +448,7 @@ class TFGCA(nn.Module):
         norm_eps: float = 1.0e-5,
         bias: bool = True,
     ):
-        """初始化逐时频条件门控的多头投影。"""
+        """初始化逐时频方向门控所需的注意力投影。"""
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
@@ -856,7 +853,7 @@ class LGM(nn.Module):
         norm_eps: float = 1.0e-5,
         bias: bool = True,
     ):
-        """初始化可配置的分组投影、局部卷积和门控前馈层。"""
+        """初始化局部卷积、门控投影和残差连接。"""
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
@@ -1207,7 +1204,7 @@ class ConditionFusionBlock(nn.Module):
         low_rank_dim: int | None = 16,
         dropout: float = 0.0,
     ):
-        """初始化条件融合与 LGM 组成的独立处理块。"""
+        """初始化由条件融合和局部门控组成的时频处理块。"""
         super().__init__()
         if condition_fusion_type not in CONDITION_FUSION_TYPES:
             raise ValueError(
@@ -1321,7 +1318,7 @@ class CoarseExtractorBranch(nn.Module):
         low_rank_dim: int | None = 16,
         dropout: float = 0.0,
     ):
-        """顺序堆叠指定数量的独立 条件融合块。"""
+        """初始化按顺序处理粗提取特征的条件融合块。"""
         super().__init__()
         if not isinstance(num_blocks, int) or isinstance(num_blocks, bool):
             raise ValueError(f"num_blocks 必须为正整数，当前为 {num_blocks}")
@@ -1397,7 +1394,7 @@ class LinearGroup(nn.Module):
     def __init__(
         self, in_features: int, out_features: int, num_groups: int, bias: bool = True
     ) -> None:
-        """初始化各分组独立的全连接映射。"""
+        """初始化每组独立的全频带线性映射。"""
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -1436,7 +1433,7 @@ class LayerNorm(nn.LayerNorm):
     """兼容通道前置或通道后置布局的 LayerNorm。"""
 
     def __init__(self, seq_last: bool, **kwargs) -> None:
-        """配置兼容时序布局的层归一化。"""
+        """初始化指定输入布局的层归一化。"""
         super().__init__(**kwargs)
         self.seq_last = seq_last
 
@@ -1454,7 +1451,7 @@ class GroupNorm(nn.GroupNorm):
     """兼容两种序列布局的 GroupNorm。"""
 
     def __init__(self, seq_last: bool, **kwargs) -> None:
-        """配置兼容时序布局的分组归一化。"""
+        """初始化指定输入布局的分组归一化。"""
         super().__init__(**kwargs)
         self.seq_last = seq_last
 
@@ -1490,7 +1487,7 @@ class SpatialNetLayer(nn.Module):
         full: nn.Module = None,
         condition_fusion_block: nn.Module | None = None,
     ) -> None:
-        """初始化条件注入、跨频处理及时间注意力和卷积层。"""
+        """初始化跨频带和窄带时序模块。"""
         super().__init__()
         self.condition_fusion_block = condition_fusion_block
         f_conv_groups = conv_groups[0]
@@ -1674,9 +1671,22 @@ class SpatialNetLayer(nn.Module):
 # SpatialNet 复频谱映射主干
 # ============================================================
 
+def _resolve_doa_injection_depth(depth: int | None, num_layers: int, mode: str) -> int:
+    """校验方向注入深度与后续层处理方式。"""
+    if not isinstance(num_layers, int) or isinstance(num_layers, bool) or num_layers <= 0:
+        raise ValueError("主干层数必须为正整数")
+    if depth is None:
+        depth = num_layers
+    if not isinstance(depth, int) or isinstance(depth, bool) or not 0 <= depth <= num_layers:
+        raise ValueError("doa_injection_depth 必须为 [0, num_layers] 内的整数或 None")
+    if mode not in ("zero_condition", "remove"):
+        raise ValueError("layer_condition_fusion_mode 必须为 zero_condition 或 remove")
+    return depth
+
+
 class SpatialNet(nn.Module):
     """
-    SpatialNet large 复频谱映射主干。
+    SpatialNet frequency-domain FE.
 
     Dual-path architecture: cross-band (frequency-axis conv + full-band linear)
     and narrow-band (time-axis MHSA + T-ConvFFN) blocks stacked repeatedly.
@@ -1705,16 +1715,18 @@ class SpatialNet(nn.Module):
         fusion_bypass_ratio: 局部卷积旁路的隐藏通道比例。
         fusion_use_low_rank_fusion: 是否启用低秩跨组残差融合。
         fusion_low_rank_dim: 低秩融合的中间通道数。
+        doa_injection_depth: 使用目标方向的前缀层数，None 表示全部层。
+        layer_condition_fusion_mode: 前缀之后以零条件保留或直接移除融合块。
     """
 
     def __init__(
         self,
         input_dim: int = 128,
         num_freqs: int = 257,
-        num_layers: int = 10,
-        dim_hidden: int = 192,
-        dim_ffn: int = 384,
-        dim_squeeze: int = 16,
+        num_layers: int = 6,
+        dim_hidden: int = 128,
+        dim_ffn: int = 256,
+        dim_squeeze: int = 4,
         num_heads: int = 4,
         dropout: Tuple[float, float, float] = (0, 0, 0),
         kernel_size: Tuple[int, int] = (5, 3),
@@ -1738,8 +1750,10 @@ class SpatialNet(nn.Module):
         fusion_bypass_ratio: float = 0.0,
         fusion_use_low_rank_fusion: bool = False,
         fusion_low_rank_dim: int | None = 16,
+        doa_injection_depth: int | None = None,
+        layer_condition_fusion_mode: str = "zero_condition",
     ):
-        """初始化可配置的 large 主干，并校验维度、注意力头和卷积分组。"""
+        """校验主干维度、注意力和卷积配置，创建逐层独立的条件融合块。"""
         super().__init__()
 
         positive_dimensions = {
@@ -1807,6 +1821,10 @@ class SpatialNet(nn.Module):
         self.full_share = full_share
         self.encoder_kernel_size = encoder_kernel_size
         self.condition_dim = condition_dim
+        self.doa_injection_depth = _resolve_doa_injection_depth(
+            doa_injection_depth, num_layers, layer_condition_fusion_mode,
+        )
+        self.layer_condition_fusion_mode = layer_condition_fusion_mode
 
         # Encoder: 1D conv along time axis, each freq bin independently.
         self.encoder = nn.Conv1d(
@@ -1822,7 +1840,9 @@ class SpatialNet(nn.Module):
         layers = []
         for l in range(num_layers):
             condition_fusion_block = None
-            if condition_dim is not None:
+            if condition_dim is not None and (
+                layer_condition_fusion_mode == "zero_condition" or l < self.doa_injection_depth
+            ):
                 condition_fusion_block = ConditionFusionBlock(
                     hidden_dim=dim_hidden,
                     condition_dim=condition_dim,
@@ -1886,18 +1906,17 @@ class SpatialNet(nn.Module):
     ) -> torch.Tensor:
         """features [B, C, F, T] → real output [B, 2, F, T]."""
         n_batch, n_freq, n_times = self._validate_feature_input(features)
-        if self.condition_dim is not None:
-            if condition_feature is None:
-                raise ValueError("启用 SpatialNetLayer ConditionFusionBlock 时必须提供 condition_feature")
-            if (
-                condition_feature.ndim != 2
-                or condition_feature.shape[0] != n_batch
-                or condition_feature.shape[1] != self.condition_dim
-            ):
-                raise ValueError(
-                    "condition_feature 必须为 [B, condition_dim]，且与输入 batch 匹配，"
-                    f"当前形状为 {tuple(condition_feature.shape)}"
-                )
+        if self.condition_dim is not None and self.doa_injection_depth > 0 and condition_feature is None:
+            raise ValueError("启用逐层 DOA 注入时必须提供 condition_feature")
+        if self.condition_dim is not None and condition_feature is not None and (
+            condition_feature.ndim != 2
+            or condition_feature.shape[0] != n_batch
+            or condition_feature.shape[1] != self.condition_dim
+        ):
+            raise ValueError(
+                "condition_feature 必须为 [B, condition_dim]，且与输入 batch 匹配，"
+                f"当前形状为 {tuple(condition_feature.shape)}"
+            )
         n_channel = features.shape[1]
 
         # [B, C, F, T] → [B, F, T, C] → [B*F, T, C] → [B*F, C, T]
@@ -1907,8 +1926,18 @@ class SpatialNet(nn.Module):
         x = x.permute(0, 2, 1)  # [B*F, T, H]
         x = x.reshape(n_batch, n_freq, n_times, self.dim_hidden)  # [B, F, T, H]
 
-        for m in self.layers:
-            x = m(x, condition_feature=condition_feature)
+        subsequent_condition = None
+        if (
+            self.condition_dim is not None
+            and self.doa_injection_depth < self.num_layers
+            and self.layer_condition_fusion_mode == "zero_condition"
+        ):
+            subsequent_condition = features.new_zeros((n_batch, self.condition_dim))
+        for layer_index, layer in enumerate(self.layers):
+            layer_condition = (
+                condition_feature if layer_index < self.doa_injection_depth else subsequent_condition
+            )
+            x = layer(x, condition_feature=layer_condition)
 
         # [B, F, T, H] → Linear → [B, F, T, 2] → [B, 2, F, T]
         x = self.decoder(x)
@@ -1927,17 +1956,17 @@ class SpatialNet(nn.Module):
 
 
 class CORE(nn.Module):
-    """组装 v4 双分支前端与可配置 large SpatialNet 的独立端到端模型。
+    """组装共享 LGM 配置的双分支前端与逐层条件融合 SpatialNet。
 
     参数:
-        spatialnet_*: SpatialNet 主干的层数、维度、MHSA、卷积和共享配置。
-        其余输入配置及各参数含义见 __init__，CE 与 FE 中的条件融合块 共享 LGM 配置。
+        spatialnet_*: 主干的层数、维度、注意力和卷积配置，默认保持六层、128 维。
+        其余参数含义见 __init__；前端与主干的条件融合块共享 LGM 配置。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
         target_dirs: 单位为度；球谐编码支持 [B] 方位角或 [B, 2] 方位角与
-            俯仰角，其他编码仅支持 [B] 水平面方位角。启用任一 CE 条件融合块 或同时
-            旁路频谱/IPD分支时必须提供；当前 SpatialNetLayer 条件融合块 始终启用。
+            俯仰角，其他编码仅支持 [B] 水平面方位角。任一 CE 分支启用、双分支均旁路，
+            或主干有层使用目标方向时必须提供。
 
     输出:
         [B, samples] 参考通道上的增强波形。
@@ -1951,14 +1980,14 @@ class CORE(nn.Module):
         n_channels: int = 6,
         use_spectral_branch: bool = True,
         spectral_num_blocks: int = 1,
-        spectral_ce_hidden_dim: int = 96,
+        spectral_ce_hidden_dim: int = 64,
         use_ipd_branch: bool = True,
         ipd_num_blocks: int = 1,
-        ipd_ce_hidden_dim: int = 96,
+        ipd_ce_hidden_dim: int = 64,
         encoding_type: str = "spherical_harmonic",
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
-        spherical_order: int = 5,
+        spherical_order: int = 7,
         condition_fusion_type: str = "tf_gca",
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
@@ -1975,10 +2004,10 @@ class CORE(nn.Module):
         bypass_ratio: float = 0.0,
         use_low_rank_fusion: bool = False,
         low_rank_dim: int | None = 16,
-        spatialnet_num_layers: int = 10,
-        spatialnet_dim_hidden: int = 192,
-        spatialnet_dim_ffn: int = 384,
-        spatialnet_dim_squeeze: int = 16,
+        spatialnet_num_layers: int = 6,
+        spatialnet_dim_hidden: int = 128,
+        spatialnet_dim_ffn: int = 256,
+        spatialnet_dim_squeeze: int = 4,
         spatialnet_num_heads: int = 4,
         spatialnet_dropout: Tuple[float, float, float] = (0, 0, 0),
         spatialnet_kernel_size: Tuple[int, int] = (5, 3),
@@ -1986,6 +2015,8 @@ class CORE(nn.Module):
         spatialnet_padding: str = "zeros",
         spatialnet_full_share: int = 0,
         spatialnet_encoder_kernel_size: int = 5,
+        doa_injection_depth: int | None = None,
+        layer_condition_fusion_mode: str = "zero_condition",
     ):
         """初始化可配置的 CORE-DSE。
 
@@ -2010,7 +2041,7 @@ class CORE(nn.Module):
                 或 film；默认使用 tf_gca。
             tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
                 standard_explicit、swapped_explicit、swapped_folded。
-            num_heads: 前端与主干各 条件融合块 中 TF-GCA 的注意力头数。
+            num_heads: 前端与主干各条件融合块的 TF-GCA 注意力头数，独立于主干 MHSA。
             use_lgm: 是否在条件融合后启用 LGM。
             ffn_multiplier: LGM 的内部通道扩张倍数，可取正小数。
             conv_mode: LGM 卷积模式，前端与主干共享。
@@ -2024,11 +2055,11 @@ class CORE(nn.Module):
             bypass_ratio: 旁路隐藏通道比例；0 表示不启用双路径。
             use_low_rank_fusion: 是否启用低秩跨组残差融合。
             low_rank_dim: 低秩融合的中间通道数。
-            spatialnet_num_layers: SpatialNetLayer 层数，large 默认为 10。
-            spatialnet_dim_hidden: 主干隐藏特征维度，large 默认为 192。
-            spatialnet_dim_ffn: 主干时间卷积 FFN 的中间维度，large 默认为 384。
-            spatialnet_dim_squeeze: 全频线性模块的压缩维度，large 默认为 16。
-            spatialnet_num_heads: 主干 MHSA 的注意力头数，与条件融合块的 num_heads 独立。
+            spatialnet_num_layers: SpatialNetLayer 层数，默认为 6。
+            spatialnet_dim_hidden: 主干隐藏特征维度，默认为 128。
+            spatialnet_dim_ffn: 主干时间卷积 FFN 的中间维度，默认为 256。
+            spatialnet_dim_squeeze: 全频线性模块的压缩维度，默认为 4。
+            spatialnet_num_heads: 主干 MHSA 的注意力头数，独立于条件融合块的 num_heads。
             spatialnet_dropout: MHSA、时间卷积 FFN 和全频模块的三个丢弃概率。
             spatialnet_kernel_size: 主干频率卷积和时间卷积的卷积核大小。
             spatialnet_conv_groups: 主干频率卷积和时间卷积的分组数。
@@ -2036,6 +2067,8 @@ class CORE(nn.Module):
             spatialnet_full_share: 从编号大于该值的层开始共享上一层的全频线性参数；
                 层编号从 0 开始，设为层数减 1 或更大时各层独立。
             spatialnet_encoder_kernel_size: 主干输入时间卷积编码器的卷积核大小。
+            doa_injection_depth: 使用目标方向的主干前缀层数，None 表示全部层。
+            layer_condition_fusion_mode: 后续层以零条件保留融合块或直接移除融合块。
 
         LGM 配置由启用的CE 条件融合块 和所有FE 条件融合块 共同使用，
         各 条件融合块 的模型参数相互独立。
@@ -2106,6 +2139,10 @@ class CORE(nn.Module):
                     f"当前为 {fe_projection_dim}"
                 )
 
+        self.doa_injection_depth = _resolve_doa_injection_depth(
+            doa_injection_depth, spatialnet_num_layers, layer_condition_fusion_mode,
+        )
+        self.layer_condition_fusion_mode = layer_condition_fusion_mode
         self.stft_length = stft_length
         self.stft_shift = stft_shift
         self.n_channels = n_channels
@@ -2152,15 +2189,25 @@ class CORE(nn.Module):
         )
 
         input_feature_dim = 2 * n_channels
-        self.condition_encoder = ConditionEncoder(
-            encoding_type=encoding_type,
-            one_hot_num_classes=one_hot_num_classes,
-            fourier_order=fourier_order,
-            spherical_order=spherical_order,
-            stft_length=stft_length,
-            sample_rate=sample_rate,
+        uses_ce = (
+            use_spectral_branch and spectral_num_blocks > 0
+        ) or (use_ipd_branch and ipd_num_blocks > 0)
+        has_fe_fusion = (
+            layer_condition_fusion_mode == "zero_condition" or self.doa_injection_depth > 0
         )
-        self.condition_dim = self.condition_encoder.output_dim
+        self.requires_target_dirs = uses_ce or self.concat_direct_doa_feature or self.doa_injection_depth > 0
+        self.condition_encoder = None
+        self.condition_dim = 0
+        if self.requires_target_dirs or has_fe_fusion:
+            self.condition_encoder = ConditionEncoder(
+                encoding_type=encoding_type,
+                one_hot_num_classes=one_hot_num_classes,
+                fourier_order=fourier_order,
+                spherical_order=spherical_order,
+                stft_length=stft_length,
+                sample_rate=sample_rate,
+            )
+            self.condition_dim = self.condition_encoder.output_dim
         shared_stack_kwargs = {
             "condition_dim": self.condition_dim,
             "condition_fusion_type": condition_fusion_type,
@@ -2250,7 +2297,7 @@ class CORE(nn.Module):
             padding=spatialnet_padding,
             full_share=spatialnet_full_share,
             encoder_kernel_size=spatialnet_encoder_kernel_size,
-            condition_dim=self.condition_dim,
+            condition_dim=self.condition_dim if has_fe_fusion else None,
             condition_fusion_type=condition_fusion_type,
             tf_gca_mode=tf_gca_mode,
             fusion_num_heads=num_heads,
@@ -2266,6 +2313,8 @@ class CORE(nn.Module):
             fusion_bypass_ratio=bypass_ratio,
             fusion_use_low_rank_fusion=use_low_rank_fusion,
             fusion_low_rank_dim=low_rank_dim,
+            doa_injection_depth=self.doa_injection_depth,
+            layer_condition_fusion_mode=layer_condition_fusion_mode,
         )
         self.spatialnet_num_layers = self.spatial_net.num_layers
         self.spatialnet_dim_hidden = self.spatial_net.dim_hidden
@@ -2398,12 +2447,14 @@ class CORE(nn.Module):
         """执行可选分支融合、复频谱映射和参考通道波形重建。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
-        if target_dirs is None:
-            raise ValueError("启用 SpatialNetLayer ConditionFusionBlock 时必须提供 target_dirs")
-        condition_feature = self.condition_encoder(target_dirs).to(
-            device=noisy_stft.device,
-            dtype=noisy_stft.real.dtype,
-        )
+        condition_feature = None
+        if self.requires_target_dirs:
+            if target_dirs is None:
+                raise ValueError("启用目标方向条件时必须提供 target_dirs")
+            condition_feature = self.condition_encoder(target_dirs).to(
+                device=noisy_stft.device,
+                dtype=noisy_stft.real.dtype,
+            )
         fused_feature = self._extract_ce_feature_from_stft(
             noisy_stft,
             target_dirs,
@@ -2436,6 +2487,8 @@ class CORE(nn.Module):
             f"low_rank_dim={self.low_rank_dim}, "
             f"ce_output_dim={self.ce_output_dim}, "
             f"fe_input_dim={self.fe_input_dim}, "
+            f"doa_injection_depth={self.doa_injection_depth}, "
+            f"layer_condition_fusion_mode={self.layer_condition_fusion_mode!r}, "
             f"spatialnet_num_layers={self.spatialnet_num_layers}, "
             f"spatialnet_dim_hidden={self.spatialnet_dim_hidden}, "
             f"spatialnet_dim_ffn={self.spatialnet_dim_ffn}, "
@@ -2531,7 +2584,7 @@ class COREComplexityProfiler:
         """将双输入条件融合层适配为 ptflops 所需的单输入模块。"""
 
         def __init__(self, module: nn.Module):
-            """包装固定方向条件下的条件融合模块复杂度统计。"""
+            """建立带固定方向特征的条件融合统计接口。"""
             super().__init__()
             self.module = module
             self.register_buffer(
@@ -2551,7 +2604,7 @@ class COREComplexityProfiler:
         """为含逐层条件融合 条件输入的 SpatialNet 提供单输入统计接口。"""
 
         def __init__(self, module: nn.Module):
-            """包装固定方向条件下的 SpatialNet 复杂度统计。"""
+            """建立带固定方向特征的 SpatialNet 统计接口。"""
             super().__init__()
             self.module = module
             condition_dim = module.condition_dim or 1
@@ -2576,7 +2629,7 @@ class COREComplexityProfiler:
         n_samples: int = 16000,
         batch_size: int = 1,
     ):
-        """配置端到端模型的输入尺寸和复杂度统计边界。"""
+        """初始化模型复杂度统计的输入形状。"""
         if not isinstance(model, CORE):
             raise TypeError("model 必须是 CORE 实例")
         if n_samples <= 0 or batch_size <= 0:

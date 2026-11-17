@@ -14,6 +14,17 @@ from utils.training.training_config import apply_config_overrides, load_training
 WORKFLOW_KINDS = {"jnf_probe", "spatial_probe"}
 
 
+def probe_stage2_enabled(config):
+    """读取当前配置是否运行 Probe 第二阶段，缺省沿用旧实验的规则。"""
+    kind = config.get("workflow_kind")
+    if kind != "spatial_probe":
+        return kind == "jnf_probe"
+    partial = config["probe"].get("train_on_partial_doa", False)
+    if type(partial) is not bool:
+        raise ValueError("probe.train_on_partial_doa 必须为布尔值")
+    return config["network_config"].get("doa_injection_depth", 6) == 6 or partial
+
+
 def effective_stage_config(config, stage):
     """从完整 Probe 配置派生阶段参数，不修改共享原始配置。"""
     if stage not in {"stage1", "stage2"}:
@@ -47,7 +58,7 @@ def load_probe_training_config(path, model_class, dataset_class, loss_class, pro
         raise ValueError("Probe 配置必须提供 probe 参数节")
     probe = loaded["probe"]
     required = {"epochs", "optimizer", "scheduler", "clip_grad_norm", "loss", "feature_names"}
-    allowed = required | ({"crm_decode_clip"} if workflow_kind == "jnf_probe" else set())
+    allowed = required | ({"crm_decode_clip"} if workflow_kind == "jnf_probe" else {"train_on_partial_doa"})
     if set(probe) - allowed or required - set(probe):
         raise ValueError(f"probe 参数不完整或存在未知项：{set(probe) ^ required}")
     if type(probe["epochs"]) is not int or probe["epochs"] < 1:
@@ -64,6 +75,9 @@ def load_probe_training_config(path, model_class, dataset_class, loss_class, pro
         if type(value) not in (int, float) or not 0 < value < 1:
             raise ValueError("probe.crm_decode_clip 必须在 (0,1) 内")
     else:
+        if loaded["network_config"].get("spatialnet_num_layers", 6) != 6:
+            raise ValueError("三维 Probe 工作流要求 SpatialNet 主干为六层")
+        probe_stage2_enabled(loaded)
         depth = loaded["network_config"].setdefault("doa_injection_depth", 6)
         if type(depth) is not int or not 0 <= depth <= 6:
             raise ValueError("doa_injection_depth 必须为 0～6 的整数")

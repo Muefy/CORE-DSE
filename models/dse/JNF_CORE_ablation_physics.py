@@ -1,4 +1,4 @@
-"""CORE-DSE JNF v4：原始频谱与 DOA 时频特征双分支消融模型。
+"""CoRE-DSE JNF 物理特征消融模型，使用原始频谱与几何 DOA 特征。
 
 本脚本仅保留原始多通道复数频谱分支、beam/phase_distance 二选一的
 DOA 特征分支、主干输入投影和 FT-JNF 主干，用于对比不同 DOA 融合方式。
@@ -342,7 +342,7 @@ class CORE(nn.Module):
             raise ValueError(f"sample_rate 必须为正数，当前为 {sample_rate}")
         if n_channels != 6:
             raise ValueError(
-                "CORE v4 固定使用六麦水平圆阵，n_channels 必须为 6"
+                "物理特征消融固定使用六麦水平圆阵，n_channels 必须为 6"
             )
         if not isinstance(use_spectral_branch, bool):
             raise TypeError("use_spectral_branch 必须是 bool")
@@ -691,20 +691,27 @@ class COREComplexityProfiler:
 
 
 if __name__ == "__main__":
-    # 使用字典集中管理脚本自检参数，便于在编辑器中直接运行。
+    # 修改字典即可控制自检输入与复杂度统计规模。
     args = {
-        "stft_length": 512,
-        "stft_shift": 256,
-        "sample_rate": 16000,
-        "n_channels": 6,
-        "use_spectral_branch": True,
-        "use_doa_branch": True,
-        "doa_feature_type": "beam",
-        "fe_projection_dim": 128,
+        "seed": 16,  # 自检随机种子。
+        "n_samples": 16000,  # 自检音频长度，单位为采样点。
+        "batch_size": 1,  # 自检样本数。
+        "network_config": {"doa_feature_type": "beam"},  # 模型参数，可切换为 phase_distance。
     }
-    model = CORE(**args).cpu().eval()
-    print(model)
+    torch.manual_seed(args["seed"])
+    model = CORE(**args["network_config"]).cpu().eval()
+    noisy = torch.randn(args["batch_size"], model.n_channels, args["n_samples"])
+    directions = torch.zeros(args["batch_size"])
+    with torch.inference_mode():
+        output = model(noisy, directions)
+    if output.shape != (args["batch_size"], args["n_samples"]) or not torch.isfinite(output).all():
+        raise RuntimeError("前向自检失败")
+    print(f"输出形状：{tuple(output.shape)}")
     try:
-        COREComplexityProfiler(model).print_report()
-    except Exception as error:
-        print(f"ptflops complexity check failed (optional): {error}")
+        COREComplexityProfiler(
+            model,
+            n_samples=args["n_samples"],
+            batch_size=args["batch_size"],
+        ).print_report()
+    except ImportError as error:
+        print(error)

@@ -1,6 +1,6 @@
 experiment_dir: null  # 项目入口需填写，冻结入口自动定位当前实验
 
-output_names: [model, probe_ce]  # 可视化默认两条路径；推理默认仅 model；SpatialNet K<6需改为[model]
+output_names: [model, probe_ce]  # 可视化默认两条路径；推理默认仅 model；未训练 Probe 的实验改用 [model]
 
 sample_ids: []  # 必填字符串列表，如 ["0001", "0008"]，不按数值猜测文件编号
 

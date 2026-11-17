@@ -1,8 +1,4 @@
-"""CORE-DSE：支持条件融合与轻量 LGM 的 FT-JNF 增强模型。
-
-当前版本在 v2 基础上加入可选分组投影、Channel Shuffle、局部/旁路双路径
-以及低秩跨组残差融合，同时保持默认配置的原有计算路径。
-"""
+"""带 CE 特征、TF-GCA 门控和 CRM 掩码观测的独立 CoRE-DSE JNF Probe 模型。"""
 
 import copy
 import math
@@ -11,6 +7,7 @@ import torch
 from torch import nn
 
 
+SPECTRAL_INPUT_TYPES = ("multichannel_real_imag", "magnitude", "real_imag")
 CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
 TF_GCA_MODES = (
     "standard_folded",
@@ -18,10 +15,7 @@ TF_GCA_MODES = (
     "swapped_explicit",
     "swapped_folded",
 )
-CONDITION_FUSION_TYPES = (
-    "tf_gca",
-    "film",
-)
+CONDITION_FUSION_TYPES = ("tf_gca", "film", "concat")
 LGM_CONV_MODES = (
     "SwiGLU",
     "T-GConv",
@@ -458,6 +452,7 @@ class TFGCA(nn.Module):
             raise ValueError(f"dropout 必须位于 [0, 1]，当前为 {dropout}")
         if norm_eps <= 0:
             raise ValueError(f"norm_eps 必须为正数，当前为 {norm_eps}")
+
         self.hidden_dim = hidden_dim
         self.condition_dim = condition_dim
         self.mode = mode
@@ -510,6 +505,24 @@ class TFGCA(nn.Module):
             bias=bias,
         )
         self.output_dropout = nn.Dropout(dropout)
+        # 观测缓存不属于参数或持久 buffer，不进入 state_dict。
+        self.capture_gate = False
+        self.last_gates = None
+
+    def _record_gate(
+        self,
+        gates: torch.Tensor,
+    ) -> None:
+        """在推理观测开启时仅缓存 [B, H, F, T] 的激活后 gate。"""
+        if not self.capture_gate:
+            return
+        if gates.ndim != 4:
+            raise RuntimeError(
+                "TF-GCA gate 在记录前必须整理为 [B, H, F, T]，"
+                f"当前为 gates={tuple(gates.shape)}"
+            )
+        self.last_gates = gates.detach().float().cpu()
+
 
     def _build_standard_dynamic_gate(
         self,
@@ -617,6 +630,9 @@ class TFGCA(nn.Module):
             torch.bmm(dynamic_gate_weight, query_flat) + dynamic_gate_bias.unsqueeze(-1)
         ) * self.scale
         gates = self.gate_activation(gate_logits)
+        self._record_gate(
+            gates.reshape(n_batch, self.num_heads, n_freq, n_times),
+        )
 
         dynamic_output_basis = self._build_dynamic_output_basis(value_heads)
         attention_output = torch.bmm(dynamic_output_basis, gates)
@@ -661,6 +677,7 @@ class TFGCA(nn.Module):
         )
         gate_logits = (query_heads * key_heads).sum(dim=2) * self.scale
         gates = self.gate_activation(gate_logits).unsqueeze(2)
+        self._record_gate(gates.squeeze(2))
         gated_value = (gates * value_heads).reshape(
             n_batch,
             self.hidden_dim,
@@ -699,6 +716,7 @@ class TFGCA(nn.Module):
         )
         gate_logits = (query_heads * key_heads).sum(dim=2) * self.scale
         gates = self.gate_activation(gate_logits).unsqueeze(2)
+        self._record_gate(gates.squeeze(2))
         gated_value = (gates * value_heads).reshape(
             n_batch,
             self.hidden_dim,
@@ -733,6 +751,9 @@ class TFGCA(nn.Module):
             1,
             n_freq,
             n_times,
+        )
+        self._record_gate(
+            gates.squeeze(2),
         )
 
         value_heads = self.value_projection(feature_norm).reshape(
@@ -1151,7 +1172,7 @@ class ConditionFusionBlock(nn.Module):
     参数:
         hidden_dim: 主特征通道数，对应输入 [B, C, F, T] 中的 C。
         condition_dim: ConditionEncoder 输出或其他已编码 DOA 的特征维度。
-        condition_fusion_type: 条件融合类型，可选 tf_gca 或 film。
+        condition_fusion_type: 条件融合类型，可选 tf_gca、film 或 concat。
         tf_gca_mode: TF-GCA 的 Q/K/V 计算模式。
         num_heads: TF-GCA 的注意力头数。
         use_lgm: 是否在条件融合后启用 LGM。
@@ -1203,6 +1224,8 @@ class ConditionFusionBlock(nn.Module):
             raise TypeError("use_lgm 必须是 bool")
         ffn_multiplier = _validate_ffn_multiplier(ffn_multiplier)
 
+        self.hidden_dim = hidden_dim
+        self.condition_dim = condition_dim
         self.condition_fusion_type = condition_fusion_type
         self.use_lgm = use_lgm
         self.tf_gca = (
@@ -1225,6 +1248,15 @@ class ConditionFusionBlock(nn.Module):
             if condition_fusion_type == "film"
             else None
         )
+        self.concat_projection = (
+            nn.Conv2d(
+                hidden_dim + condition_dim,
+                hidden_dim,
+                kernel_size=1,
+            )
+            if condition_fusion_type == "concat"
+            else None
+        )
         self.lgm = (
             LGM(
                 hidden_dim=hidden_dim,
@@ -1244,6 +1276,36 @@ class ConditionFusionBlock(nn.Module):
             else None
         )
 
+    def _concat_condition(
+        self,
+        main_feature: torch.Tensor,
+        condition_feature: torch.Tensor,
+    ) -> torch.Tensor:
+        """将方向条件扩展到全部时频点，并沿通道维直接拼接。"""
+        if main_feature.ndim != 4 or main_feature.shape[1] != self.hidden_dim:
+            raise ValueError(
+                "main_feature 必须为 [B, C, F, T]，且 "
+                f"C={self.hidden_dim}，当前为 {tuple(main_feature.shape)}"
+            )
+        if (
+            condition_feature.ndim != 2
+            or condition_feature.shape[1] != self.condition_dim
+        ):
+            raise ValueError(
+                "condition_feature 必须为 [B, C_cond]，且 "
+                f"C_cond={self.condition_dim}，当前为 {tuple(condition_feature.shape)}"
+            )
+        if main_feature.shape[0] != condition_feature.shape[0]:
+            raise ValueError("main_feature 与 condition_feature 的 batch 大小不一致")
+
+        condition_map = condition_feature[:, :, None, None].expand(
+            -1,
+            -1,
+            main_feature.shape[-2],
+            main_feature.shape[-1],
+        )
+        return torch.cat((main_feature, condition_map), dim=1)
+
     def forward(
         self,
         main_feature: torch.Tensor,
@@ -1252,9 +1314,15 @@ class ConditionFusionBlock(nn.Module):
         """依次执行所选条件融合和可选的卷积增强 SwiGLU。"""
         if self.tf_gca is not None:
             x = self.tf_gca(main_feature, condition_feature)
-        else:
+        elif self.film is not None:
             x = self.film(main_feature, condition_feature)
+        else:
+            x = self._concat_condition(main_feature, condition_feature)
+            x = self.concat_projection(x)
         return self.lgm(x) if self.lgm is not None else x
+
+
+
 
 
 class CoarseExtractorBranch(nn.Module):
@@ -1495,7 +1563,7 @@ class CORE(nn.Module):
         ffn_multiplier: float = 1.0,
         conv_mode: str = "T-GConv",
         conv_groups: int | None = 16,
-        projection_groups: int = 4,
+        projection_groups: int = 1,
         use_channel_shuffle: bool = False,
         bypass_ratio: float = 0.0,
         use_low_rank_fusion: bool = False,
@@ -1504,6 +1572,7 @@ class CORE(nn.Module):
         frequency_kernel_size: int = 3,
         dropout: float = 0.0,
         fe_projection_dim: int | None = None,
+        spectral_input_type: str = "multichannel_real_imag",
     ):
         """初始化可配置的 CORE-DSE。
 
@@ -1524,8 +1593,7 @@ class CORE(nn.Module):
             one_hot_num_classes: one-hot 编码的方向类别数。
             fourier_order: Fourier 编码采用的最高展开阶数。
             spherical_order: 球谐编码阶数。
-            condition_fusion_type: 条件融合块 的条件融合类型，可选 tf_gca
-                或 film；默认使用 tf_gca 以保持原有行为。
+            condition_fusion_type: 条件融合方式，可选 tf_gca、film 或 concat。
             tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
                 standard_explicit、swapped_explicit、swapped_folded。
             num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
@@ -1542,6 +1610,8 @@ class CORE(nn.Module):
             frequency_kernel_size: 频率轴卷积核大小。
             dropout: 两个 CE 分支中条件融合层与 LGM 的丢弃概率。
             fe_projection_dim: 主干输入投影维度；为 None 时不使用投影。
+            spectral_input_type: multichannel_real_imag 使用各麦克风的实部和虚部。
+                magnitude 和 real_imag 分别使用 Mic_0 幅度和实虚部输入。
         """
         super().__init__()
         if stft_length <= 0:
@@ -1552,6 +1622,11 @@ class CORE(nn.Module):
             raise ValueError(f"n_channels 必须至少为 2，当前为 {n_channels}")
         if sample_rate <= 0:
             raise ValueError(f"sample_rate 必须为正数，当前为 {sample_rate}")
+        if spectral_input_type not in SPECTRAL_INPUT_TYPES:
+            raise ValueError(
+                f"spectral_input_type 必须是 {SPECTRAL_INPUT_TYPES} 之一，"
+                f"当前为 {spectral_input_type!r}"
+            )
         if encoding_type not in CONDITION_ENCODING_TYPES:
             raise ValueError(
                 f"encoding_type 必须是 {CONDITION_ENCODING_TYPES} 之一，"
@@ -1612,6 +1687,13 @@ class CORE(nn.Module):
         self.stft_shift = stft_shift
         self.n_channels = n_channels
         self.sample_rate = sample_rate
+        self.spectral_input_type = spectral_input_type
+        self.ipd_input_dim = 2 * n_channels
+        self.spectral_input_dim = {
+            "multichannel_real_imag": self.ipd_input_dim,
+            "magnitude": 1,
+            "real_imag": 2,
+        }[spectral_input_type]
         self.spectral_ce_hidden_dim = spectral_ce_hidden_dim
         self.ipd_ce_hidden_dim = ipd_ce_hidden_dim
         self.spectral_num_blocks = spectral_num_blocks
@@ -1655,7 +1737,6 @@ class CORE(nn.Module):
             persistent=False,
         )
 
-        input_feature_dim = 2 * n_channels
         self.condition_encoder = None
         self.condition_dim = 0
         uses_ce = (use_spectral_branch and spectral_num_blocks > 0) or (
@@ -1696,7 +1777,7 @@ class CORE(nn.Module):
         self.spectral_ce_branch = None
         if use_spectral_branch and spectral_num_blocks > 0:
             self.spectral_feature_projection = nn.Conv2d(
-                input_feature_dim,
+                self.spectral_input_dim,
                 spectral_ce_hidden_dim,
                 kernel_size=1,
             )
@@ -1710,7 +1791,7 @@ class CORE(nn.Module):
         self.spatial_ce_branch = None
         if use_ipd_branch and ipd_num_blocks > 0:
             self.spatial_feature_projection = nn.Conv2d(
-                input_feature_dim,
+                self.ipd_input_dim,
                 ipd_ce_hidden_dim,
                 kernel_size=1,
             )
@@ -1725,11 +1806,11 @@ class CORE(nn.Module):
             self.ce_output_dim += (
                 spectral_ce_hidden_dim
                 if spectral_num_blocks > 0
-                else input_feature_dim
+                else self.spectral_input_dim
             )
         if use_ipd_branch:
             self.ce_output_dim += (
-                ipd_ce_hidden_dim if ipd_num_blocks > 0 else input_feature_dim
+                ipd_ce_hidden_dim if ipd_num_blocks > 0 else self.ipd_input_dim
             )
         if self.concat_direct_doa_feature:
             self.ce_output_dim += self.condition_dim
@@ -1746,6 +1827,54 @@ class CORE(nn.Module):
                 kernel_size=1,
             )
         self.ft_jnf = FTJNF(input_dim=self.fe_input_dim)
+        # 捕获结果只用于分析，默认不产生额外的 CPU 缓存。
+        self.capture_gates = False
+        self.capture_masks = False
+        self.gate_captures = {}
+        self.mask_captures = {}
+
+    def set_capture(
+        self,
+        capture_gates: bool = True,
+        capture_masks: bool = True,
+    ) -> None:
+        """配置推理阶段的 gate 与模型输出掩码捕获。"""
+        if not isinstance(capture_gates, bool):
+            raise TypeError("capture_gates 必须是 bool")
+        if not isinstance(capture_masks, bool):
+            raise TypeError("capture_masks 必须是 bool")
+        self.capture_gates = capture_gates
+        self.capture_masks = capture_masks
+        self.gate_captures = {}
+        self.mask_captures = {}
+        for module in self.modules():
+            if isinstance(module, TFGCA):
+                module.capture_gate = capture_gates
+                module.last_gates = None
+
+
+    def _collect_gate_captures(self) -> None:
+        """收集各个分支和 条件融合块 的 TF-GCA gate。"""
+        captures = {}
+        for name, module in self.named_modules():
+            if not isinstance(module, TFGCA) or not module.capture_gate:
+                continue
+            if module.last_gates is None:
+                continue
+            captures[name] = {
+                "gates": module.last_gates,
+            }
+        self.gate_captures = captures
+
+
+    def get_captures(self) -> dict:
+        """返回最近一次推理缓存的 gate 与输出掩码。"""
+        return {
+            "gates": self.gate_captures,
+            "masks": self.mask_captures,
+        }
+
+
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
         """将 [B, C, samples] 时域信号转换为复数 STFT。"""
@@ -1766,6 +1895,15 @@ class CORE(nn.Module):
             return_complex=True,
         )
         return spectrum.reshape(batch, n_channels, *spectrum.shape[-2:])
+
+    def _build_spectral_features(self, noisy_stft: torch.Tensor) -> torch.Tensor:
+        """构建各麦克风的复谱特征或 Mic_0 的原始幅度与实虚部特征。"""
+        if self.spectral_input_type == "multichannel_real_imag":
+            return torch.cat((noisy_stft.real, noisy_stft.imag), dim=1)
+        reference_stft = noisy_stft[:, 0:1, ...]
+        if self.spectral_input_type == "magnitude":
+            return reference_stft.abs()
+        return torch.cat((reference_stft.real, reference_stft.imag), dim=1)
 
     def _build_ipd_features(self, noisy_stft: torch.Tensor) -> torch.Tensor:
         """构建环形相邻麦克风对的归一化 sin/cos IPD 特征。"""
@@ -1831,10 +1969,7 @@ class CORE(nn.Module):
 
         branch_outputs = []
         if self.use_spectral_branch:
-            spectral_feature = torch.cat(
-                (noisy_stft.real, noisy_stft.imag),
-                dim=1,
-            )
+            spectral_feature = self._build_spectral_features(noisy_stft)
             if self.spectral_num_blocks > 0:
                 spectral_feature = self.spectral_feature_projection(spectral_feature)
                 spectral_feature = self.spectral_ce_branch(
@@ -1865,26 +2000,63 @@ class CORE(nn.Module):
 
         return torch.cat(branch_outputs, dim=1)
 
+    def extract_ce_feature(
+        self,
+        noisy_td: torch.Tensor,
+        target_dirs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """提取主干输入投影之前的 Coarse Extractor 融合特征。
+
+        参数:
+            noisy_td: [B, n_channels, samples] 多通道时域信号。
+            target_dirs: 目标 DOA，格式与 forward 保持一致。
+
+        返回:
+            [B, ce_output_dim, F, T] 的 CE 输出；不执行主干、CRM
+            解码或 iSTFT，可用于冻结 CE 的轻量 Probe 训练。
+        """
+        if self.capture_gates:
+            self.gate_captures = {}
+        noisy_stft = self._get_stft(noisy_td)
+        ce_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
+        if self.capture_gates:
+            self._collect_gate_captures()
+        return ce_feature
+
+
     def forward(
         self,
         noisy_td: torch.Tensor,
         target_dirs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """执行可选分支融合、CRM 估计和参考通道波形重建。"""
+        if self.capture_gates:
+            self.gate_captures = {}
+        if self.capture_masks:
+            self.mask_captures = {}
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
         fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
+        if self.capture_gates:
+            self._collect_gate_captures()
         if self.fe_input_projection is not None:
             fused_feature = self.fe_input_projection(fused_feature)
         compressed_mask = self.ft_jnf(fused_feature)
         speech_mask = self._get_complex_masks_from_stacked(compressed_mask)
+        if self.capture_masks:
+            self.mask_captures = {
+                "compressed_mask": compressed_mask.detach().float().cpu(),
+                "complex_mask": speech_mask.detach().cpu(),
+            }
         estimated_stft = noisy_stft[:, 0, ...] * speech_mask
         return self._get_istft(estimated_stft, original_length)
+
 
     def extra_repr(self) -> str:
         """返回可选分支、CE 分支 与 FT-JNF 的主要配置。"""
         return (
             f"n_channels={self.n_channels}, "
+            f"spectral_input_type={self.spectral_input_type!r}, "
             f"spectral_ce_hidden_dim={self.spectral_ce_hidden_dim}, "
             f"ipd_ce_hidden_dim={self.ipd_ce_hidden_dim}, "
             f"spectral_num_blocks={self.spectral_num_blocks}, "
@@ -2141,6 +2313,8 @@ class COREComplexityProfiler:
         tf_gca_params = 0
         film_macs = 0
         film_params = 0
+        concat_projection_macs = 0
+        concat_projection_params = 0
         lgm_macs = 0
         lgm_params = 0
         ce_branches = (
@@ -2155,10 +2329,23 @@ class COREComplexityProfiler:
                     macs, params = self._profile_condition_fusion(block.tf_gca)
                     tf_gca_macs += macs
                     tf_gca_params += params
-                else:
+                elif block.film is not None:
                     macs, params = self._profile_condition_fusion(block.film)
                     film_macs += macs
                     film_params += params
+
+                concat_projection = block.concat_projection
+                if concat_projection is not None:
+                    macs, params = self._profile_module(
+                        concat_projection,
+                        (
+                            concat_projection.in_channels,
+                            self.n_freq,
+                            self.n_times,
+                        ),
+                    )
+                    concat_projection_macs += macs
+                    concat_projection_params += params
 
                 lgm = block.lgm
                 if lgm is not None:
@@ -2182,6 +2369,7 @@ class COREComplexityProfiler:
             input_projection_macs
             + tf_gca_macs
             + film_macs
+            + concat_projection_macs
             + lgm_macs
             + fe_projection_macs
         )
@@ -2189,6 +2377,7 @@ class COREComplexityProfiler:
             input_projection_params
             + tf_gca_params
             + film_params
+            + concat_projection_params
             + lgm_params
             + fe_projection_params
         )
@@ -2208,6 +2397,7 @@ class COREComplexityProfiler:
             "input_projection_macs": input_projection_macs,
             "tf_gca_macs": tf_gca_macs,
             "film_macs": film_macs,
+            "concat_projection_macs": concat_projection_macs,
             "lgm_macs": lgm_macs,
             "fe_projection_macs": fe_projection_macs,
             "ce_macs": ce_macs,
@@ -2216,6 +2406,7 @@ class COREComplexityProfiler:
             "input_projection_params": input_projection_params,
             "tf_gca_params": tf_gca_params,
             "film_params": film_params,
+            "concat_projection_params": concat_projection_params,
             "lgm_params": lgm_params,
             "fe_projection_params": fe_projection_params,
             "ce_params": ce_params,
@@ -2229,6 +2420,9 @@ class COREComplexityProfiler:
             ),
             "film_macs_ratio": (
                 film_macs / ce_macs if ce_macs > 0 else 0.0
+            ),
+            "concat_projection_macs_ratio": (
+                concat_projection_macs / ce_macs if ce_macs > 0 else 0.0
             ),
             "lgm_macs_ratio": (
                 lgm_macs / ce_macs if ce_macs > 0 else 0.0
@@ -2246,6 +2440,9 @@ class COREComplexityProfiler:
             ),
             "film_params_ratio": (
                 film_params / ce_params if ce_params > 0 else 0.0
+            ),
+            "concat_projection_params_ratio": (
+                concat_projection_params / ce_params if ce_params > 0 else 0.0
             ),
             "lgm_params_ratio": (
                 lgm_params / ce_params if ce_params > 0 else 0.0
@@ -2269,6 +2466,7 @@ class COREComplexityProfiler:
                 ("Input Projection", "input_projection"),
                 ("TF-GCA", "tf_gca"),
                 ("FiLM", "film"),
+                ("Concat Projection", "concat_projection"),
                 ("LGM", "lgm"),
                 ("FE Input Projection", "fe_projection"),
                 ("CE", "ce"),
@@ -2285,10 +2483,31 @@ class COREComplexityProfiler:
 
 
 if __name__ == "__main__":
-    # 直接使用模型与统一统计类的默认参数。
-    torch.manual_seed(16)
-    core_net = CORE().cpu().eval()
+    # 修改字典即可控制自检输入与复杂度统计规模。
+    args = {
+        "seed": 16,  # 自检随机种子。
+        "n_samples": 16000,  # 自检音频长度，单位为采样点。
+        "batch_size": 1,  # 自检样本数。
+        "network_config": {},  # 覆盖模型构造参数。
+    }
+    torch.manual_seed(args["seed"])
+    core_net = CORE(**args["network_config"]).cpu().eval()
+    noisy = torch.randn(args["batch_size"], core_net.n_channels, args["n_samples"])
+    directions = torch.zeros(args["batch_size"])
+    core_net.set_capture()
+    with torch.inference_mode():
+        output = core_net(noisy, directions)
+        feature = core_net.extract_ce_feature(noisy, directions)
+    print(f"CE 特征形状：{tuple(feature.shape)}")
+    core_net.set_capture(capture_gates=False, capture_masks=False)
+    if output.shape != (args["batch_size"], args["n_samples"]) or not torch.isfinite(output).all():
+        raise RuntimeError("前向自检失败")
+    print(f"输出形状：{tuple(output.shape)}")
     try:
-        COREComplexityProfiler(core_net).print_report()
-    except Exception as error:
-        print(f"ptflops complexity check failed (optional): {error}")
+        COREComplexityProfiler(
+            core_net,
+            n_samples=args["n_samples"],
+            batch_size=args["batch_size"],
+        ).print_report()
+    except ImportError as error:
+        print(error)

@@ -1,15 +1,16 @@
 exp_info: |  # 可自由填写多行实验说明
-  数据集：Easy_2D_ArrayA；模型：JNF_CORE_v1_probe。
+  数据集：Easy_2D_ArrayA；模型：JNF_CORE_probe。
 
 workflow_kind: jnf_probe  # 两阶段训练流程类型
 
-network: JNF_CORE_v1_probe  # 自定义实验名称标签，不用于选择模型
+network: JNF_CORE_probe  # 自定义实验名称标签，不用于选择模型
 
 network_config:
   stft_length: 512  # STFT窗长及FFT点数
   stft_shift: 256  # STFT帧移采样点数
   sample_rate: 16000  # 模型实际音频采样率Hz
   n_channels: 6  # 输入麦克风通道数
+  spectral_input_type: multichannel_real_imag  # 多麦复谱；也可选参考麦 magnitude 或 real_imag
   use_spectral_branch: true  # 启用频谱CE分支
   spectral_num_blocks: 1  # 频谱CE条件融合块数
   spectral_ce_hidden_dim: 64  # 频谱CE隐藏通道数

@@ -19,7 +19,7 @@ from utils.training.probe_training_config import load_probe_training_config
 from utils.training.probe_workflow import run_probe_stages
 from utils.training.training_launcher import launch_training
 
-from models.dse.SpatialNet_CORE_v3_probe import CORE as Model
+from models.dse.SpatialNet_CORE_layerwise_probe import CORE as Model
 from models.dse.FeatureProbe import ComplexSpectrumProbe as Probe
 
 args = {

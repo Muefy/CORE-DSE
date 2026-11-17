@@ -19,7 +19,7 @@ from utils.training.probe_training_config import load_probe_training_config
 from utils.training.probe_workflow import run_probe_stages
 from utils.training.training_launcher import launch_training
 
-from models.dse.JNF_CORE_v1_probe import CORE as Model
+from models.dse.JNF_CORE_probe import CORE as Model
 from models.dse.FeatureProbe import CRMProbe as Probe
 
 args = {

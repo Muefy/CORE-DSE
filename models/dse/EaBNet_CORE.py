@@ -1,8 +1,7 @@
-"""实现双分支粗提取与 EaBNet 精细增强的 CORE-DSE 模型。
+"""实现球谐条件双分支粗提取与 EaBNet 精细增强的标准 CORE-DSE 模型。
 
-当前脚本以 JNF_CORE 为粗提取器基线，仅将 FT-JNF 替换为支持
-MIMO/MISO 与 C-BF/R-BF 组合的 EaBNet 主干。CE 时间卷积支持可选
-因果填充且默认启用，复杂度统计同时验证固定 DOA 下的频域逐帧因果性。
+CE 使用折叠 TF-GCA 和因果时间组卷积，EaBNet 使用 MIMO 与 LSTM 波束形成。
+保留独立的复杂度统计与固定 DOA 下的频域逐帧因果性自检。
 """
 
 import copy
@@ -1282,17 +1281,12 @@ class CORE(nn.Module):
         ce_hidden_dim: 每个 CE 分支的特征通道数。
         num_blocks: 每个分支顺序堆叠的条件融合块数量。
         spherical_order: ConditionEncoder 的球谐编码阶数。
-        encoding_type: ConditionEncoder 的编码类型。
         num_heads: 每个条件融合块中 TF-GCA 的注意力头数。
         ffn_multiplier: LGM 的内部通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
-        conv_mode: 两个分支共享的 LGM 卷积模式。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
         dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
-        output_mode: EaBNet 输出模式，可选 "mimo" 或 "miso"。
-        bf_type: EaBNet 波束形成头，可选 "lstm" 或 "cnn"。
-        causal: 是否对两个 CE 分支的时间卷积使用左侧因果填充。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1310,18 +1304,14 @@ class CORE(nn.Module):
         ce_hidden_dim: int = 32,
         num_blocks: int = 1,
         spherical_order: int = 5,
-        encoding_type: str = "spherical_harmonic",
         num_heads: int = 4,
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
-        conv_mode: str = "T-GConv",
         conv_groups: int | None = 16,
         dropout: float = 0.0,
-        output_mode: str = "mimo",
-        bf_type: str = "lstm",
-        causal: bool = True,
     ):
+        """构造固定双分支及因果 EaBNet 的标准模型。"""
         super().__init__()
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
@@ -1331,18 +1321,16 @@ class CORE(nn.Module):
             raise ValueError(f"n_channels 必须至少为 2，当前为 {n_channels}")
         if ce_hidden_dim <= 0:
             raise ValueError(f"ce_hidden_dim 必须为正数，当前为 {ce_hidden_dim}")
-        if not isinstance(causal, bool):
-            raise TypeError(f"causal 必须是布尔值，当前为 {causal!r}")
 
         self.stft_length = stft_length
         self.stft_shift = stft_shift
         self.n_channels = n_channels
         self.ce_hidden_dim = ce_hidden_dim
         self.num_blocks = num_blocks
-        self.conv_mode = conv_mode
-        self.causal = causal
-        self.output_mode = output_mode
-        self.bf_type = bf_type
+        self.conv_mode = "T-GConv"
+        self.causal = True
+        self.output_mode = "mimo"
+        self.bf_type = "lstm"
         self.ce_output_dim = 2 * ce_hidden_dim
 
         self.register_buffer(
@@ -1364,7 +1352,6 @@ class CORE(nn.Module):
 
         self.condition_encoder = ConditionEncoder(
             spherical_order=spherical_order,
-            encoding_type=encoding_type,
         )
         self.condition_dim = self.condition_encoder.output_dim
         input_feature_dim = 2 * n_channels
@@ -1386,9 +1373,9 @@ class CORE(nn.Module):
             "ffn_multiplier": ffn_multiplier,
             "temporal_kernel_size": temporal_kernel_size,
             "frequency_kernel_size": frequency_kernel_size,
-            "conv_mode": conv_mode,
+            "conv_mode": self.conv_mode,
             "conv_groups": conv_groups,
-            "causal": causal,
+            "causal": self.causal,
             "dropout": dropout,
         }
         self.spectral_ce_branch = CoarseExtractorBranch(**stack_kwargs)
@@ -1397,8 +1384,8 @@ class CORE(nn.Module):
             input_dim=self.ce_output_dim,
             num_freqs=stft_length // 2 + 1,
             n_channels=n_channels,
-            output_mode=output_mode,
-            bf_type=bf_type,
+            output_mode=self.output_mode,
+            bf_type=self.bf_type,
         )
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:

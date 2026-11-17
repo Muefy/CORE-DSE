@@ -67,6 +67,26 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 
 在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。DNSMOS 和 NISQA 权重随项目提供，来源和校验值见 [评估权重说明](utils/evaluation/pretrained/README.md)。手动评估通过顶层 `target_type` 选择 `dry`、`early_reb` 或 `null`。`dry` 和 `early_reb` 从测试 CSV 同目录的 `annotations.jsonl` 读取参考，`null` 使用 CSV 的目标路径。自动测试使用同一份推理配置确定测试集，并以训练实验记录的 `target_type` 为参考选择。显式选择参考类型需要支持该功能的冻结推理入口。
 
+### 定向模型与旧版本参数
+
+`models/dse/` 中每个模型文件都包含完整的端到端实现。普通 2D 和逐 DOA 分离使用 `JNF_CORE.py`，普通 3D 使用 `SpatialNet_CORE_layerwise.py`。选择消融时，在入口显式导入目标模型的 `CORE`（SCFusion 使用 `SCFusionJNF`），再填写该类的 `network_config`。原 `network` 字段仍用于实验命名。
+
+| 原模型 | 新脚本及等效配置 |
+| --- | --- |
+| JNF 原版 / v1 | `JNF_CORE.py` 可复现原双分支结构。v1 的分支开关、DOA 编码和 FE 投影使用 `JNF_CORE_ablation.py`。旧 `ce_hidden_dim` 和 `num_blocks` 分别映射到两个 CE 分支的宽度和块数。 |
+| JNF v2 / v3 | `JNF_CORE_ablation.py`。v2 默认 `condition_fusion_type: concat`、`use_lgm: false`、`tf_gca_mode: swapped_explicit`；v3 默认 `projection_groups: 4`，其他轻量选项按原配置填写。 |
+| JNF v4 / v5 | v4 使用 `JNF_CORE_ablation_physics.py`，保留 `beam` 和 `phase_distance`。v5 使用 `JNF_CORE_ablation.py`，默认组合为 `spectral_input_type: magnitude` 与 `tf_gca_mode: swapped_explicit`，可选 `real_imag`。 |
+| JNF v1/v5 Probe | `JNF_CORE_probe.py`，v1 使用默认的 `multichannel_real_imag` 和 `standard_folded`，v5 使用上表的参考麦频谱和 TF-GCA 配置。 |
+| SpatialNet 原版 / v1 / v2 | `SpatialNet_CORE.py` 为仅 CE 注入 DOA 的标准版；v1/v2 使用 `SpatialNet_CORE_ablation.py`。v1 路径使用 TF-GCA 与 LGM；v2 的 FiLM 和 LGM 开关按原配置填写。 |
+| SpatialNet v3 / v4 / v5 | `SpatialNet_CORE_layerwise_ablation.py` 默认完整注入。v3 复现设置为 `spherical_order: 5`、`projection_groups: 1`、`tf_gca_mode: swapped_explicit`。v4 标准是 6 层、CE 64/64、主干宽度 128、前馈 256、全频压缩 4、投影分组 2；本地旧 v4 默认五阶球谐，当前标准默认七阶。v5 large 使用 `spectral_ce_hidden_dim: 96`、`ipd_ce_hidden_dim: 96`、`spatialnet_num_layers: 10`、`spatialnet_dim_hidden: 192`、`spatialnet_dim_ffn: 384`、`spatialnet_dim_squeeze: 16`，球谐阶数按原配置。 |
+| SpatialNet v3 Probe | `SpatialNet_CORE_layerwise_probe.py`，复现旧配置时设 `spherical_order: 5`、`projection_groups: 1`、`tf_gca_mode: standard_folded`。新默认与标准逐层融合版一致。 |
+| EaBNet v1 | `EaBNet_CORE_ablation.py`，v1 默认使用 `swapped_explicit`。匹配原标准版时使用 `standard_folded`、双分支、CE 宽度 32、无 FE 投影。 |
+| TFGridNet v1 / SCFusion v1 | 分别用 `TFGridNet_CORE_ablation.py`、`SCFusion_JNF_ablation.py`。TFGridNet v1 默认 `swapped_explicit`。SCFusion v1 的原默认值可用 `spatial_feature_mode: none`、`use_band_split: false` 恢复，当前标准使用 `spin` 和 `true`。 |
+
+逐层消融的 `doa_injection_depth: K` 给前 K 层使用真实方向条件。后续层用 `zero_condition` 保留融合块并传入零条件，或用 `remove` 移除融合块。3D Probe 保持六层，K 小于 6 时默认只训练底座。将 `probe.train_on_partial_doa` 设为 `true` 可继续训练 CE 和六层读出头。只有底座的实验推理和可视化选择 `output_names: [model]`。
+
+旧实验从 `codes/` 的冻结脚本继续运行。将旧模型用于新实验时，按上表设置等效模型，在新训练配置中填写 `runtime.init_checkpoint` 严格加载权重。相同权重与输入的对照不依赖不同版本的参数初始化顺序。
+
 ### Probe 可视化
 
 在 [cfg_visualize_probe.yaml](configs/visualization/cfg_visualize_probe.yaml) 填写 Probe 实验目录、带参考的测试集 CSV 和 `sample_ids`，再运行 [二维或三维可视化入口](scripts/visualization/)。

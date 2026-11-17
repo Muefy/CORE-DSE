@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from utils.training.atomic_io import replace_file, read_json
+from utils.training.probe_training_config import probe_stage2_enabled
 
 import psutil
 import yaml
@@ -214,13 +215,11 @@ def _prepare_jobs(options, gpu_count):
         micro = OmegaConf.select(effective, "trainer.micro_batch_size", default=None)
         if type(epochs) is not int or epochs < 1:
             raise ValueError(f"任务 {name} 的 trainer.epochs 必须为正整数")
-        if kind is not None:
-            enabled = kind != "spatial_probe" or OmegaConf.select(effective, "network_config.doa_injection_depth", default=6) == 6
-            if enabled:
-                probe_epochs = OmegaConf.select(effective, "probe.epochs", default=None)
-                if type(probe_epochs) is not int or probe_epochs < 1:
-                    raise ValueError(f"任务 {name} 的 probe.epochs 必须为正整数")
-                epochs += probe_epochs
+        if probe_stage2_enabled(effective):
+            probe_epochs = OmegaConf.select(effective, "probe.epochs", default=None)
+            if type(probe_epochs) is not int or probe_epochs < 1:
+                raise ValueError(f"任务 {name} 的 probe.epochs 必须为正整数")
+            epochs += probe_epochs
         if type(batch) is not int or type(micro) is not int or min(batch, micro) < 1 or batch % (gpu_count * micro):
             raise ValueError(f"任务 {name} 的 global_batch_size 必须能被 GPU 数 × micro_batch_size 整除")
         fingerprint_config = definition.copy()
