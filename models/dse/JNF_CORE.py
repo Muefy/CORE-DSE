@@ -664,20 +664,7 @@ class FTJNF(nn.Module):
 class CORE(nn.Module):
     """组装标准 CORE-DSE 的频谱、IPD 粗提取器与 FT-JNF。
 
-    参数:
-        stft_length: STFT 窗长和 FFT 点数。
-        stft_shift: STFT 帧移。
-        n_channels: 输入麦克风通道数。
-        ce_hidden_dim: 每个 CE 分支的特征通道数。
-        num_blocks: 每个分支顺序堆叠的 条件融合块 数量。
-        spherical_order: ConditionEncoder 的球谐编码阶数。
-        num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
-        ffn_multiplier: LGM 的内部通道扩张倍数。
-        temporal_kernel_size: 时间轴卷积核大小。
-        conv_groups: 分组卷积组数；为 None 时采用深度卷积。
-        dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
-        ftjnf_n_lstm_hidden1, ftjnf_n_lstm_hidden2: FE 两层双向 LSTM 的单向隐藏维度。
-        ftjnf_dropout: FE 两层 LSTM 输出后的丢弃概率。
+    音频配置可按位置传入，其余配置按功能分组并使用关键字参数。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -689,22 +676,57 @@ class CORE(nn.Module):
 
     def __init__(
         self,
+        # 音频输入与 STFT
         stft_length: int = 512,
         stft_shift: int = 256,
         n_channels: int = 6,
-        ce_hidden_dim: int = 64,
+        *,
+
+        # 粗提取器（CE）分支
         num_blocks: int = 1,
+        ce_hidden_dim: int = 64,
+
+        # 方向编码与条件融合
         spherical_order: int = 5,
         num_heads: int = 4,
+
+        # 局部门控模块（LGM）
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
         conv_groups: int | None = 16,
         dropout: float = 0.0,
+
+        # 精细增强器（FE）
         ftjnf_n_lstm_hidden1: int = 256,
         ftjnf_n_lstm_hidden2: int = 128,
         ftjnf_dropout: float = 0.0,
     ):
-        """初始化方向条件前端、输入投影与 JNF 增强网络。"""
+        """按功能分组初始化 CORE-DSE，网络配置使用关键字参数。
+
+        音频输入与 STFT:
+            stft_length: STFT 窗长和 FFT 点数。
+            stft_shift: STFT 帧移。
+            n_channels: 输入麦克风通道数。
+
+        粗提取器（CE）分支:
+            num_blocks: 每个 CE 分支顺序堆叠的条件融合块数量。
+            ce_hidden_dim: 每个 CE 分支的特征通道数。
+
+        方向编码与条件融合:
+            spherical_order: 球谐编码阶数。
+            num_heads: TF-GCA 的注意力头数。
+
+        局部门控模块（LGM）:
+            ffn_multiplier: LGM 的内部通道扩张倍数。
+            temporal_kernel_size: LGM 时间轴卷积核大小。
+            conv_groups: LGM 分组卷积组数，None 表示深度卷积。
+            dropout: CE 条件融合层与 LGM 的丢弃概率。
+
+        精细增强器（FE）:
+            ftjnf_n_lstm_hidden1: FE 频率轴双向 LSTM 的单向隐藏维度。
+            ftjnf_n_lstm_hidden2: FE 时间轴双向 LSTM 的单向隐藏维度。
+            ftjnf_dropout: FE 两层 LSTM 输出后的丢弃概率，与 CE 的 dropout 独立。
+        """
         super().__init__()
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")

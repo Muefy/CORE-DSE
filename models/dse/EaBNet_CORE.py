@@ -1298,24 +1298,32 @@ class EaBNet(nn.Module):
 class CORE(nn.Module):
     """组装双分支粗提取器 CE 与 EaBNet 精细增强器 FE 的 CORE。
 
-    参数:
+    音频输入与 STFT:
         stft_length: STFT 窗长和 FFT 点数。
         stft_shift: STFT 帧移。
         n_channels: 输入麦克风通道数。
-        ce_hidden_dim: 每个 CE 分支的特征通道数。
+
+    粗提取器（CE）分支:
         num_blocks: 每个分支顺序堆叠的条件融合块数量。
+        ce_hidden_dim: 每个 CE 分支的特征通道数。
+
+    方向编码与条件融合:
         spherical_order: ConditionEncoder 的球谐编码阶数。
         num_heads: 每个条件融合块中 TF-GCA 的注意力头数。
+
+    局部门控模块（LGM）:
         ffn_multiplier: LGM 的内部通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
         dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
+
+    精细增强器（FE）:
         output_mode, bf_type: FE 输出模式和波束形成头，默认 mimo 和 lstm。
+        eabnet_bf_hidden_size: 选择 lstm 时两层 LSTM 的隐藏维度。
         eabnet_base_channels, eabnet_embed_dim: FE 的 U²-Net 通道数和嵌入维度。
+        eabnet_tcn_groups, eabnet_tcn_depth: S-TCM 组数和每组层数。
         eabnet_tcn_channels, eabnet_tcn_kernel_size: S-TCM 通道数和时间卷积核大小。
-        eabnet_tcn_depth, eabnet_tcn_groups: 每组 S-TCM 层数和组数。
-        eabnet_bf_hidden_size: R-BF 两层 LSTM 的隐藏维度。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1327,27 +1335,37 @@ class CORE(nn.Module):
 
     def __init__(
         self,
+        # 音频输入与 STFT
         stft_length: int = 512,
         stft_shift: int = 256,
         n_channels: int = 6,
-        ce_hidden_dim: int = 32,
+        *,
+
+        # 粗提取器（CE）分支
         num_blocks: int = 1,
+        ce_hidden_dim: int = 32,
+
+        # 方向编码与条件融合
         spherical_order: int = 5,
         num_heads: int = 4,
+
+        # 局部门控模块（LGM）
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         conv_groups: int | None = 16,
         dropout: float = 0.0,
+
+        # 精细增强器（FE）
         output_mode: str = "mimo",
         bf_type: str = "lstm",
+        eabnet_bf_hidden_size: int = 64,
         eabnet_base_channels: int = 64,
         eabnet_embed_dim: int = 64,
+        eabnet_tcn_groups: int = 3,
+        eabnet_tcn_depth: int = 6,
         eabnet_tcn_channels: int = 64,
         eabnet_tcn_kernel_size: int = 5,
-        eabnet_tcn_depth: int = 6,
-        eabnet_tcn_groups: int = 3,
-        eabnet_bf_hidden_size: int = 64,
     ):
         """构造固定双分支及因果 EaBNet 的标准模型。"""
         super().__init__()

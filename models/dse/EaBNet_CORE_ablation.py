@@ -1672,12 +1672,6 @@ class EaBNet(nn.Module):
 class CORE(nn.Module):
     """组装可选 CE 分支与 EaBNet 精细增强器 FE 的 CORE。
 
-    FE 参数:
-        eabnet_base_channels, eabnet_embed_dim: U²-Net 通道数和输出嵌入维度。
-        eabnet_tcn_channels, eabnet_tcn_kernel_size: S-TCM 通道数和时间卷积核大小。
-        eabnet_tcn_depth, eabnet_tcn_groups: 每组 S-TCM 层数和组数。
-        eabnet_bf_hidden_size: R-BF 两层 LSTM 的隐藏维度。
-
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
         target_dirs: 单位为度；球谐编码支持 [B] 方位角或 [B, 2] 方位角与
@@ -1690,47 +1684,59 @@ class CORE(nn.Module):
 
     def __init__(
         self,
+        # 音频输入与 STFT
         stft_length: int = 512,
         stft_shift: int = 256,
         sample_rate: int = 16000,
         n_channels: int = 6,
+        *,
+
+        # 粗提取器（CE）分支
         use_spectral_branch: bool = True,
         spectral_num_blocks: int = 1,
         spectral_ce_hidden_dim: int = 32,
         use_ipd_branch: bool = True,
         ipd_num_blocks: int = 1,
         ipd_ce_hidden_dim: int = 32,
+
+        # 方向编码与条件融合
         encoding_type: str = "spherical_harmonic",
+        spherical_order: int = 5,
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
-        spherical_order: int = 5,
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
+
+        # 局部门控模块（LGM）
         ffn_multiplier: int = 1,
         conv_mode: str = "T-GConv",
-        conv_groups: int | None = 16,
+        causal: bool = True,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
+        conv_groups: int | None = 16,
         dropout: float = 0.0,
+
+        # 精细增强器（FE）
         fe_projection_dim: int | None = None,
         output_mode: str = "mimo",
         bf_type: str = "lstm",
-        causal: bool = True,
+        eabnet_bf_hidden_size: int = 64,
         eabnet_base_channels: int = 64,
         eabnet_embed_dim: int = 64,
+        eabnet_tcn_groups: int = 3,
+        eabnet_tcn_depth: int = 6,
         eabnet_tcn_channels: int = 64,
         eabnet_tcn_kernel_size: int = 5,
-        eabnet_tcn_depth: int = 6,
-        eabnet_tcn_groups: int = 3,
-        eabnet_bf_hidden_size: int = 64,
     ):
         """初始化可配置的 CORE-DSE。
 
-        参数:
+        音频输入与 STFT:
             stft_length: STFT 窗长和 FFT 点数。
             stft_shift: STFT 帧移。
             sample_rate: 输入波形采样率，用于复指数 DOA 编码。
             n_channels: 输入麦克风通道数。
+
+        粗提取器（CE）分支:
             use_spectral_branch: 是否启用频谱分支。
             spectral_num_blocks: 频谱分支的 条件融合块 数量；为 0 时输出
                 原始特征。
@@ -1738,24 +1744,34 @@ class CORE(nn.Module):
             use_ipd_branch: 是否启用 IPD 分支。
             ipd_num_blocks: IPD 分支的 条件融合块 数量；为 0 时输出原始特征。
             ipd_ce_hidden_dim: IPD CE 分支的特征通道数。
+
+        方向编码与条件融合:
             encoding_type: DOA 条件编码类型，可选 one_hot、complex_exp、
                 fourier、spherical_harmonic。
+            spherical_order: 球谐编码阶数。
             one_hot_num_classes: one-hot 编码的方向类别数。
             fourier_order: Fourier 编码采用的最高展开阶数。
-            spherical_order: 球谐编码阶数。
             tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
                 standard_explicit、swapped_explicit、swapped_folded。
             num_heads: 每个条件融合块中 TF-GCA 的注意力头数。
+
+        局部门控模块（LGM）:
             ffn_multiplier: LGM 的内部通道扩张倍数。
             conv_mode: 两个分支共享的 LGM 卷积模式。
-            conv_groups: 分组卷积组数；为 None 时采用深度卷积。
+            causal: 是否对两个 CE 分支的时间卷积使用左侧因果填充。
             temporal_kernel_size: 时间轴卷积核大小。
             frequency_kernel_size: 频率轴卷积核大小。
+            conv_groups: 分组卷积组数；为 None 时采用深度卷积。
             dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
+
+        精细增强器（FE）:
             fe_projection_dim: 主干输入投影维度；为 None 时不使用投影。
             output_mode: EaBNet 输出模式，可选 "mimo" 或 "miso"。
             bf_type: EaBNet 波束形成头，可选 "lstm" 或 "cnn"。
-            causal: 是否对两个 CE 分支的时间卷积使用左侧因果填充。
+            eabnet_bf_hidden_size: 选择 lstm 时两层 LSTM 的隐藏维度。
+            eabnet_base_channels, eabnet_embed_dim: U²-Net 通道数和输出嵌入维度。
+            eabnet_tcn_groups, eabnet_tcn_depth: S-TCM 组数和每组层数。
+            eabnet_tcn_channels, eabnet_tcn_kernel_size: S-TCM 通道数和时间卷积核大小。
         """
         super().__init__()
         if stft_length <= 0:

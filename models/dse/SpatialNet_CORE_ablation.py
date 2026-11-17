@@ -1,6 +1,8 @@
 """SpatialNet-CORE 消融模型，仅在粗提取器注入可配置的方向条件。
 
 支持频谱/IPD 分支和 CE 旁路、DOA 编码、TF-GCA/FiLM、LGM 开关、FE 输入投影及主干配置。
+
+CORE 的音频参数保留位置接口，其余配置按 CE、方向条件、LGM 和 FE 分组并使用关键字传入。
 """
 
 import copy
@@ -1613,8 +1615,8 @@ class CORE(nn.Module):
     """组装可选频谱/IPD分支、CE 分支 与 SpatialNet 的 CORE-DSE。
 
     参数:
-        spatialnet_*: 主干的层数、维度、注意力与卷积配置，默认保持六层、128 维。
-        其余参数含义见 __init__。
+        音频输入与 STFT 保留位置传参，其余 CE、方向条件、LGM 和 FE 参数仅接受关键字。
+        各组参数的完整含义见 __init__。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1628,86 +1630,102 @@ class CORE(nn.Module):
 
     def __init__(
         self,
+        # 音频输入与 STFT
         stft_length: int = 512,
         stft_shift: int = 256,
         sample_rate: int = 16000,
         n_channels: int = 6,
+        *,
+
+        # 粗提取器（CE）分支
         use_spectral_branch: bool = True,
         spectral_num_blocks: int = 1,
         spectral_ce_hidden_dim: int = 64,
         use_ipd_branch: bool = True,
         ipd_num_blocks: int = 1,
         ipd_ce_hidden_dim: int = 64,
+
+        # 方向编码与条件融合
         encoding_type: str = "spherical_harmonic",
+        spherical_order: int = 5,
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
-        spherical_order: int = 5,
         condition_fusion_type: str = "tf_gca",
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
+
+        # 局部门控模块（LGM）
         use_lgm: bool = True,
         ffn_multiplier: int = 1,
         conv_mode: str = "T-GConv",
-        conv_groups: int | None = 16,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
+        conv_groups: int | None = 16,
         dropout: float = 0.0,
+
+        # 精细增强器（FE）
         fe_projection_dim: int | None = None,
         spatialnet_num_layers: int = 6,
         spatialnet_dim_hidden: int = 128,
         spatialnet_dim_ffn: int = 256,
         spatialnet_dim_squeeze: int = 4,
         spatialnet_num_heads: int = 4,
-        spatialnet_dropout: Tuple[float, float, float] = (0, 0, 0),
+        spatialnet_encoder_kernel_size: int = 5,
         spatialnet_kernel_size: Tuple[int, int] = (5, 3),
         spatialnet_conv_groups: Tuple[int, int] = (8, 8),
-        spatialnet_padding: str = "zeros",
         spatialnet_full_share: int = 0,
-        spatialnet_encoder_kernel_size: int = 5,
+        spatialnet_padding: str = "zeros",
+        spatialnet_dropout: Tuple[float, float, float] = (0, 0, 0),
     ):
-        """初始化可配置的 CORE-DSE。
+        """初始化按 CE、方向条件、LGM 和 FE 分组的模型配置。
 
-        参数:
-            stft_length: STFT 窗长和 FFT 点数。
-            stft_shift: STFT 帧移。
-            sample_rate: 输入波形采样率，用于复指数 DOA 编码。
+        音频输入与 STFT:
+            stft_length: STFT 窗长及 FFT 点数，单位为采样点。
+            stft_shift: STFT 帧移，单位为采样点。
+            sample_rate: 输入波形采样率，单位为 Hz。
             n_channels: 输入麦克风通道数。
+
+        粗提取器（CE）分支:
             use_spectral_branch: 是否启用频谱分支。
-            spectral_num_blocks: 频谱分支的 条件融合块 数量；为 0 时输出
-                原始特征。
-            spectral_ce_hidden_dim: 频谱 CE 分支的特征通道数。
-            use_ipd_branch: 是否启用 IPD 分支。
-            ipd_num_blocks: IPD 分支的 条件融合块 数量；为 0 时输出原始特征。
-            ipd_ce_hidden_dim: IPD CE 分支的特征通道数。
-            encoding_type: DOA 条件编码类型，可选 one_hot、complex_exp、
-                fourier、spherical_harmonic。
-            one_hot_num_classes: one-hot 编码的方向类别数。
-            fourier_order: Fourier 编码采用的最高展开阶数。
-            spherical_order: 球谐编码阶数。
-            condition_fusion_type: 条件融合块 的条件融合类型，可选 tf_gca
-                或 film；默认使用 tf_gca。
-            tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
-                standard_explicit、swapped_explicit、swapped_folded。
-            num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
+            spectral_num_blocks: 频谱分支中的条件融合块数；为 0 时旁路 CE 并输出原始频谱特征。
+            spectral_ce_hidden_dim: 频谱分支的隐藏特征通道数。
+            use_ipd_branch: 是否启用麦克风间相位差（IPD）分支。
+            ipd_num_blocks: IPD 分支中的条件融合块数；为 0 时旁路 CE 并输出原始 IPD 特征。
+            ipd_ce_hidden_dim: IPD 分支的隐藏特征通道数。
+
+        方向编码与条件融合:
+            encoding_type: 目标方向编码，可选 one_hot、complex_exp、fourier、spherical_harmonic。
+            spherical_order: 球谐方向编码的最高阶数。
+            one_hot_num_classes: one-hot 方向编码的类别数。
+            fourier_order: Fourier 方向编码的最高展开阶数。
+            condition_fusion_type: 方向条件融合类型，可选 tf_gca 或 film。
+            tf_gca_mode: TF-GCA 模式，可选 standard_folded、standard_explicit、
+                swapped_explicit、swapped_folded。
+            num_heads: 条件融合块的注意力头数，独立于 FE 主干的自注意力头数。
+
+        局部门控模块（LGM）:
             use_lgm: 是否在条件融合后启用 LGM。
-            ffn_multiplier: LGM 的内部通道扩张倍数。
-            conv_mode: 两个分支共享的 LGM 卷积模式。
-            conv_groups: 分组卷积组数；为 None 时采用深度卷积。
-            temporal_kernel_size: 时间轴卷积核大小。
-            frequency_kernel_size: 频率轴卷积核大小。
-            dropout: 两个 CE 分支中条件融合层与 LGM 的丢弃概率。
-            fe_projection_dim: 主干输入投影维度；为 None 时不使用投影。
-            spatialnet_num_layers: SpatialNet 主干层数，默认 6。
-            spatialnet_dim_hidden: 主干隐藏特征维度，默认 128。
-            spatialnet_dim_ffn: 主干时间卷积 FFN 的中间维度，默认 256。
-            spatialnet_dim_squeeze: 全频线性模块的压缩通道数，默认 4。
-            spatialnet_num_heads: 主干自注意力头数，独立于 CE 的 num_heads。
-            spatialnet_dropout: 主干注意力、时间 FFN 和全频模块的丢弃概率。
-            spatialnet_kernel_size: 主干频率卷积和时间卷积的核大小。
-            spatialnet_conv_groups: 主干频率卷积和时间卷积的分组数。
-            spatialnet_padding: 主干频率卷积的边界填充模式。
-            spatialnet_full_share: 编号大于该值的层共享前层全频线性参数；层编号从 0 开始。
+            ffn_multiplier: LGM 中间特征相对输入通道的扩张倍数。
+            conv_mode: LGM 的局部卷积模式。
+            temporal_kernel_size: LGM 时间轴卷积核大小。
+            frequency_kernel_size: LGM 频率轴卷积核大小。
+            conv_groups: LGM 局部卷积的分组数；None 表示使用深度卷积。
+            dropout: 条件融合层与 LGM 的丢弃概率。
+
+        精细增强器（FE）:
+            fe_projection_dim: FE 输入投影通道数；None 表示保持 CE 输出通道数。
+            spatialnet_num_layers: SpatialNet 主干层数。
+            spatialnet_dim_hidden: 主干隐藏特征维度。
+            spatialnet_dim_ffn: 主干时间卷积前馈网络的中间维度。
+            spatialnet_dim_squeeze: 全频线性模块的压缩通道数。
+            spatialnet_num_heads: 主干自注意力头数，独立于条件融合块的 num_heads。
             spatialnet_encoder_kernel_size: 主干输入时间卷积编码器的核大小。
+            spatialnet_kernel_size: 主干频率卷积和时间卷积各自的核大小。
+            spatialnet_conv_groups: 主干频率卷积和时间卷积各自的分组数。
+            spatialnet_full_share: 编号大于该值的层共享前层全频线性参数，层编号从 0 开始。
+                设为层数减 1 或更大时各层独立。
+            spatialnet_padding: 主干频率卷积的边界填充模式。
+            spatialnet_dropout: 主干自注意力、时间前馈和全频模块的三个丢弃概率。
         """
         super().__init__()
         if stft_length <= 0:

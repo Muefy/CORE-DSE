@@ -1,4 +1,6 @@
-"""SpatialNet-CORE 标准模型，支持粗提取方向条件和可配置的 SpatialNet 精增强主干。"""
+"""SpatialNet-CORE 标准模型，支持粗提取方向条件和可配置的 SpatialNet 精增强主干。
+CORE 的音频参数保留位置接口，其余配置按 CE、方向条件、LGM 和 FE 分组并使用关键字传入。
+"""
 
 import copy
 import math
@@ -1127,28 +1129,8 @@ class CORE(nn.Module):
     """使用双分支 CE 的固定方向融合与可配置 SpatialNet 精增强器。
 
     参数:
-        stft_length: STFT 窗长和 FFT 点数。
-        stft_shift: STFT 帧移。
-        n_channels: 输入麦克风通道数。
-        ce_hidden_dim: 每个 CE 分支的特征通道数。
-        num_blocks: 每个分支顺序堆叠的 条件融合块 数量。
-        spherical_order: ConditionEncoder 的球谐编码阶数。
-        num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
-        ffn_multiplier: LGM 的内部通道扩张倍数。
-        temporal_kernel_size: 时间轴卷积核大小。
-        conv_groups: 分组卷积组数；为 None 时采用深度卷积。
-        dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
-        spatialnet_num_layers: SpatialNet 主干层数，默认 6。
-        spatialnet_dim_hidden: 主干隐藏特征维度，默认 128。
-        spatialnet_dim_ffn: 主干时间卷积 FFN 的中间维度，默认 256。
-        spatialnet_dim_squeeze: 全频线性模块的压缩通道数，默认 4。
-        spatialnet_num_heads: 主干自注意力头数，独立于 CE 的 num_heads。
-        spatialnet_dropout: 主干注意力、时间 FFN 和全频模块的丢弃概率。
-        spatialnet_kernel_size: 主干频率卷积和时间卷积的核大小。
-        spatialnet_conv_groups: 主干频率卷积和时间卷积的分组数。
-        spatialnet_padding: 主干频率卷积的边界填充模式。
-        spatialnet_full_share: 编号大于该值的层共享前层全频线性参数；层编号从 0 开始。
-        spatialnet_encoder_kernel_size: 主干输入时间卷积编码器的核大小。
+        音频输入与 STFT 保留位置传参，其余 CE、方向条件、LGM 和 FE 参数仅接受关键字。
+        各组参数的完整含义见 __init__。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1160,30 +1142,74 @@ class CORE(nn.Module):
 
     def __init__(
         self,
+        # 音频输入与 STFT
         stft_length: int = 512,
         stft_shift: int = 256,
         n_channels: int = 6,
-        ce_hidden_dim: int = 64,
+        *,
+
+        # 粗提取器（CE）分支
         num_blocks: int = 1,
+        ce_hidden_dim: int = 64,
+
+        # 方向编码与条件融合
         spherical_order: int = 5,
         num_heads: int = 4,
+
+        # 局部门控模块（LGM）
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
         conv_groups: int | None = 16,
         dropout: float = 0.0,
+
+        # 精细增强器（FE）
         spatialnet_num_layers: int = 6,
         spatialnet_dim_hidden: int = 128,
         spatialnet_dim_ffn: int = 256,
         spatialnet_dim_squeeze: int = 4,
         spatialnet_num_heads: int = 4,
-        spatialnet_dropout: Tuple[float, float, float] = (0, 0, 0),
+        spatialnet_encoder_kernel_size: int = 5,
         spatialnet_kernel_size: Tuple[int, int] = (5, 3),
         spatialnet_conv_groups: Tuple[int, int] = (8, 8),
-        spatialnet_padding: str = "zeros",
         spatialnet_full_share: int = 0,
-        spatialnet_encoder_kernel_size: int = 5,
+        spatialnet_padding: str = "zeros",
+        spatialnet_dropout: Tuple[float, float, float] = (0, 0, 0),
     ):
-        """初始化固定方向融合的双分支 CE，并将主干参数传给 SpatialNet。"""
+        """初始化按 CE、方向条件、LGM 和 FE 分组的模型配置。
+
+        音频输入与 STFT:
+            stft_length: STFT 窗长及 FFT 点数，单位为采样点。
+            stft_shift: STFT 帧移，单位为采样点。
+            n_channels: 输入麦克风通道数。
+
+        粗提取器（CE）分支:
+            num_blocks: 每个 CE 分支中的条件融合块数。
+            ce_hidden_dim: 每个 CE 分支的隐藏特征通道数。
+
+        方向编码与条件融合:
+            spherical_order: 球谐方向编码的最高阶数。
+            num_heads: 条件融合块的注意力头数，独立于 FE 主干的自注意力头数。
+
+        局部门控模块（LGM）:
+            ffn_multiplier: LGM 中间特征相对输入通道的扩张倍数。
+            temporal_kernel_size: LGM 时间轴卷积核大小。
+            conv_groups: LGM 局部卷积的分组数；None 表示使用深度卷积。
+            dropout: 条件融合层与 LGM 的丢弃概率。
+
+        精细增强器（FE）:
+            spatialnet_num_layers: SpatialNet 主干层数。
+            spatialnet_dim_hidden: 主干隐藏特征维度。
+            spatialnet_dim_ffn: 主干时间卷积前馈网络的中间维度。
+            spatialnet_dim_squeeze: 全频线性模块的压缩通道数。
+            spatialnet_num_heads: 主干自注意力头数，独立于条件融合块的 num_heads。
+            spatialnet_encoder_kernel_size: 主干输入时间卷积编码器的核大小。
+            spatialnet_kernel_size: 主干频率卷积和时间卷积各自的核大小。
+            spatialnet_conv_groups: 主干频率卷积和时间卷积各自的分组数。
+            spatialnet_full_share: 编号大于该值的层共享前层全频线性参数，层编号从 0 开始。
+                设为层数减 1 或更大时各层独立。
+            spatialnet_padding: 主干频率卷积的边界填充模式。
+            spatialnet_dropout: 主干自注意力、时间前馈和全频模块的三个丢弃概率。
+        """
         super().__init__()
         encoding_type, conv_mode, frequency_kernel_size = "spherical_harmonic", "T-GConv", 3
         if stft_length <= 0:

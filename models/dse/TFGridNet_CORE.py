@@ -1411,15 +1411,26 @@ class TFGridNet(nn.Module):
 class CORE(nn.Module):
     """使用频谱和 IPD 双分支、球谐方向条件和 TF-GridNet 主干完成目标提取。
 
-    参数:
+    音频输入与 STFT:
         stft_length, stft_shift, sample_rate, n_channels: 频谱分析和输入配置。
-        spectral_num_blocks, ipd_num_blocks: 两个 CE 分支的正整数层数。
-        spectral_ce_hidden_dim, ipd_ce_hidden_dim: 两个 CE 分支的通道数。
+
+    粗提取器（CE）分支:
+        spectral_num_blocks, spectral_ce_hidden_dim: 频谱分支块数和隐藏维度。
+        ipd_num_blocks, ipd_ce_hidden_dim: IPD 分支块数和隐藏维度。
+
+    方向编码与条件融合:
         spherical_order, num_heads: 球谐阶数和 TF-GCA 注意力头数。
-        ffn_multiplier, conv_groups, temporal_kernel_size, frequency_kernel_size:
-            CE 中 LGM 的扩张倍数、分组数和卷积核宽度。
+
+    局部门控模块（LGM）:
+        ffn_multiplier, temporal_kernel_size, frequency_kernel_size, conv_groups:
+            CE 中 LGM 的扩张倍数、时频卷积核大小和分组数。
         dropout: CE 的丢弃概率。
-        tfgridnet_*: TF-GridNet 主干的层数、BLSTM、注意力和嵌入配置。
+
+    精细增强器（FE）:
+        tfgridnet_n_layers, tfgridnet_emb_dim: 主干块数和嵌入维度。
+        tfgridnet_lstm_hidden_units: 双向 LSTM 的单向隐藏维度。
+        tfgridnet_attn_n_head, tfgridnet_attn_qk_output_channel: 注意力头数与查询/键投影通道数。
+        tfgridnet_emb_ks, tfgridnet_emb_hs: 时频分块核大小和步长。
         tfgridnet_activation: FE 激活函数，当前仅支持 prelu。
         tfgridnet_eps: FE 各归一化层使用的稳定项。
 
@@ -1433,26 +1444,36 @@ class CORE(nn.Module):
 
     def __init__(
         self,
+        # 音频输入与 STFT
         stft_length: int = 512,
         stft_shift: int = 256,
         sample_rate: int = 16000,
         n_channels: int = 6,
+        *,
+
+        # 粗提取器（CE）分支
         spectral_num_blocks: int = 1,
         spectral_ce_hidden_dim: int = 64,
         ipd_num_blocks: int = 1,
         ipd_ce_hidden_dim: int = 64,
+
+        # 方向编码与条件融合
         spherical_order: int = 5,
         num_heads: int = 4,
+
+        # 局部门控模块（LGM）
         ffn_multiplier: int = 1,
-        conv_groups: int | None = 16,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
+        conv_groups: int | None = 16,
         dropout: float = 0.0,
+
+        # 精细增强器（FE）
         tfgridnet_n_layers: int = 2,
+        tfgridnet_emb_dim: int = 64,
         tfgridnet_lstm_hidden_units: int = 128,
         tfgridnet_attn_n_head: int = 4,
         tfgridnet_attn_qk_output_channel: int = 4,
-        tfgridnet_emb_dim: int = 64,
         tfgridnet_emb_ks: int = 2,
         tfgridnet_emb_hs: int = 1,
         tfgridnet_activation: str = "prelu",

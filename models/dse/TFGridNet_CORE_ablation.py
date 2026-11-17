@@ -1411,10 +1411,6 @@ class TFGridNet(nn.Module):
 class CORE(nn.Module):
     """组装可选 CE 分支与 TF-GridNet 精细增强器 FE 的 CORE。
 
-    FE 参数:
-        tfgridnet_activation: 激活函数，当前仅支持 prelu。
-        tfgridnet_eps: FE 各归一化层使用的稳定项。
-
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
         target_dirs: 单位为度；球谐编码支持 [B] 方位角或 [B, 2] 方位角与
@@ -1427,34 +1423,44 @@ class CORE(nn.Module):
 
     def __init__(
         self,
+        # 音频输入与 STFT
         stft_length: int = 512,
         stft_shift: int = 256,
         sample_rate: int = 16000,
         n_channels: int = 6,
+        *,
+
+        # 粗提取器（CE）分支
         use_spectral_branch: bool = True,
         spectral_num_blocks: int = 1,
         spectral_ce_hidden_dim: int = 64,
         use_ipd_branch: bool = True,
         ipd_num_blocks: int = 1,
         ipd_ce_hidden_dim: int = 64,
+
+        # 方向编码与条件融合
         encoding_type: str = "spherical_harmonic",
+        spherical_order: int = 5,
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
-        spherical_order: int = 5,
         tf_gca_mode: str = "swapped_explicit",
         num_heads: int = 4,
+
+        # 局部门控模块（LGM）
         ffn_multiplier: int = 1,
         conv_mode: str = "T-GConv",
-        conv_groups: int | None = 16,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
+        conv_groups: int | None = 16,
         dropout: float = 0.0,
+
+        # 精细增强器（FE）
         fe_projection_dim: int | None = None,
         tfgridnet_n_layers: int = 2,
+        tfgridnet_emb_dim: int = 64,
         tfgridnet_lstm_hidden_units: int = 128,
         tfgridnet_attn_n_head: int = 4,
         tfgridnet_attn_qk_output_channel: int = 4,
-        tfgridnet_emb_dim: int = 64,
         tfgridnet_emb_ks: int = 2,
         tfgridnet_emb_hs: int = 1,
         tfgridnet_activation: str = "prelu",
@@ -1462,11 +1468,13 @@ class CORE(nn.Module):
     ):
         """初始化可配置的 CORE-DSE。
 
-        参数:
+        音频输入与 STFT:
             stft_length: STFT 窗长和 FFT 点数。
             stft_shift: STFT 帧移。
             sample_rate: 输入波形采样率，用于复指数 DOA 编码。
             n_channels: 输入麦克风通道数。
+
+        粗提取器（CE）分支:
             use_spectral_branch: 是否启用频谱分支。
             spectral_num_blocks: 频谱分支的 条件融合块 数量；为 0 时输出
                 原始特征。
@@ -1474,22 +1482,33 @@ class CORE(nn.Module):
             use_ipd_branch: 是否启用 IPD 分支。
             ipd_num_blocks: IPD 分支的 条件融合块 数量；为 0 时输出原始特征。
             ipd_ce_hidden_dim: IPD CE 分支的特征通道数。
+
+        方向编码与条件融合:
             encoding_type: DOA 条件编码类型，可选 one_hot、complex_exp、
                 fourier、spherical_harmonic。
+            spherical_order: 球谐编码阶数。
             one_hot_num_classes: one-hot 编码的方向类别数。
             fourier_order: Fourier 编码采用的最高展开阶数。
-            spherical_order: 球谐编码阶数。
             tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
                 standard_explicit、swapped_explicit、swapped_folded。
             num_heads: 每个条件融合块中 TF-GCA 的注意力头数。
+
+        局部门控模块（LGM）:
             ffn_multiplier: LGM 的内部通道扩张倍数。
             conv_mode: 两个分支共享的 LGM 卷积模式。
-            conv_groups: 分组卷积组数；为 None 时采用深度卷积。
             temporal_kernel_size: 时间轴卷积核大小。
             frequency_kernel_size: 频率轴卷积核大小。
+            conv_groups: 分组卷积组数；为 None 时采用深度卷积。
             dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
+
+        精细增强器（FE）:
             fe_projection_dim: 主干输入投影维度；为 None 时不使用投影。
-            tfgridnet_*：TF-GridNet 主干的层数、BLSTM、注意力和嵌入配置。
+            tfgridnet_n_layers, tfgridnet_emb_dim: 主干块数和嵌入维度。
+            tfgridnet_lstm_hidden_units: 双向 LSTM 的单向隐藏维度。
+            tfgridnet_attn_n_head, tfgridnet_attn_qk_output_channel: 注意力头数与查询/键投影通道数。
+            tfgridnet_emb_ks, tfgridnet_emb_hs: 时频分块核大小和步长。
+            tfgridnet_activation: 激活函数，当前仅支持 prelu。
+            tfgridnet_eps: FE 各归一化层使用的稳定项。
         """
         super().__init__()
         if stft_length <= 0:

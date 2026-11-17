@@ -1503,9 +1503,7 @@ class FTJNF(nn.Module):
 class CORE(nn.Module):
     """组装可选频谱/IPD分支、CE 分支 与 FT-JNF 的 CORE-DSE。
 
-    FE 参数:
-        ftjnf_n_lstm_hidden1, ftjnf_n_lstm_hidden2: 两层双向 LSTM 的单向隐藏维度。
-        ftjnf_dropout: FE 两层 LSTM 输出后的丢弃概率，与 CE 的 dropout 独立。
+    音频配置可按位置传入，其余配置按功能分组并使用关键字参数。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1519,79 +1517,98 @@ class CORE(nn.Module):
 
     def __init__(
         self,
+        # 音频输入与 STFT
         stft_length: int = 512,
         stft_shift: int = 256,
         sample_rate: int = 16000,
         n_channels: int = 6,
+        *,
+
+        # 粗提取器（CE）分支
         use_spectral_branch: bool = True,
+        spectral_input_type: str = "multichannel_real_imag",
         spectral_num_blocks: int = 1,
         spectral_ce_hidden_dim: int = 64,
         use_ipd_branch: bool = True,
         ipd_num_blocks: int = 1,
         ipd_ce_hidden_dim: int = 64,
+
+        # 方向编码与条件融合
         encoding_type: str = "spherical_harmonic",
+        spherical_order: int = 5,
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
-        spherical_order: int = 5,
         condition_fusion_type: str = "tf_gca",
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
+
+        # 局部门控模块（LGM）
         use_lgm: bool = True,
         ffn_multiplier: float = 1.0,
         conv_mode: str = "T-GConv",
+        temporal_kernel_size: int = 5,
+        frequency_kernel_size: int = 3,
         conv_groups: int | None = 16,
         projection_groups: int = 1,
         use_channel_shuffle: bool = False,
         bypass_ratio: float = 0.0,
         use_low_rank_fusion: bool = False,
         low_rank_dim: int | None = 16,
-        temporal_kernel_size: int = 5,
-        frequency_kernel_size: int = 3,
         dropout: float = 0.0,
+
+        # 精细增强器（FE）
         fe_projection_dim: int | None = None,
-        spectral_input_type: str = "multichannel_real_imag",
         ftjnf_n_lstm_hidden1: int = 256,
         ftjnf_n_lstm_hidden2: int = 128,
         ftjnf_dropout: float = 0.0,
     ):
-        """初始化可配置的 CORE-DSE。
+        """按功能分组初始化 CORE-DSE，网络配置使用关键字参数。
 
-        参数:
+        音频输入与 STFT:
             stft_length: STFT 窗长和 FFT 点数。
             stft_shift: STFT 帧移。
-            sample_rate: 输入波形采样率，用于复指数 DOA 编码。
+            sample_rate: 输入波形采样率，用于方向特征计算。
             n_channels: 输入麦克风通道数。
+
+        粗提取器（CE）分支:
             use_spectral_branch: 是否启用频谱分支。
-            spectral_num_blocks: 频谱分支的 条件融合块 数量；为 0 时输出
-                原始特征。
+            spectral_input_type: multichannel_real_imag 使用所有麦克风的实部和虚部。
+                magnitude 和 real_imag 分别使用参考麦克风 Mic_0 的幅度和实虚部。
+            spectral_num_blocks: 频谱 CE 分支的条件融合块数量，0 表示旁路 CE。
             spectral_ce_hidden_dim: 频谱 CE 分支的特征通道数。
             use_ipd_branch: 是否启用 IPD 分支。
-            ipd_num_blocks: IPD 分支的 条件融合块 数量；为 0 时输出原始特征。
+            ipd_num_blocks: IPD CE 分支的条件融合块数量，0 表示旁路 CE。
             ipd_ce_hidden_dim: IPD CE 分支的特征通道数。
-            encoding_type: DOA 条件编码类型，可选 one_hot、complex_exp、
-                fourier、spherical_harmonic。
-            one_hot_num_classes: one-hot 编码的方向类别数。
-            fourier_order: Fourier 编码采用的最高展开阶数。
+
+        方向编码与条件融合:
+            encoding_type: 方向编码类型，可选 one_hot、complex_exp、fourier 或 spherical_harmonic。
             spherical_order: 球谐编码阶数。
+            one_hot_num_classes: one-hot 编码的方向类别数。
+            fourier_order: Fourier 编码的最高展开阶数。
             condition_fusion_type: 条件融合方式，可选 tf_gca、film 或 concat。
-            tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、
-                standard_explicit、swapped_explicit、swapped_folded。
-            num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
+            tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、standard_explicit、
+                swapped_folded 或 swapped_explicit。
+            num_heads: TF-GCA 的注意力头数。
+
+        局部门控模块（LGM）:
             use_lgm: 是否在条件融合后启用 LGM。
-            ffn_multiplier: LGM 的内部通道扩张倍数，可取正小数。
-            conv_mode: 两个分支共享的 LGM 卷积模式。
-            conv_groups: 分组卷积组数；为 None 时采用深度卷积。
-            projection_groups: 两个 1x1 投影共用的分组数，1 表示密集投影。
-            use_channel_shuffle: 是否在分组投影前启用 Channel Shuffle。
-            bypass_ratio: 旁路隐藏通道比例，0 表示不启用双路径。
-            use_low_rank_fusion: 是否启用输出投影前的低秩跨组融合。
-            low_rank_dim: 低秩跨组融合的中间通道数。
-            temporal_kernel_size: 时间轴卷积核大小。
-            frequency_kernel_size: 频率轴卷积核大小。
-            dropout: 两个 CE 分支中条件融合层与 LGM 的丢弃概率。
-            fe_projection_dim: 主干输入投影维度；为 None 时不使用投影。
-            spectral_input_type: multichannel_real_imag 使用各麦克风的实部和虚部。
-                magnitude 和 real_imag 分别使用 Mic_0 幅度和实虚部输入。
+            ffn_multiplier: LGM 的内部通道扩张倍数。
+            conv_mode: 两个 CE 分支共享的 LGM 卷积模式。
+            temporal_kernel_size: LGM 时间轴卷积核大小。
+            frequency_kernel_size: LGM 频率轴卷积核大小。
+            conv_groups: LGM 分组卷积组数，None 表示深度卷积。
+            projection_groups: LGM 两个 1x1 投影的分组数，1 表示密集投影。
+            use_channel_shuffle: 是否在 LGM 分组投影前启用 Channel Shuffle。
+            bypass_ratio: LGM 旁路隐藏通道比例，0 表示不启用双路径。
+            use_low_rank_fusion: 是否启用 LGM 输出投影前的低秩跨组融合。
+            low_rank_dim: LGM 低秩跨组融合的中间通道数。
+            dropout: CE 条件融合层与 LGM 的丢弃概率。
+
+        精细增强器（FE）:
+            fe_projection_dim: FE 输入投影维度，None 表示不使用投影。
+            ftjnf_n_lstm_hidden1: FE 频率轴双向 LSTM 的单向隐藏维度。
+            ftjnf_n_lstm_hidden2: FE 时间轴双向 LSTM 的单向隐藏维度。
+            ftjnf_dropout: FE 两层 LSTM 输出后的丢弃概率，与 CE 的 dropout 独立。
         """
         super().__init__()
         if stft_length <= 0:

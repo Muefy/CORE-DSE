@@ -314,9 +314,7 @@ class FTJNF(nn.Module):
 class CORE(nn.Module):
     """组装原始频谱与 DOA 特征双分支的 FT-JNF 增强模型。
 
-    FE 参数:
-        ftjnf_n_lstm_hidden1, ftjnf_n_lstm_hidden2: 两层双向 LSTM 的单向隐藏维度。
-        ftjnf_dropout: FE 两层 LSTM 输出后的丢弃概率。
+    音频配置可按位置传入，其余配置按功能分组并使用关键字参数。
 
     输入参数:
         noisy_td: [B, 6, samples] 的六通道时域波形。
@@ -327,19 +325,43 @@ class CORE(nn.Module):
 
     def __init__(
         self,
+        # 音频输入与 STFT
         stft_length: int = 512,
         stft_shift: int = 256,
         sample_rate: int = 16000,
         n_channels: int = 6,
+        *,
+
+        # 粗提取器（CE）分支
         use_spectral_branch: bool = True,
         use_doa_branch: bool = True,
         doa_feature_type: str = "beam",
+
+        # 精细增强器（FE）
         fe_projection_dim: int | None = 128,
         ftjnf_n_lstm_hidden1: int = 256,
         ftjnf_n_lstm_hidden2: int = 128,
         ftjnf_dropout: float = 0.0,
     ):
-        """初始化 v4 模型及其可选的 beam/phase_distance DOA 分支。"""
+        """按功能分组初始化 CORE-DSE，网络配置使用关键字参数。
+
+        音频输入与 STFT:
+            stft_length: STFT 窗长和 FFT 点数。
+            stft_shift: STFT 帧移。
+            sample_rate: 输入波形采样率，用于方向特征计算。
+            n_channels: 输入麦克风通道数。
+
+        粗提取器（CE）分支:
+            use_spectral_branch: 是否启用频谱分支。
+            use_doa_branch: 是否启用几何 DOA 特征分支。
+            doa_feature_type: 几何特征类型，可选 beam 或 phase_distance。
+
+        精细增强器（FE）:
+            fe_projection_dim: FE 输入投影维度，None 表示不使用投影。
+            ftjnf_n_lstm_hidden1: FE 频率轴双向 LSTM 的单向隐藏维度。
+            ftjnf_n_lstm_hidden2: FE 时间轴双向 LSTM 的单向隐藏维度。
+            ftjnf_dropout: FE 两层 LSTM 输出后的丢弃概率。
+        """
         super().__init__()
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
