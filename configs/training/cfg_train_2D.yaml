@@ -4,13 +4,20 @@ exp_info: |  # 可自由填写的多行实验描述
 network: JNF_CORE_v1  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
+  # 音频输入与 STFT
   stft_length: 512  # STFT 窗长及 FFT 点数
   stft_shift: 256  # STFT 帧移采样点数
   n_channels: 6  # 输入麦克风通道数
-  ce_hidden_dim: 64  # 粗提取器隐藏通道数
+
+  # 粗提取器（CE）分支
   num_blocks: 1  # 粗提取器处理块数
+  ce_hidden_dim: 64  # 粗提取器隐藏通道数
+
+  # 方向编码与条件融合
   spherical_order: 5  # 球谐方向编码阶数
   num_heads: 4  # 方向注意力头数
+
+  # 局部门控模块（LGM）
   ffn_multiplier: 1  # 局部门控前馈维度倍率
   temporal_kernel_size: 5  # 时间卷积核大小
   conv_groups: 16  # 时间卷积分组数

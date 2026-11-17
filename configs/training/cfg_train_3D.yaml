@@ -4,29 +4,38 @@ exp_info: |  # 可自由填写的多行实验描述
 network: SpatialNet_CORE_layerwise_ablation  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
+  # 音频输入与 STFT
   stft_length: 512  # STFT 窗长及 FFT 点数
   stft_shift: 256  # STFT 帧移采样点数
   sample_rate: 16000  # 模型实际音频采样率，单位 Hz
   n_channels: 6  # 输入麦克风通道数
+
+  # 粗提取器（CE）分支
   use_spectral_branch: true  # 启用频谱分支
   spectral_num_blocks: 1  # 频谱分支条件融合块数
   spectral_ce_hidden_dim: 64  # 频谱分支隐藏通道数
   use_ipd_branch: true  # 启用空间 IPD 分支
   ipd_num_blocks: 1  # 空间分支条件融合块数
   ipd_ce_hidden_dim: 64  # 空间分支隐藏通道数
+
+  # 方向编码与条件融合
   encoding_type: spherical_harmonic  # 条件方向编码方式
   spherical_order: 7  # 球谐方向编码阶数
   condition_fusion_type: tf_gca  # 前端与主干条件融合类型
   tf_gca_mode: standard_folded  # TF-GCA 计算方式
   num_heads: 4  # 前端与主干条件融合块的注意力头数
+
+  # 局部门控模块（LGM）
   use_lgm: true  # 条件融合后启用 LGM
   ffn_multiplier: 1.0  # LGM 隐藏通道扩张倍率
   conv_mode: T-GConv  # 前端与主干共用的 LGM 卷积模式
-  conv_groups: 16  # LGM 局部卷积分组数，null 使用深度卷积
   temporal_kernel_size: 5  # 时间卷积核大小
-  dropout: 0.0  # 条件融合层与 LGM 的丢弃概率
-  fe_projection_dim: null  # 主干输入投影维度，null 保持原维度
+  conv_groups: 16  # LGM 局部卷积分组数，null 使用深度卷积
   projection_groups: 2  # LGM 输入和输出投影的分组数
+  dropout: 0.0  # 条件融合层与 LGM 的丢弃概率
+
+  # 精细增强器（FE）
+  fe_projection_dim: null  # 主干输入投影维度，null 保持原维度
   spatialnet_num_layers: 6  # SpatialNet 主干层数
   spatialnet_dim_hidden: 128  # 主干隐藏特征维度
   spatialnet_dim_ffn: 256  # 主干时间卷积前馈层中间维度
