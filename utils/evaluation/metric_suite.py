@@ -1,14 +1,15 @@
-"""在 evaluation 目录统一离线评估指标、固定目标配对和失败记录，只读取显式共享权重。"""
+"""统一离线评估指标及失败记录，复用验证的 SI-SDR 源配对并读取显式共享权重。"""
 
 import copy
 import hashlib
 import importlib
 import importlib.metadata
-import itertools
 from pathlib import Path
 
 import numpy as np
 import torch
+
+from utils.evaluation.validation_metrics import match_predictions
 
 
 DEFAULT_METRICS = {
@@ -42,31 +43,6 @@ def _array(value, label):
     if value.ndim != 2 or min(value.shape) < 1 or not np.isfinite(value).all():
         raise ValueError(f"{label} 必须为非空、有限的二维波形")
     return np.ascontiguousarray(value)
-
-
-def match_predictions(prediction, targets):
-    """按去均值 SI-SDR 最大总分匹配1至5路源，仅确定一次评估排列。"""
-    from torchmetrics.functional.audio.sdr import scale_invariant_signal_distortion_ratio
-
-    prediction, targets = _array(prediction, "prediction[S,T]"), _array(targets, "targets[S,T]")
-    if prediction.shape != targets.shape or not 1 <= prediction.shape[0] <= 5:
-        raise ValueError("盲分离匹配要求预测和参考形状一致，且目标数为1至5")
-    if np.any(np.sum((targets - targets.mean(axis=-1, keepdims=True)) ** 2, axis=-1) <= 1e-8):
-        raise ValueError("盲分离匹配的有效参考包含静音或去均值后能量过低的源")
-    target_count = prediction.shape[0]
-    estimate, expected = torch.from_numpy(prediction), torch.from_numpy(targets)
-    with torch.inference_mode():
-        pairwise = scale_invariant_signal_distortion_ratio(
-            estimate[None, :, :].expand(target_count, -1, -1),
-            expected[:, None, :].expand(-1, target_count, -1), zero_mean=True,
-        ).numpy()
-    if not np.isfinite(pairwise).all():
-        raise ValueError("盲分离 SI-SDR 配对矩阵包含非有限值")
-    # 枚举顺序稳定；相同总分保留较早的排列。
-    permutation = max(itertools.permutations(range(target_count)), key=lambda order: sum(
-        float(pairwise[index, candidate]) for index, candidate in enumerate(order)
-    ))
-    return np.ascontiguousarray(prediction[list(permutation)]), list(permutation)
 
 
 class MetricSuite:

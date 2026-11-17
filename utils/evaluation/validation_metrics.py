@@ -1,6 +1,7 @@
-"""计算训练验证使用的逐 mixture PESQ 与 SI-SDR，固定参考资格并记录指标失败上下文。"""
+"""提供验证与离线评估共用的 SI-SDR 源配对，并计算逐 mixture 指标及失败记录。"""
 
 import hashlib
+import itertools
 
 import numpy as np
 import torch
@@ -8,8 +9,39 @@ import torch
 from utils.losses.loss_si_sdr import si_sdr_score
 
 
+def match_predictions(prediction, targets):
+    """按去均值 SI-SDR 最大总分匹配1至5路源，仅确定一次评估排列。"""
+    from torchmetrics.functional.audio.sdr import scale_invariant_signal_distortion_ratio
+
+    waveforms = []
+    for value, label in ((prediction, "prediction[S,T]"), (targets, "targets[S,T]")):
+        value = np.asarray(value, dtype=np.float32)
+        if value.ndim != 2 or min(value.shape) < 1 or not np.isfinite(value).all():
+            raise ValueError(f"{label} 必须为非空、有限的二维波形")
+        waveforms.append(np.ascontiguousarray(value))
+    prediction, targets = waveforms
+    if prediction.shape != targets.shape or not 1 <= prediction.shape[0] <= 5:
+        raise ValueError("盲分离匹配要求预测和参考形状一致，且目标数为1至5")
+    if np.any(np.sum((targets - targets.mean(axis=-1, keepdims=True)) ** 2, axis=-1) <= 1e-8):
+        raise ValueError("盲分离匹配的有效参考包含静音或去均值后能量过低的源")
+    target_count = prediction.shape[0]
+    estimate, expected = torch.from_numpy(prediction), torch.from_numpy(targets)
+    with torch.inference_mode():
+        pairwise = scale_invariant_signal_distortion_ratio(
+            estimate[None, :, :].expand(target_count, -1, -1),
+            expected[:, None, :].expand(-1, target_count, -1), zero_mean=True,
+        ).numpy()
+    if not np.isfinite(pairwise).all():
+        raise ValueError("盲分离 SI-SDR 配对矩阵包含非有限值")
+    # 枚举顺序稳定；相同总分保留较早的排列。
+    permutation = max(itertools.permutations(range(target_count)), key=lambda order: sum(
+        float(pairwise[index, candidate]) for index, candidate in enumerate(order)
+    ))
+    return np.ascontiguousarray(prediction[list(permutation)]), list(permutation)
+
+
 class SpeechMetrics:
-    """在同一预测与参考配对上计算指标，并按源平均为mixture级记录。"""
+    """按固定或 SI-SDR 配对计算全部指标，并按源平均为mixture级记录。"""
 
     def __init__(self, sample_rate=16000, zero_mean=True):
         """配置采样率与 SI-SDR 去均值选项，并初始化参考资格缓存。"""
@@ -56,11 +88,11 @@ class SpeechMetrics:
             raise ValueError("参考资格预检需要 [S,T] 波形及合法有效长度")
         return all(self._reference_status(waveform[:int(length)])[0] for waveform in targets)
 
-    def evaluate(self, prediction, batch):
-        """按有效长度逐目标计算指标，返回不会混用有效分母的mixture级记录。"""
+    def evaluate(self, prediction, batch, *, match_sources=False):
+        """按有效长度逐目标计算指标，盲分离可统一按 SI-SDR 配对全部指标。"""
         reference = batch["targets"]
         if prediction.shape != reference.shape or prediction.ndim != 3:
-            raise ValueError("指标输入必须为已对齐、形状一致的 [B,S,T] 波形")
+            raise ValueError("指标预测与参考必须均为形状一致的 [B,S,T] 波形")
         if int(batch["sample_rate"]) != self.sample_rate:
             raise ValueError("指标配置采样率与当前batch不一致")
         prediction = prediction.detach().cpu()
@@ -76,6 +108,12 @@ class SpeechMetrics:
             length = int(length)
             expected = reference[index, :, :length]
             estimated = prediction[index, :, :length]
+            if match_sources:
+                try:
+                    matched, _ = match_predictions(estimated.numpy(), expected.numpy())
+                except (RuntimeError, ValueError) as error:
+                    raise ValueError(f"SI-SDR 配对失败：{batch['sample_id'][index]}：{error}") from error
+                estimated = torch.from_numpy(matched)
             statuses = [self._reference_status(waveform.numpy()) for waveform in expected]
             eligible = all(status[0] for status in statuses)
             target_count = reference.shape[1]
