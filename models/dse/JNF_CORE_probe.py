@@ -1,4 +1,4 @@
-"""带 CE 特征、TF-GCA 门控和 CRM 掩码观测的独立 CoRE-DSE JNF Probe 模型。"""
+"""支持 FT-JNF 配置及 CE 特征、TF-GCA 门控和 CRM 掩码观测的 JNF Probe 模型。"""
 
 import copy
 import math
@@ -1530,6 +1530,10 @@ class FTJNF(nn.Module):
 class CORE(nn.Module):
     """组装可选频谱/IPD分支、CE 分支 与 FT-JNF 的 CORE-DSE。
 
+    FE 参数:
+        ftjnf_n_lstm_hidden1, ftjnf_n_lstm_hidden2: 两层双向 LSTM 的单向隐藏维度。
+        ftjnf_dropout: FE 两层 LSTM 输出后的丢弃概率，与 CE 的 dropout 独立。
+
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
         target_dirs: 单位为度；球谐编码支持 [B] 方位角或 [B, 2] 方位角与
@@ -1573,6 +1577,9 @@ class CORE(nn.Module):
         dropout: float = 0.0,
         fe_projection_dim: int | None = None,
         spectral_input_type: str = "multichannel_real_imag",
+        ftjnf_n_lstm_hidden1: int = 256,
+        ftjnf_n_lstm_hidden2: int = 128,
+        ftjnf_dropout: float = 0.0,
     ):
         """初始化可配置的 CORE-DSE。
 
@@ -1826,7 +1833,15 @@ class CORE(nn.Module):
                 fe_projection_dim,
                 kernel_size=1,
             )
-        self.ft_jnf = FTJNF(input_dim=self.fe_input_dim)
+        self.ftjnf_n_lstm_hidden1 = ftjnf_n_lstm_hidden1
+        self.ftjnf_n_lstm_hidden2 = ftjnf_n_lstm_hidden2
+        self.ftjnf_dropout = ftjnf_dropout
+        self.ft_jnf = FTJNF(
+            input_dim=self.fe_input_dim,
+            n_lstm_hidden1=ftjnf_n_lstm_hidden1,
+            n_lstm_hidden2=ftjnf_n_lstm_hidden2,
+            dropout=ftjnf_dropout,
+        )
         # 捕获结果只用于分析，默认不产生额外的 CPU 缓存。
         self.capture_gates = False
         self.capture_masks = False
@@ -2074,7 +2089,10 @@ class CORE(nn.Module):
             f"tf_gca_mode={self.tf_gca_mode!r}, "
             f"use_lgm={self.use_lgm}, "
             f"ce_output_dim={self.ce_output_dim}, "
-            f"fe_input_dim={self.fe_input_dim}"
+            f"fe_input_dim={self.fe_input_dim}, "
+            f"ftjnf_n_lstm_hidden1={self.ftjnf_n_lstm_hidden1}, "
+            f"ftjnf_n_lstm_hidden2={self.ftjnf_n_lstm_hidden2}, "
+            f"ftjnf_dropout={self.ftjnf_dropout}"
         )
 
 

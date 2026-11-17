@@ -71,6 +71,10 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 
 MACs 统计网络本体，包括卷积、全连接、循环层、支持的模块激活与归一化，以及补计的注意力矩阵乘法和分组全频线性映射；不计 STFT/iSTFT、复数掩码反解、逐点复乘与缩放，以及 EaBNet 末端复数波束形成的信号恢复运算。四个模型仅打印整体统计，不拆分模块。
 
+[SoundCompass.py](models/dse/SoundCompass.py) 也可直接运行并打印整体 MACs 和参数量，默认统计 16 kHz、一秒、批量大小 1 的六麦输入。其 `args` 可设置 CUDA 设备、音频长度、批大小和网络参数，统计使用官方 Mamba/FlashAttention 后端及 BF16 自动混合精度，包含 Gabor 窗参数预测网络、子带条件、DeepASA 和两个解码头。FlashAttention 和 Mamba-2 的融合运算另行补计；SSD 按实际序列长度估算稠密分块 MACs，不代表含内核填充及因果剪枝的硬件指令数，不计 FFT/iSTFT、高斯窗逐点生成、SPIN、球谐编码和复频谱恢复。
+
+DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spatialnet_*`，JNF 使用 `ftjnf_*`，EaBNet 使用 `eabnet_*`，TFGridNet 使用 `tfgridnet_*`。省略这些参数时保持原网络结构；JNF 的 `ftjnf_dropout` 独立于粗提取器的 `dropout`。SCFusion 和 DSENet 保持原有完整主干接口。
+
 训练会在启动 GPU worker 前统一校验训练、验证 CSV 及全部候选音频路径，并在本机临时目录准备索引。各 GPU 进程和 Probe 两阶段复用本次结果，无须新增配置；每次重新启动任务都会重新校验。启动终端仅提示数据准备完成、模型与并行设置就绪及首批训练数据就绪，Probe 按底座和探针阶段分别提示，不显示索引实时进度。任务执行期间应保持 CSV、WAV 和符号链接不变。完整协调进度与耗时见实验的 `logs/startup.log`，各进程初始化及首批等待见 `logs/startup/rank_<rank>.log`。这些临时索引不进入检查点身份，也不会用于后续自动推理。
 
 新建实验的 TensorBoard 按 `01_Loss` 总损失、`02_Quality` 总体效果、`03_Probe` 各头误差、`04_Optimization` 优化状态、`05_Breakdown` 细分效果、`06_Timing` 耗时排序。分类内依次显示验证与训练损失、SI-SDR 与 PESQ、`ce` 与 `layer_1`～`layer_6` 的验证及训练 MSE、学习率与梯度范数、按说话人数和目标数量递增排列的细分 loss/SI-SDR/PESQ，以及整轮/训练/验证耗时；未知人数分组放最后。Probe 第二阶段的总损失标签使用 `valid_mse_total`、`train_mse_total`。只展示实际存在且有限的白名单指标，不绘制样本数、目标查询数、有效 PESQ 数、丢弃数、累计更新次数和其他未知字段；完整数据仍保留在 CSV 与检查点中。新分类沿用每轮一次的写入频率，不改变 run 或 epoch 横轴，不新增配置参数；布局版本随新实验快照保存，旧实验续训及完成态日志修复继续沿用原标签，不迁移历史 events。

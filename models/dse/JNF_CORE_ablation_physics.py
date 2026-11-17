@@ -1,7 +1,7 @@
 """CoRE-DSE JNF 物理特征消融模型，使用原始频谱与几何 DOA 特征。
 
 本脚本仅保留原始多通道复数频谱分支、beam/phase_distance 二选一的
-DOA 特征分支、主干输入投影和 FT-JNF 主干，用于对比不同 DOA 融合方式。
+DOA 特征分支、主干输入投影和可配置 FT-JNF，用于对比不同 DOA 融合方式。
 """
 
 import copy
@@ -314,6 +314,10 @@ class FTJNF(nn.Module):
 class CORE(nn.Module):
     """组装原始频谱与 DOA 特征双分支的 FT-JNF 增强模型。
 
+    FE 参数:
+        ftjnf_n_lstm_hidden1, ftjnf_n_lstm_hidden2: 两层双向 LSTM 的单向隐藏维度。
+        ftjnf_dropout: FE 两层 LSTM 输出后的丢弃概率。
+
     输入参数:
         noisy_td: [B, 6, samples] 的六通道时域波形。
         target_dirs: [B] 的水平面目标方位角，单位为度；DOA 分支关闭时可为 None。
@@ -331,6 +335,9 @@ class CORE(nn.Module):
         use_doa_branch: bool = True,
         doa_feature_type: str = "beam",
         fe_projection_dim: int | None = 128,
+        ftjnf_n_lstm_hidden1: int = 256,
+        ftjnf_n_lstm_hidden2: int = 128,
+        ftjnf_dropout: float = 0.0,
     ):
         """初始化 v4 模型及其可选的 beam/phase_distance DOA 分支。"""
         super().__init__()
@@ -415,7 +422,15 @@ class CORE(nn.Module):
                 fe_projection_dim,
                 kernel_size=1,
             )
-        self.ft_jnf = FTJNF(input_dim=self.fe_input_dim)
+        self.ftjnf_n_lstm_hidden1 = ftjnf_n_lstm_hidden1
+        self.ftjnf_n_lstm_hidden2 = ftjnf_n_lstm_hidden2
+        self.ftjnf_dropout = ftjnf_dropout
+        self.ft_jnf = FTJNF(
+            input_dim=self.fe_input_dim,
+            n_lstm_hidden1=ftjnf_n_lstm_hidden1,
+            n_lstm_hidden2=ftjnf_n_lstm_hidden2,
+            dropout=ftjnf_dropout,
+        )
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
         """将 [B, 6, samples] 时域信号转换为 [B, 6, F, T] 复数 STFT。"""
@@ -514,7 +529,10 @@ class CORE(nn.Module):
             f"use_doa_branch={self.use_doa_branch}, "
             f"doa_feature_type={self.doa_feature_type!r}, "
             f"feature_fusion_output_dim={self.feature_fusion_output_dim}, "
-            f"fe_input_dim={self.fe_input_dim}"
+            f"fe_input_dim={self.fe_input_dim}, "
+            f"ftjnf_n_lstm_hidden1={self.ftjnf_n_lstm_hidden1}, "
+            f"ftjnf_n_lstm_hidden2={self.ftjnf_n_lstm_hidden2}, "
+            f"ftjnf_dropout={self.ftjnf_dropout}"
         )
 
 

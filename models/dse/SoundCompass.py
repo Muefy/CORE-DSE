@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""SoundCompass DoA before FA 的六麦单通道适配。
+"""SoundCompass DoA before FA 的六麦单通道适配及整体模型复杂度统计。
 
 依据 Dayun Choi 与 Jung-Woo Choi 的 SoundCompass 实现，保留 Gabor 分析、
 参考麦归一化、方向条件和 DeepASA，并分别预测 mic0 的直达声和反射声。
@@ -9,6 +9,7 @@ https://github.com/ChoiShio/SoundCompass
 许可证见 models/licenses/SoundCompass.txt。
 """
 
+import copy
 import math
 from functools import partial
 
@@ -756,6 +757,14 @@ class SoundCompass(nn.Module):
     按项目约定以正 Y 轴为方位零度并朝正 X 轴增加。
     默认输出 [B,T] 的完整混响波形。return_components=True 时返回
     分别为 [B,T] 的 (直达声, 反射声)。
+
+    参数:
+        stft_length, stft_shift: Gabor 分析的 FFT 点数与帧移。
+        n_channels, sample_rate: 麦克风数量与音频采样率。
+        emb_dim, n_layers, hidden_dim: DeepASA 特征维度、层数与前馈维度。
+        n_head, emb_ks, emb_hs: 注意力头数及主干分块核与步长。
+        sh_order, n_bands: 球谐方向编码阶数与重叠子带数量。
+        dropout, eps: 主干丢弃概率与归一化数值稳定项。
     """
 
     required_device = "cuda"
@@ -866,3 +875,173 @@ class SoundCompass(nn.Module):
         estimates = torch.view_as_complex(real_pairs.permute(0, 1, 4, 3, 2).float().contiguous())
         direct, reflection = self.stft.inverse(estimates * level, noisy_td.shape[-1]).unbind(1)
         return (direct, reflection) if return_components else direct + reflection
+
+
+class SoundCompassComplexityProfiler:
+    """使用真实 CUDA 后端统计 SoundCompass 整体 MACs 和参数量。
+
+    参数:
+        model: 待统计的 SoundCompass 实例，统计时使用独立副本。
+        n_samples: 输入采样点数，默认对应 16 kHz 下的一秒音频。
+        batch_size: 报告对应的批大小，MACs 随其线性缩放。
+        device: 统计设备，缺省沿用模型 CUDA 设备或使用 cuda:0。
+
+    统计边界:
+        包含 Gabor 窗参数预测网络、子带条件、DeepASA 和两个解码头；
+        不计 FFT/iSTFT、高斯窗逐点生成、SPIN、球谐编码及复频谱恢复。
+        FlashAttention 补计 QK/AV 乘加；Mamba-2 按真实序列长度和
+        chunk_size 估算稠密 SSD 分块计算，不计内核填充及因果剪枝细节。
+    """
+
+    class _WaveformWrapper(nn.Module):
+        """固定合法目标方向，将双输入模型适配为单波形输入。"""
+
+        def __init__(self, model):
+            """保存模型和不参与训练的方向条件。"""
+            super().__init__()
+            self.model = model
+            self.register_buffer("target_dirs", torch.zeros(1, 2))
+
+        def forward(self, waveform):
+            """执行包含直达声与反射声两路解码的完整前向。"""
+            return self.model(waveform, self.target_dirs.expand(waveform.shape[0], -1))
+
+    def __init__(self, model, n_samples=16000, batch_size=1, device=None):
+        """校验统计规模，保持原模型的参数、设备、模式和梯度不变。"""
+        if not isinstance(model, SoundCompass):
+            raise TypeError("model 必须是 SoundCompass 实例")
+        for name, value in (("n_samples", n_samples), ("batch_size", batch_size)):
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} 必须为正整数")
+        model_device = next(model.parameters()).device
+        self.device = torch.device(device) if device is not None else (
+            model_device if model_device.type == "cuda" else torch.device("cuda:0")
+        )
+        if self.device.type != "cuda":
+            raise ValueError("SoundCompass 整体统计需要官方 CUDA 后端")
+        self.model, self.n_samples, self.batch_size = model, n_samples, batch_size
+
+    @staticmethod
+    def _norm_macs_hook(module, inputs, output):
+        """沿用原生仿射归一化计数，并补充 AdaNorm 的逐点门控。"""
+        del output
+        factor = 4 if isinstance(module, AdaNorm) else 2
+        module.__flops__ += factor * inputs[0].numel()
+
+    @staticmethod
+    def _mamba_macs_hook(module, inputs, output):
+        """完整替代融合 Mamba 计数，避免遗漏或重复其内部卷积和投影。"""
+        del output
+        batch, length, _ = inputs[0].shape
+        tokens = batch * length
+        linear = tokens * (
+            module.in_proj.in_features * module.in_proj.out_features
+            + module.out_proj.in_features * module.out_proj.out_features
+        )
+        for projection in (module.in_proj, module.out_proj):
+            if projection.bias is not None:
+                linear += tokens * projection.out_features
+        convolution = tokens * module.conv1d.out_channels * (
+            module.d_conv + int(module.conv1d.bias is not None)
+        )
+        full_chunks, remainder = divmod(length, module.chunk_size)
+        chunks = full_chunks + int(remainder > 0)
+        squared_lengths = full_chunks * module.chunk_size ** 2 + remainder ** 2
+        # SSD 的 CB/局部扫描矩阵、块状态写入和读出、跨块递推。
+        scan = batch * (
+            (module.ngroups * module.d_state + module.d_inner) * squared_lengths
+            + 2 * length * module.d_inner * module.d_state
+            + chunks * module.d_inner * module.d_state
+        )
+        # dt 缩放、D 跳连和带门控的 RMSNorm，卷积 SiLU 按逐点激活计。
+        elementwise = 6 * tokens * module.d_inner + tokens * module.conv1d.out_channels
+        module.__flops__ += int(linear + convolution + scan + elementwise)
+
+    def profile(self):
+        """在 CUDA 副本上统计整体网络，返回未经单位换算的总计。"""
+        try:
+            from ptflops import get_model_complexity_info
+        except ImportError as error:
+            raise ImportError("复杂度统计需要安装 ptflops") from error
+
+        with torch.cuda.device(self.device):
+            validate_official_dependencies()
+            device_index = torch.cuda.current_device()
+            model = copy.deepcopy(self.model).to(self.device).float().eval()
+            wrapper = self._WaveformWrapper(model).to(self.device)
+            extra_macs = [0]
+            handles = []
+
+            def count_functional(module, inputs, output):
+                """补充融合注意力及网络内未封装成层的条件门控乘加。"""
+                if isinstance(module, Attention):
+                    batch, length, _ = inputs[0].shape
+                    extra_macs[0] += 2 * batch * module.heads * length ** 2 * module.head_dim
+                elif isinstance(module, BandSplitEnc):
+                    batch, _, times, _ = inputs[0].shape
+                    bins = sum(end - start for start, end in module.bandsplits)
+                    extra_macs[0] += batch * module.target_dim * times * bins
+                elif isinstance(module, (GatedConv, RefinedFiLM)):
+                    extra_macs[0] += output.numel()
+                elif isinstance(module, DeepASA):
+                    extra_macs[0] += inputs[0].numel()
+
+            def create_input(input_res):
+                """使用有限的零波形，保持统计前向和原始随机流独立。"""
+                return torch.zeros((1, *input_res), device=self.device)
+
+            hooks = {
+                AdaNorm: self._norm_macs_hook,
+                LayerNormalization4D: self._norm_macs_hook,
+                _RMSNorm: self._norm_macs_hook,
+                _BlockCompatibleMamba2Simple: self._mamba_macs_hook,
+            }
+            try:
+                for module in model.modules():
+                    if isinstance(module, (Attention, BandSplitEnc, GatedConv, RefinedFiLM, DeepASA)):
+                        handles.append(module.register_forward_hook(count_functional))
+                with torch.no_grad(), torch.random.fork_rng(devices=[device_index]), torch.autocast(
+                    device_type="cuda", dtype=torch.bfloat16,
+                ):
+                    macs, _ = get_model_complexity_info(
+                        wrapper, (model.n_channels, self.n_samples),
+                        input_constructor=create_input, custom_modules_hooks=hooks,
+                        as_strings=False, print_per_layer_stat=False, verbose=False,
+                        backend="pytorch", backend_specific_config={"count_functional": False},
+                    )
+                if macs is None or not math.isfinite(macs) or macs <= 0:
+                    raise RuntimeError("ptflops 未返回有效的 SoundCompass 整体 MACs")
+                return {
+                    "total_macs": int(round((macs + extra_macs[0]) * self.batch_size)),
+                    "total_params": sum(parameter.numel() for parameter in self.model.parameters()),
+                }
+            finally:
+                for handle in handles:
+                    handle.remove()
+
+    def print_report(self):
+        """仅打印整体 MACs/参数量表，不展开前端或主干分项。"""
+        stats = self.profile()
+        print("Total Complexity (ptflops + fused-op estimates) · SoundCompass")
+        print(f"Input: [{self.batch_size}, {self.model.n_channels}, {self.n_samples}] "
+              f"| duration={self.n_samples / self.model.sample_rate:.3f} s | device={self.device}")
+        print(f"{'Module':24s} | {'MACs (G)':>10s} | {'Params (M)':>10s}")
+        print(f"{'-' * 24}-+-{'-' * 10}-+-{'-' * 10}")
+        print(f"{'Total':24s} | {stats['total_macs'] / 1e9:10.3f} | "
+              f"{stats['total_params'] / 1e6:10.3f}\n")
+        return stats
+
+
+if __name__ == "__main__":
+    args = {
+        "seed": 10,  # 复杂度自检的随机种子。
+        "device": "cuda:0",  # 官方 Mamba/FlashAttention 所需的 CUDA 设备。
+        "n_samples": 16000,  # 输入音频采样点数，默认对应一秒语音。
+        "batch_size": 1,  # 报告对应的输入批大小。
+        "network_config": {},  # 覆盖 SoundCompass 主类的默认网络参数。
+    }
+    torch.manual_seed(args["seed"])
+    model = SoundCompass(**args["network_config"]).to(args["device"]).eval()
+    SoundCompassComplexityProfiler(
+        model, n_samples=args["n_samples"], batch_size=args["batch_size"], device=args["device"],
+    ).print_report()

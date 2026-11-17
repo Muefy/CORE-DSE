@@ -1,4 +1,4 @@
-"""SpatialNet-CORE 标准模型，仅在频谱和 IPD 的粗提取分支注入方向条件。"""
+"""SpatialNet-CORE 标准模型，支持粗提取方向条件和可配置的 SpatialNet 精增强主干。"""
 
 import copy
 import math
@@ -979,22 +979,71 @@ class SpatialNet(nn.Module):
         full_share: int = 0,
         encoder_kernel_size: int = 5,
     ):
-        """初始化频域精增强主干。"""
+        """校验主干的维度、注意力与卷积配置，并初始化频域精增强器。"""
         super().__init__()
 
-        if input_dim <= 0:
-            raise ValueError(f"input_dim 必须为正数，当前为 {input_dim}")
-        if num_freqs <= 0:
-            raise ValueError(f"num_freqs 必须为正数，当前为 {num_freqs}")
-        if num_layers <= 0:
-            raise ValueError(f"num_layers 必须为正数，当前为 {num_layers}")
-        if dim_hidden <= 0:
-            raise ValueError(f"dim_hidden 必须为正数，当前为 {dim_hidden}")
+        positive_dimensions = {
+            "input_dim": input_dim,
+            "num_freqs": num_freqs,
+            "num_layers": num_layers,
+            "dim_hidden": dim_hidden,
+            "dim_ffn": dim_ffn,
+            "dim_squeeze": dim_squeeze,
+            "num_heads": num_heads,
+            "encoder_kernel_size": encoder_kernel_size,
+        }
+        for name, value in positive_dimensions.items():
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ValueError(f"SpatialNet {name} 必须为正整数，当前为 {value}")
+        if dim_hidden % num_heads != 0:
+            raise ValueError("SpatialNet dim_hidden 必须能被 num_heads 整除")
+        if not isinstance(full_share, int) or isinstance(full_share, bool):
+            raise ValueError(f"SpatialNet full_share 必须为整数，当前为 {full_share}")
+        sequence_values = {}
+        for name, values, length in (
+            ("dropout", dropout, 3),
+            ("kernel_size", kernel_size, 2),
+            ("conv_groups", conv_groups, 2),
+        ):
+            try:
+                values = tuple(values)
+            except TypeError as error:
+                raise ValueError(f"SpatialNet {name} 必须包含 {length} 个值") from error
+            if len(values) != length:
+                raise ValueError(f"SpatialNet {name} 必须包含 {length} 个值")
+            sequence_values[name] = values
+        dropout = sequence_values["dropout"]
+        kernel_size = sequence_values["kernel_size"]
+        conv_groups = sequence_values["conv_groups"]
+        if any(
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+            or not 0.0 <= value <= 1.0
+            for value in dropout
+        ):
+            raise ValueError("SpatialNet dropout 的三个值必须位于 [0, 1]")
+        for name, values in (("kernel_size", kernel_size), ("conv_groups", conv_groups)):
+            if any(not isinstance(value, int) or isinstance(value, bool) or value <= 0 for value in values):
+                raise ValueError(f"SpatialNet {name} 的两个值必须为正整数")
+        if dim_hidden % conv_groups[0] != 0 or dim_ffn % conv_groups[1] != 0:
+            raise ValueError("SpatialNet dim_hidden 和 dim_ffn 必须分别能被频率、时间卷积分组数整除")
+        if padding not in ("zeros", "reflect", "replicate", "circular"):
+            raise ValueError(f"SpatialNet padding 不支持 {padding!r}")
 
         self.input_dim = input_dim
         self.num_freqs = num_freqs
         self.num_layers = num_layers
         self.dim_hidden = dim_hidden
+        self.dim_ffn = dim_ffn
+        self.dim_squeeze = dim_squeeze
+        self.num_heads = num_heads
+        self.dropout = dropout
+        self.kernel_size = kernel_size
+        self.conv_groups = conv_groups
+        self.padding = padding
+        self.full_share = full_share
+        self.encoder_kernel_size = encoder_kernel_size
 
         # Encoder: 1D conv along time axis, each freq bin independently.
         self.encoder = nn.Conv1d(
@@ -1075,7 +1124,7 @@ class SpatialNet(nn.Module):
         return torch.complex(real_output[:, 0, ...], real_output[:, 1, ...])
 
 class CORE(nn.Module):
-    """使用双分支 CE 的固定方向融合与原始 SpatialNet 精增强器。
+    """使用双分支 CE 的固定方向融合与可配置 SpatialNet 精增强器。
 
     参数:
         stft_length: STFT 窗长和 FFT 点数。
@@ -1089,6 +1138,17 @@ class CORE(nn.Module):
         temporal_kernel_size: 时间轴卷积核大小。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
         dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
+        spatialnet_num_layers: SpatialNet 主干层数，默认 6。
+        spatialnet_dim_hidden: 主干隐藏特征维度，默认 128。
+        spatialnet_dim_ffn: 主干时间卷积 FFN 的中间维度，默认 256。
+        spatialnet_dim_squeeze: 全频线性模块的压缩通道数，默认 4。
+        spatialnet_num_heads: 主干自注意力头数，独立于 CE 的 num_heads。
+        spatialnet_dropout: 主干注意力、时间 FFN 和全频模块的丢弃概率。
+        spatialnet_kernel_size: 主干频率卷积和时间卷积的核大小。
+        spatialnet_conv_groups: 主干频率卷积和时间卷积的分组数。
+        spatialnet_padding: 主干频率卷积的边界填充模式。
+        spatialnet_full_share: 编号大于该值的层共享前层全频线性参数；层编号从 0 开始。
+        spatialnet_encoder_kernel_size: 主干输入时间卷积编码器的核大小。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1111,8 +1171,19 @@ class CORE(nn.Module):
         temporal_kernel_size: int = 5,
         conv_groups: int | None = 16,
         dropout: float = 0.0,
+        spatialnet_num_layers: int = 6,
+        spatialnet_dim_hidden: int = 128,
+        spatialnet_dim_ffn: int = 256,
+        spatialnet_dim_squeeze: int = 4,
+        spatialnet_num_heads: int = 4,
+        spatialnet_dropout: Tuple[float, float, float] = (0, 0, 0),
+        spatialnet_kernel_size: Tuple[int, int] = (5, 3),
+        spatialnet_conv_groups: Tuple[int, int] = (8, 8),
+        spatialnet_padding: str = "zeros",
+        spatialnet_full_share: int = 0,
+        spatialnet_encoder_kernel_size: int = 5,
     ):
-        """初始化固定球谐编码、TF-GCA 和时间卷积 LGM 的双分支 CE。"""
+        """初始化固定方向融合的双分支 CE，并将主干参数传给 SpatialNet。"""
         super().__init__()
         encoding_type, conv_mode, frequency_kernel_size = "spherical_harmonic", "T-GConv", 3
         if stft_length <= 0:
@@ -1192,7 +1263,29 @@ class CORE(nn.Module):
         self.spatial_net = SpatialNet(
             input_dim=self.ce_output_dim,
             num_freqs=stft_length // 2 + 1,
+            num_layers=spatialnet_num_layers,
+            dim_hidden=spatialnet_dim_hidden,
+            dim_ffn=spatialnet_dim_ffn,
+            dim_squeeze=spatialnet_dim_squeeze,
+            num_heads=spatialnet_num_heads,
+            dropout=spatialnet_dropout,
+            kernel_size=spatialnet_kernel_size,
+            conv_groups=spatialnet_conv_groups,
+            padding=spatialnet_padding,
+            full_share=spatialnet_full_share,
+            encoder_kernel_size=spatialnet_encoder_kernel_size,
         )
+        self.spatialnet_num_layers = self.spatial_net.num_layers
+        self.spatialnet_dim_hidden = self.spatial_net.dim_hidden
+        self.spatialnet_dim_ffn = self.spatial_net.dim_ffn
+        self.spatialnet_dim_squeeze = self.spatial_net.dim_squeeze
+        self.spatialnet_num_heads = self.spatial_net.num_heads
+        self.spatialnet_dropout = self.spatial_net.dropout
+        self.spatialnet_kernel_size = self.spatial_net.kernel_size
+        self.spatialnet_conv_groups = self.spatial_net.conv_groups
+        self.spatialnet_padding = self.spatial_net.padding
+        self.spatialnet_full_share = self.spatial_net.full_share
+        self.spatialnet_encoder_kernel_size = self.spatial_net.encoder_kernel_size
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
         """将 [B, C, samples] 时域信号转换为复数 STFT。"""
@@ -1290,7 +1383,18 @@ class CORE(nn.Module):
         return (
             f"n_channels={self.n_channels}, ce_hidden_dim={self.ce_hidden_dim}, "
             f"num_blocks={self.num_blocks}, conv_mode={self.conv_mode!r}, "
-            f"ce_output_dim={self.ce_output_dim}"
+            f"ce_output_dim={self.ce_output_dim}, "
+            f"spatialnet_num_layers={self.spatialnet_num_layers}, "
+            f"spatialnet_dim_hidden={self.spatialnet_dim_hidden}, "
+            f"spatialnet_dim_ffn={self.spatialnet_dim_ffn}, "
+            f"spatialnet_dim_squeeze={self.spatialnet_dim_squeeze}, "
+            f"spatialnet_num_heads={self.spatialnet_num_heads}, "
+            f"spatialnet_dropout={self.spatialnet_dropout}, "
+            f"spatialnet_kernel_size={self.spatialnet_kernel_size}, "
+            f"spatialnet_conv_groups={self.spatialnet_conv_groups}, "
+            f"spatialnet_padding={self.spatialnet_padding!r}, "
+            f"spatialnet_full_share={self.spatialnet_full_share}, "
+            f"spatialnet_encoder_kernel_size={self.spatialnet_encoder_kernel_size}"
         )
 
 class _ComplexityReport:

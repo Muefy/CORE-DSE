@@ -1,4 +1,4 @@
-"""实现支持分支消融、CE 旁路与 FE 投影的 EaBNet CORE-DSE 模型。
+"""实现支持分支消融、CE 旁路、FE 投影与 EaBNet 主干配置的 CORE-DSE 模型。
 
 当前版本在 EaBNet_CORE 的因果 CE 与 EaBNet 主干基础上，加入
 JNF_CORE_v1 的分支选择、原始特征旁路、DOA 编码和 FE 投影功能。
@@ -1069,7 +1069,7 @@ class U2NetEncoder(nn.Module):
 
     def __init__(self, in_channels: int, base_channels: int = 64):
         super().__init__()
-        k_beg, k1, k2, c_end = (2, 5), (2, 3), (1, 3), 64
+        k_beg, k1, k2, c_end = (2, 5), (2, 3), (1, 3), base_channels
         self.meta_unet_list = nn.ModuleList(
             [
                 EnUnetModule(in_channels, base_channels, k_beg, k2, 4, False),
@@ -1100,7 +1100,7 @@ class U2NetDecoder(nn.Module):
 
     def __init__(self, embed_dim: int = 64, base_channels: int = 64):
         super().__init__()
-        k1, k2, c_beg, k_end = (2, 3), (1, 3), 64, (2, 5)
+        k1, k2, c_beg, k_end = (2, 3), (1, 3), base_channels, (2, 5)
         self.meta_unet_list = nn.ModuleList(
             [
                 EnUnetModule(c_beg * 2, base_channels, k1, k2, 1, True),
@@ -1425,6 +1425,10 @@ class EaBNet(nn.Module):
         n_channels: 输入麦克风通道数。
         output_mode: "mimo" 多通道滤波求和，"miso" 使用参考通道。
         bf_type: "lstm" 使用 R-BF，"cnn" 使用 C-BF。
+        base_channels, embed_dim: U²-Net 内部通道数和输出嵌入维度。
+        tcn_channels, tcn_kernel_size: S-TCM 内部通道数和时间卷积核大小。
+        tcn_depth, tcn_groups: 每组 S-TCM 层数和组数。
+        bf_hidden_size: R-BF 两层 LSTM 的隐藏维度。
 
     输入:
         fused_feature: [B, input_dim, F, T] 融合特征。
@@ -1441,6 +1445,13 @@ class EaBNet(nn.Module):
         n_channels: int,
         output_mode: str = "mimo",
         bf_type: str = "lstm",
+        base_channels: int = 64,
+        embed_dim: int = 64,
+        tcn_channels: int = 64,
+        tcn_kernel_size: int = 5,
+        tcn_depth: int = 6,
+        tcn_groups: int = 3,
+        bf_hidden_size: int = 64,
     ):
         super().__init__()
         if input_dim <= 0:
@@ -1461,12 +1472,25 @@ class EaBNet(nn.Module):
         self.n_channels = n_channels
         self.output_mode = output_mode
         self.bf_type = bf_type
-        self.base_channels = 64
-        self.embed_dim = 64
-        self.tcn_channels = 64
-        self.tcn_kernel_size = 5
-        self.tcn_depth = 6
-        self.tcn_groups = 3
+        sizes = {
+            "base_channels": base_channels,
+            "embed_dim": embed_dim,
+            "tcn_channels": tcn_channels,
+            "tcn_kernel_size": tcn_kernel_size,
+            "tcn_depth": tcn_depth,
+            "tcn_groups": tcn_groups,
+            "bf_hidden_size": bf_hidden_size,
+        }
+        for name, size in sizes.items():
+            if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+                raise ValueError(f"{name} 必须为正整数，当前为 {size}")
+        self.base_channels = base_channels
+        self.embed_dim = embed_dim
+        self.tcn_channels = tcn_channels
+        self.tcn_kernel_size = tcn_kernel_size
+        self.tcn_depth = tcn_depth
+        self.tcn_groups = tcn_groups
+        self.bf_hidden_size = bf_hidden_size
         self.bottleneck_freqs = self._infer_bottleneck_freqs(num_freqs)
         self.d_feat = self.base_channels * self.bottleneck_freqs
         self.num_filters = n_channels if output_mode == "mimo" else 1
@@ -1491,7 +1515,7 @@ class EaBNet(nn.Module):
             self.bf_map = LSTMBF(
                 self.embed_dim,
                 self.num_filters,
-                hidden_size=64,
+                hidden_size=bf_hidden_size,
             )
         else:
             self.bf_map = nn.Conv2d(
@@ -1648,6 +1672,12 @@ class EaBNet(nn.Module):
 class CORE(nn.Module):
     """组装可选 CE 分支与 EaBNet 精细增强器 FE 的 CORE。
 
+    FE 参数:
+        eabnet_base_channels, eabnet_embed_dim: U²-Net 通道数和输出嵌入维度。
+        eabnet_tcn_channels, eabnet_tcn_kernel_size: S-TCM 通道数和时间卷积核大小。
+        eabnet_tcn_depth, eabnet_tcn_groups: 每组 S-TCM 层数和组数。
+        eabnet_bf_hidden_size: R-BF 两层 LSTM 的隐藏维度。
+
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
         target_dirs: 单位为度；球谐编码支持 [B] 方位角或 [B, 2] 方位角与
@@ -1686,6 +1716,13 @@ class CORE(nn.Module):
         output_mode: str = "mimo",
         bf_type: str = "lstm",
         causal: bool = True,
+        eabnet_base_channels: int = 64,
+        eabnet_embed_dim: int = 64,
+        eabnet_tcn_channels: int = 64,
+        eabnet_tcn_kernel_size: int = 5,
+        eabnet_tcn_depth: int = 6,
+        eabnet_tcn_groups: int = 3,
+        eabnet_bf_hidden_size: int = 64,
     ):
         """初始化可配置的 CORE-DSE。
 
@@ -1802,6 +1839,13 @@ class CORE(nn.Module):
         self.output_mode = output_mode
         self.bf_type = bf_type
         self.causal = causal
+        self.eabnet_base_channels = eabnet_base_channels
+        self.eabnet_embed_dim = eabnet_embed_dim
+        self.eabnet_tcn_channels = eabnet_tcn_channels
+        self.eabnet_tcn_kernel_size = eabnet_tcn_kernel_size
+        self.eabnet_tcn_depth = eabnet_tcn_depth
+        self.eabnet_tcn_groups = eabnet_tcn_groups
+        self.eabnet_bf_hidden_size = eabnet_bf_hidden_size
 
         self.register_buffer(
             "window",
@@ -1910,6 +1954,13 @@ class CORE(nn.Module):
             n_channels=n_channels,
             output_mode=output_mode,
             bf_type=bf_type,
+            base_channels=eabnet_base_channels,
+            embed_dim=eabnet_embed_dim,
+            tcn_channels=eabnet_tcn_channels,
+            tcn_kernel_size=eabnet_tcn_kernel_size,
+            tcn_depth=eabnet_tcn_depth,
+            tcn_groups=eabnet_tcn_groups,
+            bf_hidden_size=eabnet_bf_hidden_size,
         )
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
@@ -2049,7 +2100,14 @@ class CORE(nn.Module):
             f"causal={self.causal}, output_mode={self.output_mode!r}, "
             f"bf_type={self.bf_type!r}, "
             f"ce_output_dim={self.ce_output_dim}, "
-            f"fe_input_dim={self.fe_input_dim}"
+            f"fe_input_dim={self.fe_input_dim}, "
+            f"eabnet_base_channels={self.eabnet_base_channels}, "
+            f"eabnet_embed_dim={self.eabnet_embed_dim}, "
+            f"eabnet_tcn_channels={self.eabnet_tcn_channels}, "
+            f"eabnet_tcn_kernel_size={self.eabnet_tcn_kernel_size}, "
+            f"eabnet_tcn_depth={self.eabnet_tcn_depth}, "
+            f"eabnet_tcn_groups={self.eabnet_tcn_groups}, "
+            f"eabnet_bf_hidden_size={self.eabnet_bf_hidden_size}"
         )
 
 

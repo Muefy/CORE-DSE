@@ -1,4 +1,4 @@
-"""实现支持 CE 分支开关、旁路和投影的 TF-GridNet CORE-DSE 消融模型。"""
+"""实现支持 CE 分支消融及 TF-GridNet 主干与归一化配置的 CORE-DSE 模型。"""
 
 import copy
 import math
@@ -1411,6 +1411,10 @@ class TFGridNet(nn.Module):
 class CORE(nn.Module):
     """组装可选 CE 分支与 TF-GridNet 精细增强器 FE 的 CORE。
 
+    FE 参数:
+        tfgridnet_activation: 激活函数，当前仅支持 prelu。
+        tfgridnet_eps: FE 各归一化层使用的稳定项。
+
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
         target_dirs: 单位为度；球谐编码支持 [B] 方位角或 [B, 2] 方位角与
@@ -1454,6 +1458,7 @@ class CORE(nn.Module):
         tfgridnet_emb_ks: int = 2,
         tfgridnet_emb_hs: int = 1,
         tfgridnet_activation: str = "prelu",
+        tfgridnet_eps: float = 1.0e-5,
     ):
         """初始化可配置的 CORE-DSE。
 
@@ -1664,6 +1669,8 @@ class CORE(nn.Module):
                 fe_projection_dim,
                 kernel_size=1,
             )
+        self.tfgridnet_activation = tfgridnet_activation
+        self.tfgridnet_eps = tfgridnet_eps
         self.tf_gridnet = TFGridNet(
             input_dim=self.fe_input_dim,
             n_layers=tfgridnet_n_layers,
@@ -1674,6 +1681,7 @@ class CORE(nn.Module):
             emb_ks=tfgridnet_emb_ks,
             emb_hs=tfgridnet_emb_hs,
             activation=tfgridnet_activation,
+            eps=tfgridnet_eps,
         )
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
@@ -1811,7 +1819,9 @@ class CORE(nn.Module):
             f"encoding_type={self.encoding_type!r}, "
             f"tf_gca_mode={self.tf_gca_mode!r}, "
             f"ce_output_dim={self.ce_output_dim}, "
-            f"fe_input_dim={self.fe_input_dim}"
+            f"fe_input_dim={self.fe_input_dim}, "
+            f"tfgridnet_activation={self.tfgridnet_activation!r}, "
+            f"tfgridnet_eps={self.tfgridnet_eps}"
         )
 
 

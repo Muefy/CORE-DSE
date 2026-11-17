@@ -1,4 +1,4 @@
-"""实现球谐条件双分支粗提取与 TF-GridNet 精细增强的标准 CORE-DSE 模型。"""
+"""实现双分支粗提取与可配置 TF-GridNet 精细增强的标准 CORE-DSE 模型。"""
 
 import copy
 import math
@@ -1420,6 +1420,8 @@ class CORE(nn.Module):
             CE 中 LGM 的扩张倍数、分组数和卷积核宽度。
         dropout: CE 的丢弃概率。
         tfgridnet_*: TF-GridNet 主干的层数、BLSTM、注意力和嵌入配置。
+        tfgridnet_activation: FE 激活函数，当前仅支持 prelu。
+        tfgridnet_eps: FE 各归一化层使用的稳定项。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1453,6 +1455,8 @@ class CORE(nn.Module):
         tfgridnet_emb_dim: int = 64,
         tfgridnet_emb_ks: int = 2,
         tfgridnet_emb_hs: int = 1,
+        tfgridnet_activation: str = "prelu",
+        tfgridnet_eps: float = 1.0e-5,
     ):
         """构造两个 CE 分支及固定复频谱映射主干。"""
         super().__init__()
@@ -1485,6 +1489,8 @@ class CORE(nn.Module):
         self.encoding_type = "spherical_harmonic"
         self.tf_gca_mode = "swapped_explicit"
         self.conv_mode = "T-GConv"
+        self.tfgridnet_activation = tfgridnet_activation
+        self.tfgridnet_eps = tfgridnet_eps
 
         self.register_buffer(
             "window",
@@ -1547,7 +1553,8 @@ class CORE(nn.Module):
             emb_dim=tfgridnet_emb_dim,
             emb_ks=tfgridnet_emb_ks,
             emb_hs=tfgridnet_emb_hs,
-            activation="prelu",
+            activation=tfgridnet_activation,
+            eps=tfgridnet_eps,
         )
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
@@ -1644,7 +1651,9 @@ class CORE(nn.Module):
             f"spectral_num_blocks={self.spectral_num_blocks}, "
             f"ipd_num_blocks={self.ipd_num_blocks}, conv_mode={self.conv_mode!r}, "
             f"encoding_type={self.encoding_type!r}, "
-            f"tf_gca_mode={self.tf_gca_mode!r}, ce_output_dim={self.ce_output_dim}"
+            f"tf_gca_mode={self.tf_gca_mode!r}, ce_output_dim={self.ce_output_dim}, "
+            f"tfgridnet_activation={self.tfgridnet_activation!r}, "
+            f"tfgridnet_eps={self.tfgridnet_eps}"
         )
 
 

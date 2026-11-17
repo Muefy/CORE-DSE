@@ -1,4 +1,4 @@
-"""使用多麦频谱、IPD 和球谐方向编码的标准 CoRE-DSE JNF 模型。"""
+"""使用多麦频谱、IPD 和球谐方向编码的 CoRE-DSE，支持配置 FT-JNF 主干。"""
 
 import copy
 import math
@@ -676,6 +676,8 @@ class CORE(nn.Module):
         temporal_kernel_size: 时间轴卷积核大小。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
         dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
+        ftjnf_n_lstm_hidden1, ftjnf_n_lstm_hidden2: FE 两层双向 LSTM 的单向隐藏维度。
+        ftjnf_dropout: FE 两层 LSTM 输出后的丢弃概率。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -698,6 +700,9 @@ class CORE(nn.Module):
         temporal_kernel_size: int = 5,
         conv_groups: int | None = 16,
         dropout: float = 0.0,
+        ftjnf_n_lstm_hidden1: int = 256,
+        ftjnf_n_lstm_hidden2: int = 128,
+        ftjnf_dropout: float = 0.0,
     ):
         """初始化方向条件前端、输入投影与 JNF 增强网络。"""
         super().__init__()
@@ -765,7 +770,15 @@ class CORE(nn.Module):
         }
         self.spectral_ce_branch = CoarseExtractorBranch(**stack_kwargs)
         self.spatial_ce_branch = CoarseExtractorBranch(**stack_kwargs)
-        self.ft_jnf = FTJNF(input_dim=self.ce_output_dim)
+        self.ftjnf_n_lstm_hidden1 = ftjnf_n_lstm_hidden1
+        self.ftjnf_n_lstm_hidden2 = ftjnf_n_lstm_hidden2
+        self.ftjnf_dropout = ftjnf_dropout
+        self.ft_jnf = FTJNF(
+            input_dim=self.ce_output_dim,
+            n_lstm_hidden1=ftjnf_n_lstm_hidden1,
+            n_lstm_hidden2=ftjnf_n_lstm_hidden2,
+            dropout=ftjnf_dropout,
+        )
 
     def _get_stft(self, td_signal: torch.Tensor) -> torch.Tensor:
         """将 [B, C, samples] 时域信号转换为复数 STFT。"""
@@ -876,7 +889,10 @@ class CORE(nn.Module):
         return (
             f"n_channels={self.n_channels}, ce_hidden_dim={self.ce_hidden_dim}, "
             f"num_blocks={self.num_blocks}, "
-            f"ce_output_dim={self.ce_output_dim}"
+            f"ce_output_dim={self.ce_output_dim}, "
+            f"ftjnf_n_lstm_hidden1={self.ftjnf_n_lstm_hidden1}, "
+            f"ftjnf_n_lstm_hidden2={self.ftjnf_n_lstm_hidden2}, "
+            f"ftjnf_dropout={self.ftjnf_dropout}"
         )
 
 
