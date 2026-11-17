@@ -3,7 +3,7 @@ mode: beam  # beam 单源真实方向扫描，ambiguity 固定目标方向并扫
 propagation: room  # room 固定房间混响，plane_wave 理想远场平面波
 sample_rate: 16000
 duration_seconds: 10.0
-wav_subtype: FLOAT  # 保留低电平信号，亦可使用 PCM_16、PCM_24、PCM_32、DOUBLE
+wav_subtype: PCM_16  # 默认 16 位整型 PCM，也可选 PCM_24、PCM_32、FLOAT、DOUBLE
 peak_limit: 0.9  # 对所有角度的混合与参考施加同一个防削波增益
 seed: 10
 sound_speed: 343.0

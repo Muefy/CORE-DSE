@@ -256,7 +256,7 @@ def generate_spatial_scan(config_path):
     if frames <= 0 or speed <= 0 or not 0 < peak_limit <= 1:
         raise ValueError("时长、声速或峰值上限不合法")
     seed = _integer(config.get("seed", 10), "seed", 0)
-    subtype = config.get("wav_subtype", "FLOAT")
+    subtype = config.get("wav_subtype", "PCM_16")
     if subtype not in ("PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE"):
         raise ValueError(f"不支持的扫角 WAV 编码：{subtype!r}")
     writer_config = {"sample_rate": sample_rate, "peak_limit": peak_limit,
