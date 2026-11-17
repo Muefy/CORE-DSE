@@ -22,7 +22,14 @@ validation_dataset:
   length_in_seconds: 4  # 截取片段长度，单位秒
   random_start_point: false  # 训练是否随机裁剪；验证必须为 false
 
-loss: {}  # 使用所选损失函数的默认参数
+loss:
+  n_fft: 512  # 损失频谱的 FFT 点数
+  hop_len: 256  # 损失频谱的帧移采样点数
+  win_len: 512  # 损失频谱的窗长采样点数
+  compress_factor: 0.3  # 复频谱幅度压缩指数
+  eps: 1.0e-12  # 数值稳定项
+  lamda_ri: 30  # 实部与虚部损失权重
+  lamda_mag: 70  # 幅度谱损失权重
 
 trainer:
   epochs: 250  # 完整训练 epoch 数

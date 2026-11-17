@@ -1,4 +1,4 @@
-"""组装待接入真实模型的盲多路分离的训练组件，支持单文件 YAML 配置及公共启动计时。"""
+"""组装待接入真实模型的盲多路分离训练组件，默认使用 HybridLoss 执行 PIT。"""
 
 import sys
 from pathlib import Path
@@ -15,7 +15,7 @@ from torch.utils.data import DataLoader
 
 Model = None  # 接入时直接导入真实模型，并填写配置中的 network_config。
 from utils.data.dataloader_separation import SeparationDataset as Dataset
-from utils.losses.loss_si_sdr import SISDRLoss as Loss
+from utils.losses.loss_hybrid import HybridLoss as Loss
 from utils.tasks.task_separation import SeparationTask as Task
 from utils.data.batch_adapter import collate_batch
 from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler
