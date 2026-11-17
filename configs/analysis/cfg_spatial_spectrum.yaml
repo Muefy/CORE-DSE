@@ -1,0 +1,34 @@
+experiment_dir: null  # 含有冻结源码和检查点的训练实验目录
+checkpoint:
+  metric: loss  # loss、pesq 或 si_sdr
+  rank: 1  # 榜单名次
+  file: null  # 显式权重，对相对路径以实验 checkpoints 为基准
+input:
+  csv_path: null  # CORE_DSE 标准 test.csv
+  sample_id: null  # 标准索引中的样本编号，保留字符串前导零
+  target_type: null  # null 读取 CSV，或从 annotations.jsonl 选择 dry、early_reb
+scan:
+  azimuth: [0.0, 359.0, 1.0]  # 起点、终点、步长，或一个固定角
+  elevation: 0.0  # 置为区间可扫描俯仰，三维模型支持双轴区间
+
+runtime:
+  device: auto  # auto、cpu 或 cuda
+  gpu_ids: [0]  # 从当前可见设备中选择一张 GPU
+  cpu_threads: 4  # PyTorch CPU 线程数
+  metric_device: cpu  # 语音质量指标设备
+  seed: 10  # 推理随机种子
+  deterministic: false  # 是否启用确定性算子
+
+metrics:  # 仅用于语音数据集，省略的指标关闭
+  signal: {si_sdr: true}
+  perceptual: {pesq: true, estoi: true}
+  non_intrusive: {dnsmos: true}
+
+resources:
+  root: null  # null 使用项目提供的评估资源
+
+reference_channel: null  # 增益比较通道，null 沿用模型参考通道或训练目标通道
+save_wav: false  # 是否保存所有扫描点的浮点增强 WAV
+style:
+  dpi: 200  # 位图分辨率
+  output_formats: [png]  # 支持 png、pdf、svg

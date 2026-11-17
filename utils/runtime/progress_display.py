@@ -1,4 +1,4 @@
-"""显示训练、验证和推理评估共用的终端进度与计时信息。"""
+"""显示训练、推理评估和分析共用的终端进度与计时信息。"""
 
 import time
 from datetime import datetime, timedelta

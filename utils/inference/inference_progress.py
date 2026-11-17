@@ -4,7 +4,7 @@ import json
 import time
 from pathlib import Path
 
-from utils.progress_display import ProgressDisplay, phase_fields
+from utils.runtime.progress_display import ProgressDisplay, phase_fields
 
 
 PROGRESS_INTERVAL = 5

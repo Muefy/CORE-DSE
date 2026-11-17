@@ -7,7 +7,7 @@ from pathlib import Path
 ENTRY_PATH = Path(__file__).resolve()
 IS_FROZEN = ENTRY_PATH.parent.name == "codes"
 CODE_ROOT = ENTRY_PATH.parent if IS_FROZEN else ENTRY_PATH.parents[2]
-CONFIG_DIR = CODE_ROOT / ("configs" if IS_FROZEN else "configs/visualization")
+CONFIG_DIR = CODE_ROOT / ("configs" if IS_FROZEN else "configs/analysis")
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 

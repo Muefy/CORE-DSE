@@ -1,0 +1,44 @@
+output_root: null  # 填写尚不存在的输出目录，其下生成 test/test.csv 与 test/scan.json
+mode: beam  # beam 单源真实方向扫描，ambiguity 固定目标方向并扫描干扰方向
+propagation: room  # room 固定房间混响，plane_wave 理想远场平面波
+sample_rate: 16000
+duration_seconds: 10.0
+wav_subtype: FLOAT  # 保留低电平信号，亦可使用 PCM_16、PCM_24、PCM_32、DOUBLE
+peak_limit: 0.9  # 对所有角度的混合与参考施加同一个防削波增益
+seed: 10
+sound_speed: 343.0
+reference_type: null  # null 时 room 使用 early_reb，plane_wave 使用 dry
+
+array:
+  array_id: A  # A 六麦圆阵、B 八麦矩形阵或 custom
+  microphone_positions_m: null  # custom 时填写按通道排序的相对 [x,y,z] 坐标（米）
+
+scan:  # 角度与步长最多保留三位小数
+  axis: azimuth  # beam 可设 elevation，ambiguity 只支持 azimuth
+  start_deg: null  # 默认方位角 0°、俯仰角 -90°
+  stop_deg: null  # 默认方位角 359°、俯仰角 90°，边界可包含
+  step_deg: 1.0
+  fixed_angle_deg: 0.0  # 另一坐标固定值，ambiguity 时必须为 0°
+
+target_doa_deg: [60.0, 0.0]  # ambiguity 的固定目标 [方位角,俯仰角]，扫描包含该方位角
+sir_db: 0.0  # ambiguity 中 Mic 0 的目标/干扰完整波形功率比（dB）
+
+materials:
+  target:
+    path: null  # 填写语音 WAV 路径，允许相对当前配置文件
+    start_seconds: 0.0
+    channel: 0  # 素材 WAV 的读取通道，从 0 开始
+  interferer:
+    path: null  # 仅 ambiguity 使用，填写干扰语音 WAV 路径
+    start_seconds: 0.0
+    channel: 0
+
+room:
+  dimensions_m: [5.0, 5.0, 3.0]
+  array_center_m: [2.5, 2.5, 1.5]
+  rt60_seconds: 0.2
+  source_distance_m: 1.0  # 两个声源共用距阵列中心的径向距离
+  rir_mode: ism  # ism 或 hybrid
+  hybrid_max_order: 3
+  early_ms: 50.0
+  significant_threshold: 0.0001

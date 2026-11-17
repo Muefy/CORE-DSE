@@ -17,7 +17,7 @@ from utils.inference.inference_config import (
     absolute_path, read_inference_options, read_json, resolve_auto_test_csv, supply_legacy_metric_switches, write_yaml,
 )
 from utils.inference.inference_progress import consume_progress
-from utils.progress_display import ProgressDisplay
+from utils.runtime.progress_display import ProgressDisplay
 
 
 def process_identity(process):

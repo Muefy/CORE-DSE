@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from statistics import median
 
-from utils.progress_display import ProgressDisplay, completion_time, duration_hms, phase_fields
+from utils.runtime.progress_display import ProgressDisplay, completion_time, duration_hms, phase_fields
 
 from utils.training.atomic_io import replace_file
 

@@ -6,7 +6,7 @@
 
 ```text
 CORE-DSE/
-├── configs/                # 数据合成、训练、推理和可视化配置
+├── configs/                # 数据合成、训练、推理和分析配置
 ├── data/                   # 词级时间戳与多通道数据合成
 ├── models/                 # PyTorch 模型
 │   ├── dse/                # 独立定向语音提取模型与特征 Probe
@@ -14,7 +14,7 @@ CORE-DSE/
 ├── scripts/
 │   ├── training/           # 训练与任务队列入口
 │   ├── inference/          # 推理与评估入口
-│   └── visualization/      # Probe 可视化入口
+│   └── analysis/           # 空间响应分析和 Probe 可视化入口
 ├── utils/                  # 数据读取、损失和公共运行组件
 ├── archive/legacy_datasets/ # dev-local 上的历史数据读取器源码
 └── requirements.txt
@@ -87,6 +87,20 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 
 旧实验从 `codes/` 的冻结脚本继续运行。将旧模型用于新实验时，按上表设置等效模型，在新训练配置中填写 `runtime.init_checkpoint` 严格加载权重。相同权重与输入的对照不依赖不同版本的参数初始化顺序。
 
+### 空间响应分析
+
+在 [扫描集合成配置](configs/data/cfg_synthesis_spatial_scan.yaml) 中填写目标 WAV、双源模式的干扰 WAV、裁剪区间与输出目录。在 [扫描集合成入口](data/generate_spatial_scan.py) 中运行配置。支持固定房间混响和无混响平面波，双源场景只扫水平干扰方向并包含同向点。生成的 `test/test.csv` 使用项目标准索引，`test/scan.json` 记录阵列几何、扫描变量、参考类型及声学条件。
+
+| 实验 | 运行入口 | 配置 |
+|---|---|---|
+| 广义波束响应 | [analyze_beam_response.py](scripts/analysis/analyze_beam_response.py) | [cfg_beam_response.yaml](configs/analysis/cfg_beam_response.yaml) |
+| 导向扫描 | [analyze_spatial_spectrum.py](scripts/analysis/analyze_spatial_spectrum.py) | [cfg_spatial_spectrum.yaml](configs/analysis/cfg_spatial_spectrum.yaml) |
+| 空间模糊响应 | [analyze_spatial_ambiguity.py](scripts/analysis/analyze_spatial_ambiguity.py) | [cfg_spatial_ambiguity.yaml](configs/analysis/cfg_spatial_ambiguity.yaml) |
+
+各配置填写已训练并冻结的二维或三维目标提取实验目录 `experiment_dir`。语音波束响应将 `signal.kind` 设为 `dataset`，并填写单源扫描集的 `input.csv_path`。理想激励可选单频、线性调频、白噪声、纯净语音和带通纯净语音。导向扫描填写任意标准测试集的 `input.csv_path` 和字符串 `input.sample_id`，三维模型可同时扫描方位与俯仰。空间模糊响应填写双源扫描集的 `input.csv_path`，三维模型的查询俯仰为 0°。
+
+每次运行在实验目录的 `analysis/` 下发布独立结果，包括逐角度响应表、逐项语音指标、频域 NPZ 和图。增益相对于输入参考通道，空间模糊响应的分母包含目标和干扰。逐角度浮点增强 WAV 可通过 `save_wav` 开启。
+
 ### Probe 可视化
 
-在 [cfg_visualize_probe.yaml](configs/visualization/cfg_visualize_probe.yaml) 填写 Probe 实验目录、带参考的测试集 CSV 和 `sample_ids`，再运行 [二维或三维可视化入口](scripts/visualization/)。
+在 [cfg_visualize_probe.yaml](configs/analysis/cfg_visualize_probe.yaml) 填写 Probe 实验目录、带参考的测试集 CSV 和 `sample_ids`，再运行 [二维入口](scripts/analysis/visualize_2D_probe.py) 或 [三维入口](scripts/analysis/visualize_3D_probe.py)。
