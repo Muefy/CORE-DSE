@@ -1,28 +1,37 @@
 exp_info: |  # 可自由填写的多行实验描述
-  模型：SpatialNet_CORE；任务：doa_separation。
+  数据集：Easy_2D_ArrayA；模型：JNF_CORE_v1。逐DOA提取。
 
-network: SpatialNet_CORE  # 自定义模型或实验名称，用于输出目录及记录
+network: JNF_CORE_v1  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
-  stft_length: 512  # STFT 窗长及 FFT 点数
-  stft_shift: 256  # STFT 帧移采样点数
+  stft_length: 512  # STFT窗长及FFT点数
+  stft_shift: 256  # STFT帧移采样点数
+  sample_rate: 16000  # 模型实际音频采样率Hz
   n_channels: 6  # 输入麦克风通道数
-  ce_hidden_dim: 64  # 粗提取器隐藏通道数
-  num_blocks: 1  # 粗提取器处理块数
-  encoding_type: spherical_harmonic  # 目标方向编码方式
+  use_spectral_branch: true  # 启用频谱CE分支
+  spectral_num_blocks: 1  # 频谱CE条件融合块数
+  spectral_ce_hidden_dim: 64  # 频谱CE隐藏通道数
+  use_ipd_branch: true  # 启用空间IPD分支
+  ipd_num_blocks: 1  # 空间IPD条件融合块数
+  ipd_ce_hidden_dim: 64  # 空间IPD分支隐藏通道数
+  encoding_type: spherical_harmonic  # 方向编码方式
+  one_hot_num_classes: 360  # one-hot方位角类别数
+  fourier_order: 16  # Fourier方向编码阶数
   spherical_order: 5  # 球谐方向编码阶数
+  tf_gca_mode: standard_folded  # TF-GCA计算方式
   num_heads: 4  # 方向注意力头数
-  ffn_multiplier: 1  # 局部门控前馈维度倍率
+  ffn_multiplier: 1  # 融合前馈通道倍率
+  conv_mode: T-GConv  # LGM卷积模式
+  conv_groups: 16  # 卷积分组数量
   temporal_kernel_size: 5  # 时间卷积核大小
   frequency_kernel_size: 3  # 频率卷积核大小
-  conv_mode: T-GConv  # 局部门控模块的卷积模式
-  conv_groups: 16  # 时间卷积分组数
-  dropout: 0.0  # 模型随机丢弃概率
+  dropout: 0.0  # 模型Dropout概率
+  fe_projection_dim: null  # 主干输入投影通道数，null保持原维度
 
-data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA  # 三维阵列 A 数据集根目录
-exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC  # 实验结果根目录，使用服务器硬盘绝对路径
+data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Easy_2D_ArrayA
+exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Easy_2D_ArrayA
 
-target_type: null  # 训练和验证共用：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
+target_type: early_reb  # 训练和验证共用：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
@@ -73,7 +82,7 @@ scheduler:
 
 runtime:
   device: auto  # 运行设备：auto、cpu 或 cuda
-  gpu_ids: [0]  # 可见 GPU 编号列表
+  gpu_ids: [4,5,6,7]  # 可见 GPU 编号列表
   cpu_processes: 1  # CPU/Gloo 训练进程数
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 4  # 每个进程的数据读取 worker 数

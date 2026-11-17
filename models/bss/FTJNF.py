@@ -72,7 +72,7 @@ class FTJNFSeparator(nn.Module):
         sample_rate: int = 16000,
         n_channels: int = 6,
         max_sources: int = 5,
-        n_lstm_hidden1: int = 512,
+        n_lstm_hidden1: int = 256,
         n_lstm_hidden2: int = 128,
         dropout: float = 0.0,
         cirm_K: float = 10.0,

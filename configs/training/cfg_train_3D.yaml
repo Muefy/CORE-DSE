@@ -1,7 +1,7 @@
 exp_info: |  # 可自由填写的多行实验描述
-  模型：SpatialNet_CORE；任务：extraction_3d。
+  数据集：Hard_3D_ArrayA；模型：SpatialNet_CORE_v4。
 
-network: SpatialNet_CORE  # 自定义模型或实验名称，用于输出目录及记录
+network: SpatialNet_CORE_v4  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
   stft_length: 512  # STFT 窗长及 FFT 点数
@@ -15,9 +15,7 @@ network_config:
   ipd_num_blocks: 1  # 空间分支条件融合块数
   ipd_ce_hidden_dim: 64  # 空间分支隐藏通道数
   encoding_type: spherical_harmonic  # 条件方向编码方式
-  one_hot_num_classes: 360  # one-hot 方位角类别数
-  fourier_order: 16  # Fourier 方向编码阶数
-  spherical_order: 5  # 球谐方向编码阶数
+  spherical_order: 7  # 球谐方向编码阶数
   condition_fusion_type: tf_gca  # 前端与主干条件融合类型
   tf_gca_mode: standard_folded  # TF-GCA 计算方式
   num_heads: 4  # 前端与主干条件融合块的注意力头数
@@ -26,30 +24,21 @@ network_config:
   conv_mode: T-GConv  # 前端与主干共用的 LGM 卷积模式
   conv_groups: 16  # LGM 局部卷积分组数，null 使用深度卷积
   temporal_kernel_size: 5  # 时间卷积核大小
-  frequency_kernel_size: 3  # 频率卷积核大小
   dropout: 0.0  # 条件融合层与 LGM 的丢弃概率
   fe_projection_dim: null  # 主干输入投影维度，null 保持原维度
   projection_groups: 2  # LGM 输入和输出投影的分组数
-  use_channel_shuffle: false  # 在 LGM 输入投影前重排通道
-  bypass_ratio: 0.0  # LGM 隐藏通道旁路比例
-  use_low_rank_fusion: false  # 启用低秩跨组残差融合
-  low_rank_dim: 16  # 低秩融合的中间通道数
   spatialnet_num_layers: 6  # SpatialNet 主干层数
   spatialnet_dim_hidden: 128  # 主干隐藏特征维度
   spatialnet_dim_ffn: 256  # 主干时间卷积前馈层中间维度
   spatialnet_dim_squeeze: 4  # 主干全频线性模块压缩维度
   spatialnet_num_heads: 4  # 主干自注意力头数，独立于条件融合头数
-  spatialnet_dropout: [0, 0, 0]  # 主干注意力、时间前馈、全频模块的丢弃概率
-  spatialnet_kernel_size: [5, 3]  # 主干频率卷积和时间卷积的核大小
-  spatialnet_conv_groups: [8, 8]  # 主干频率卷积和时间卷积的分组数
-  spatialnet_padding: zeros  # 主干频率卷积的边界填充方式
-  spatialnet_full_share: 0  # 编号大于该值的层共享上一层全频线性参数
-  spatialnet_encoder_kernel_size: 5  # 主干输入时间卷积编码器的核大小
 
-data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA  # 三维阵列 A 数据集根目录
-exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC  # 实验结果根目录，使用服务器硬盘绝对路径
+# data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA
+data_root: /data/ssd1/yifei.yang/from_g12_ssd1/Datasets/SimMC/Hard_3D_ArrayA
+# exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayA
+exp_root: /data/ssd1/yifei.yang/from_g12_ssd1/EXP_Results/SimMC/Hard_3D_ArrayA
 
-target_type: null  # 训练和验证共用：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
+target_type: early_reb  # 训练和验证共用：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
@@ -101,7 +90,7 @@ scheduler:
 
 runtime:
   device: auto  # 运行设备：auto、cpu 或 cuda
-  gpu_ids: [0]  # 可见 GPU 编号列表
+  gpu_ids: [4,5,6,7]  # 可见 GPU 编号列表
   cpu_processes: 1  # CPU/Gloo 训练进程数
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 4  # 每个进程的数据读取 worker 数

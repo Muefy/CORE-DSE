@@ -28,24 +28,24 @@ runtime:
   gpu_ids: [0]  # 当前父进程可见 GPU 中的编号，每卡独立处理不同 mixture
   cpu_threads: 4  # 每个推理 worker 的 CPU 线程数
   metric_device: cpu  # 使用 CPU 进程评估，或在可见第0张卡上串行评估
-  # metric_workers: 4  # CPU 评估并行进程数，缺省为 4。旧冻结脚本沿用原配置
+  # metric_workers: 4  # CPU 评估并行进程数，缺省为 4
   seed: 10  # 全部随机流的根种子
   deterministic: false  # 是否强制确定性算子
 
 metrics:
+  perceptual:
+    pesq: true  # 16 kHz 输出 WB-PESQ，8 kHz 输出 NB-PESQ
+    estoi: true  # ESTOI
+
   signal:
     sdr: true  # SDR
     sdri: true  # SDR 改善量
     si_sdr: true  # SI-SDR
     si_sdri: true  # SI-SDR 改善量
 
-  perceptual:
-    pesq: true  # 16 kHz 输出 WB-PESQ，8 kHz 输出 NB-PESQ
-    estoi: true  # ESTOI
-
   separation:
-    sir: true  # SIR，仅真实多源分离参考适用
-    sar: true  # SAR，仅真实多源分离参考适用
+    sir: false  # SIR，仅真实多源分离参考适用
+    sar: false  # SAR，仅真实多源分离参考适用
 
   non_intrusive:
     dnsmos: true  # DNSMOS 的 OVRL、SIG、BAK、P808 四项
