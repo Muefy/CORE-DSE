@@ -1,7 +1,7 @@
 exp_info: |  # 可自由填写的多行实验描述
-  数据集：Hard_3D_ArrayA；模型：SpatialNet_CORE_v4。
+  数据集：Hard_3D_ArrayA；模型：SpatialNet_CORE_layerwise_ablation。
 
-network: SpatialNet_CORE_v4  # 自定义模型或实验名称，用于输出目录及记录
+network: SpatialNet_CORE_layerwise_ablation  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
   stft_length: 512  # STFT 窗长及 FFT 点数

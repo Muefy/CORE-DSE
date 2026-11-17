@@ -67,8 +67,8 @@ def _check_scene(scene, config):
     return dimensions, microphones, emitters, speed, rt60, int(fs)
 
 
-def render_rir(scene, config, rng):
-    """对一个既定场景生成[C,N,L]响应，不在渲染器内重新抽取房间或声源。"""
+def render_rir(scene, config, rng, *, trim_to_first_arrival=True):
+    """生成 [C,N,L] 响应，可保留后端原点供同一房间的扫角实验共用。"""
     import pyroomacoustics as pra
 
     dimensions, microphones, emitters, speed, rt60, fs = _check_scene(scene, config)
@@ -123,8 +123,8 @@ def render_rir(scene, config, rng):
             arrivals.append(first_significant_index(response, threshold))
             responses[channel][emitter_index] = response
 
-    # 统一裁去最早显著到达之前的前缀，再将各响应尾部补齐到共同长度。
-    start = min(arrivals)
+    # 扫角可保留统一时基，常规合成默认裁去本场景最早到达之前的前缀。
+    start = min(arrivals) if trim_to_first_arrival else 0
     length = max(lengths) - start
     if length <= 8:
         raise AcousticSamplingError("对齐后的RIR长度不足")
@@ -145,7 +145,7 @@ def render_rir(scene, config, rng):
         "rir_length_samples": int(rir.shape[-1]),
         "rir_original_min_length_samples": int(min(lengths)),
         "rir_original_max_length_samples": int(max(lengths)),
-        "rir_alignment": "global_first_significant",
+        "rir_alignment": "global_first_significant" if trim_to_first_arrival else "backend_origin",
         "rir_trim_start_samples": start,
         "energy_absorption": float(absorption),
         "rt60_requested_s": rt60,

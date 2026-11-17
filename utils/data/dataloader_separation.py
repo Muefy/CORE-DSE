@@ -1,6 +1,6 @@
 """读取统一多目标数据，盲分离无需方向，逐 DOA 分离保持目标方向固定对应。"""
 
-from utils.data.dataloader_extraction import OfflineWaveDataset
+from utils.data.offline_wave_dataset import OfflineWaveDataset
 
 
 class SeparationDataset(OfflineWaveDataset):

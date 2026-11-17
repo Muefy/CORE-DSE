@@ -17,6 +17,7 @@ from utils.training.automatic_evaluation import MANAGED_ENV, run_automatic_evalu
 from utils.training.experiment_snapshot import (
     create_experiment, freeze_experiment, report_queue_experiment, validate_resume_code,
 )
+from utils.training.probe_training_config import probe_stage2_enabled
 from utils.training.training_config import format_yaml_sections
 
 
@@ -51,10 +52,13 @@ def run_frozen_training(worker, config):
         if resume:
             # 已完成阶段的旧冻结入口可能不再报告实验目录。
             event_path.write_text(json.dumps({"experiment_dir": str(directory)}, ensure_ascii=False), encoding="utf-8")
+        target_epochs = config["trainer"]["epochs"]
+        if probe_stage2_enabled(config):
+            target_epochs += config["probe"]["epochs"]
         specification = {
             "entry": str(frozen_entry), "config_path": str(config_path),
             "event_file": str(event_path), "result_file": str(result_path),
-            "target_epochs": config["trainer"]["epochs"] + (config["probe"]["epochs"] if config.get("workflow_kind") and config["network_config"].get("doa_injection_depth", 6) == 6 else 0), "experiment_dir": str(directory),
+            "target_epochs": target_epochs, "experiment_dir": str(directory),
         }
         spec_path = folder / "worker.json"
         spec_path.write_text(json.dumps(specification, ensure_ascii=False), encoding="utf-8")

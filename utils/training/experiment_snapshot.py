@@ -306,10 +306,10 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
     visual_entry, visual_config, generated_visual, visual_code = None, None, None, set()
     if probe_class is not None:
         frozen_source = code_root.name == "codes"
-        visual_folder = code_root if frozen_source else code_root / "scripts" / "visualization"
+        visual_folder = code_root if frozen_source else code_root / "scripts" / "analysis"
         visual_name = "visualize_2D_probe.py" if config["task"] == "extraction_2d" else "visualize_3D_probe.py"
         visual_entry = visual_folder / visual_name
-        visual_config = code_root / ("configs" if frozen_source else "configs/visualization") / "cfg_visualize_probe.yaml"
+        visual_config = code_root / ("configs" if frozen_source else "configs/analysis") / "cfg_visualize_probe.yaml"
         if not visual_entry.is_file() or not visual_config.is_file():
             raise FileNotFoundError("Probe workflow 必须在启动时冻结共享绘图入口和 YAML")
         generated_visual = _bind_probe_template(visual_entry, model_class, probe_class)

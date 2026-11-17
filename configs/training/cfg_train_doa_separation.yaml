@@ -1,7 +1,7 @@
 exp_info: |  # 可自由填写的多行实验描述
-  数据集：Easy_2D_ArrayA；模型：JNF_CORE_v1。逐DOA提取。
+  数据集：Easy_2D_ArrayA；模型：JNF_CORE_ablation。逐DOA提取。
 
-network: JNF_CORE_v1  # 自定义模型或实验名称，用于输出目录及记录
+network: JNF_CORE_ablation  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
   stft_length: 512  # STFT窗长及FFT点数

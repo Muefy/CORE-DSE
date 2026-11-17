@@ -240,10 +240,11 @@ def stop_owned_processes(state):
     state["processes"] = [{"pid": item.pid, "create_time": item.create_time()} for item in alive]
 
 
-def _automatic_dataset_names(directory, information, target_type):
-    """只展开冻结推理配置中的测试集名称，避免将缺失测试集误判为全部完成。"""
+def _automatic_dataset_names(directory, information, target_type, run_dir):
+    """根据冻结推理使用的命名规则核对所有预期测试集。"""
     from omegaconf import OmegaConf
-    from utils.inference.inference_config import read_inference_options, resolve_auto_test_csv
+    from utils.inference.inference_config import read_inference_options
+    from utils.inference.inference_launcher import resolve_frozen_test_csv
 
     codes = Path(directory) / "codes"
     path = (codes / information["inference"]["config"]).resolve()
@@ -253,12 +254,12 @@ def _automatic_dataset_names(directory, information, target_type):
     if target_type is not None or information["inference"].get("supports_reference_target_type"):
         overrides["target_type"] = target_type
     options = read_inference_options(path, overrides=overrides)
-    resolve_auto_test_csv(options, directory)
+    legacy_layout = resolve_frozen_test_csv(options, directory, information["inference"], run_dir)
     datasets = OmegaConf.to_container(options.datasets, resolve=True, throw_on_missing=True)
     names = [item["name"] for item in datasets]
     if not names or len(names) != len(set(names)):
         raise ValueError("自动评估需要非空且名称唯一的测试集列表")
-    return names
+    return names, legacy_layout
 
 
 def _previous_output_state(directory, information, run_dir, target_type):
@@ -267,7 +268,8 @@ def _previous_output_state(directory, information, run_dir, target_type):
         return None
     from utils.inference.inference_output import inspect_output_states
 
-    return inspect_output_states(run_dir, _automatic_dataset_names(directory, information, target_type), ["model"])
+    names, legacy_layout = _automatic_dataset_names(directory, information, target_type, run_dir)
+    return inspect_output_states(run_dir, names, ["model"], legacy_layout=legacy_layout)
 
 
 def _evaluated_with_target(output_state, target_type):

@@ -1,4 +1,4 @@
-"""CORE-DSE：自包含实现方向编码、CE 双分支与 FT-JNF 端到端增强"""
+"""使用多麦频谱、IPD 和球谐方向编码的标准 CoRE-DSE JNF 模型。"""
 
 import copy
 import math
@@ -6,16 +6,6 @@ import math
 import torch
 from torch import nn
 
-
-CONDITION_ENCODING_TYPES = ("spherical_harmonic",)
-LGM_CONV_MODES = (
-    "SwiGLU",
-    "T-GConv",
-    "F-GConv",
-    "TF-DPGConv",
-    "FT-DPGConv",
-    "2D-GConv",
-)
 
 def _channel_layer_norm(x: torch.Tensor, norm: nn.LayerNorm) -> torch.Tensor:
     """对 [B, C, F, T] 张量的通道维应用 LayerNorm。"""
@@ -158,22 +148,14 @@ class ConditionEncoder(nn.Module):
 
     参数:
         spherical_order: 球谐编码阶数，默认 5 阶，对应 72 维输出。
-        encoding_type: 条件编码类型，当前仅支持 ``spherical_harmonic``。
     """
 
     def __init__(
         self,
         spherical_order: int = 5,
-        encoding_type: str = "spherical_harmonic",
     ):
-        """按所选方式创建方向条件编码器。"""
+        """初始化球谐方向编码器。"""
         super().__init__()
-        if encoding_type != "spherical_harmonic":
-            raise ValueError(
-                "encoding_type 必须是 spherical_harmonic，"
-                f"当前为 {encoding_type!r}"
-            )
-
         self.encoder = SphericalHarmonicEncoder(spherical_order=spherical_order)
         self.output_dim = self.encoder.output_dim
 
@@ -362,14 +344,12 @@ class TFGCA(nn.Module):
 
 
 class LGM(nn.Module):
-    """卷积增强的 Swish 门控线性单元（Convolution-Enhanced SwiGLU）。
+    """使用时间轴分组卷积的 Swish 门控线性单元。
 
     参数:
         hidden_dim: 输入和输出特征通道数 C。
         ffn_multiplier: FFN 内部通道相对 hidden_dim 的扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
-        frequency_kernel_size: 频率轴卷积核大小。
-        conv_mode: 局部建模卷积类型。
         conv_groups: 分组数；为 None 时采用 ffn_hidden_dim，实现深度卷积。
         dropout: 门控乘积后的丢弃概率。
         norm_eps: 子模块 LayerNorm 的数值稳定项。
@@ -381,8 +361,6 @@ class LGM(nn.Module):
         hidden_dim: int,
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
-        frequency_kernel_size: int = 3,
-        conv_mode: str = "T-GConv",
         conv_groups: int | None = None,
         dropout: float = 0.0,
         norm_eps: float = 1.0e-5,
@@ -394,11 +372,6 @@ class LGM(nn.Module):
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
         if ffn_multiplier <= 0:
             raise ValueError(f"ffn_multiplier 必须为正数，当前为 {ffn_multiplier}")
-        if conv_mode not in LGM_CONV_MODES:
-            raise ValueError(
-                f"conv_mode 必须是 {LGM_CONV_MODES} 之一，"
-                f"当前为 {conv_mode!r}"
-            )
         if not 0.0 <= dropout <= 1.0:
             raise ValueError(f"dropout 必须位于 [0, 1]，当前为 {dropout}")
         if norm_eps <= 0:
@@ -407,35 +380,22 @@ class LGM(nn.Module):
         self.hidden_dim = hidden_dim
         self.ffn_hidden_dim = hidden_dim * ffn_multiplier
         self.temporal_kernel_size = temporal_kernel_size
-        self.frequency_kernel_size = frequency_kernel_size
-        self.conv_mode = conv_mode
         self.conv_groups = (
             self.ffn_hidden_dim if conv_groups is None else conv_groups
         )
 
         if self.conv_groups <= 0:
             raise ValueError(f"conv_groups 必须为正数，当前为 {self.conv_groups}")
-        if conv_mode != "SwiGLU" and self.ffn_hidden_dim % self.conv_groups != 0:
+        if self.ffn_hidden_dim % self.conv_groups != 0:
             raise ValueError(
                 f"ffn_hidden_dim ({self.ffn_hidden_dim}) 必须能被 conv_groups "
                 f"({self.conv_groups}) 整除"
             )
 
-        temporal_modes = {"T-GConv", "TF-DPGConv", "FT-DPGConv", "2D-GConv"}
-        frequency_modes = {"F-GConv", "TF-DPGConv", "FT-DPGConv", "2D-GConv"}
-        if conv_mode in temporal_modes and (
-            temporal_kernel_size <= 0 or temporal_kernel_size % 2 == 0
-        ):
+        if temporal_kernel_size <= 0 or temporal_kernel_size % 2 == 0:
             raise ValueError(
                 "temporal_kernel_size 必须为正奇数，"
                 f"当前为 {temporal_kernel_size}"
-            )
-        if conv_mode in frequency_modes and (
-            frequency_kernel_size <= 0 or frequency_kernel_size % 2 == 0
-        ):
-            raise ValueError(
-                "frequency_kernel_size 必须为正奇数，"
-                f"当前为 {frequency_kernel_size}"
             )
 
         self.norm = nn.LayerNorm(hidden_dim, eps=norm_eps)
@@ -445,38 +405,14 @@ class LGM(nn.Module):
             kernel_size=1,
             bias=bias,
         )
-        self.temporal_group_conv = None
-        self.frequency_group_conv = None
-        self.group_conv_2d = None
-
-        if conv_mode in {"T-GConv", "TF-DPGConv", "FT-DPGConv"}:
-            self.temporal_group_conv = nn.Conv2d(
-                self.ffn_hidden_dim,
-                self.ffn_hidden_dim,
-                kernel_size=(1, temporal_kernel_size),
-                padding=(0, temporal_kernel_size // 2),
-                groups=self.conv_groups,
-                bias=bias,
-            )
-        if conv_mode in {"F-GConv", "TF-DPGConv", "FT-DPGConv"}:
-            self.frequency_group_conv = nn.Conv2d(
-                self.ffn_hidden_dim,
-                self.ffn_hidden_dim,
-                kernel_size=(frequency_kernel_size, 1),
-                padding=(frequency_kernel_size // 2, 0),
-                groups=self.conv_groups,
-                bias=bias,
-            )
-        if conv_mode == "2D-GConv":
-            self.group_conv_2d = nn.Conv2d(
-                self.ffn_hidden_dim,
-                self.ffn_hidden_dim,
-                kernel_size=(frequency_kernel_size, temporal_kernel_size),
-                padding=(frequency_kernel_size // 2, temporal_kernel_size // 2),
-                groups=self.conv_groups,
-                bias=bias,
-            )
-
+        self.temporal_group_conv = nn.Conv2d(
+            self.ffn_hidden_dim,
+            self.ffn_hidden_dim,
+            kernel_size=(1, temporal_kernel_size),
+            padding=(0, temporal_kernel_size // 2),
+            groups=self.conv_groups,
+            bias=bias,
+        )
         self.gate_activation = nn.SiLU()
         self.inner_dropout = nn.Dropout(dropout)
         self.output_projection = nn.Conv2d(
@@ -485,20 +421,6 @@ class LGM(nn.Module):
             kernel_size=1,
             bias=bias,
         )
-
-    def _apply_content_convolution(self, content: torch.Tensor) -> torch.Tensor:
-        """按配置的卷积模式处理 Content 分支。"""
-        if self.conv_mode == "T-GConv":
-            return self.temporal_group_conv(content)
-        if self.conv_mode == "F-GConv":
-            return self.frequency_group_conv(content)
-        if self.conv_mode == "TF-DPGConv":
-            return self.frequency_group_conv(self.temporal_group_conv(content))
-        if self.conv_mode == "FT-DPGConv":
-            return self.temporal_group_conv(self.frequency_group_conv(content))
-        if self.conv_mode == "2D-GConv":
-            return self.group_conv_2d(content)
-        return content
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """处理 [B, C, F, T] 特征并返回同形状的残差输出。"""
@@ -511,7 +433,7 @@ class LGM(nn.Module):
         residual = x
         normalized = _channel_layer_norm(x, self.norm)
         content, gate = self.input_projection(normalized).chunk(2, dim=1)
-        content = self._apply_content_convolution(content)
+        content = self.temporal_group_conv(content)
         gated_feature = content * self.gate_activation(gate)
         output = self.output_projection(self.inner_dropout(gated_feature))
         return residual + output
@@ -520,8 +442,7 @@ class LGM(nn.Module):
         """返回主要卷积配置，便于打印网络结构。"""
         return (
             f"hidden_dim={self.hidden_dim}, ffn_hidden_dim={self.ffn_hidden_dim}, "
-            f"conv_mode={self.conv_mode!r}, conv_groups={self.conv_groups}, "
-            f"frequency_kernel_size={self.frequency_kernel_size}, "
+            f"conv_groups={self.conv_groups}, "
             f"temporal_kernel_size={self.temporal_kernel_size}"
         )
 
@@ -535,8 +456,6 @@ class ConditionFusionBlock(nn.Module):
         num_heads: TF-GCA 的注意力头数。
         ffn_multiplier: LGM 的内部通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
-        frequency_kernel_size: 频率轴卷积核大小。
-        conv_mode: LGM 卷积模式，默认使用 T-GConv。
         conv_groups: 分组卷积组数；为 None 时自动采用深度卷积。
         dropout: TF-GCA 与 LGM 共享的丢弃概率。
 
@@ -552,8 +471,6 @@ class ConditionFusionBlock(nn.Module):
         num_heads: int = 4,
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
-        frequency_kernel_size: int = 3,
-        conv_mode: str = "T-GConv",
         conv_groups: int | None = None,
         dropout: float = 0.0,
     ):
@@ -569,8 +486,6 @@ class ConditionFusionBlock(nn.Module):
             hidden_dim=hidden_dim,
             ffn_multiplier=ffn_multiplier,
             temporal_kernel_size=temporal_kernel_size,
-            frequency_kernel_size=frequency_kernel_size,
-            conv_mode=conv_mode,
             conv_groups=conv_groups,
             dropout=dropout,
         )
@@ -595,8 +510,6 @@ class CoarseExtractorBranch(nn.Module):
         num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
         ffn_multiplier: 每个 LGM 的隐藏通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
-        frequency_kernel_size: 频率轴卷积核大小。
-        conv_mode: LGM 的卷积模式。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
         dropout: 所有 条件融合块 共享的丢弃概率配置。
 
@@ -613,8 +526,6 @@ class CoarseExtractorBranch(nn.Module):
         num_heads: int = 4,
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
-        frequency_kernel_size: int = 3,
-        conv_mode: str = "T-GConv",
         conv_groups: int | None = None,
         dropout: float = 0.0,
     ):
@@ -637,8 +548,6 @@ class CoarseExtractorBranch(nn.Module):
                     num_heads=num_heads,
                     ffn_multiplier=ffn_multiplier,
                     temporal_kernel_size=temporal_kernel_size,
-                    frequency_kernel_size=frequency_kernel_size,
-                    conv_mode=conv_mode,
                     conv_groups=conv_groups,
                     dropout=dropout,
                 )
@@ -753,7 +662,7 @@ class FTJNF(nn.Module):
 
 
 class CORE(nn.Module):
-    """组装频谱/IPD双分支 CE 分支 与 FT-JNF 的 CORE-DSE。
+    """组装标准 CORE-DSE 的频谱、IPD 粗提取器与 FT-JNF。
 
     参数:
         stft_length: STFT 窗长和 FFT 点数。
@@ -762,12 +671,9 @@ class CORE(nn.Module):
         ce_hidden_dim: 每个 CE 分支的特征通道数。
         num_blocks: 每个分支顺序堆叠的 条件融合块 数量。
         spherical_order: ConditionEncoder 的球谐编码阶数。
-        encoding_type: ConditionEncoder 的编码类型。
         num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
         ffn_multiplier: LGM 的内部通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
-        frequency_kernel_size: 频率轴卷积核大小。
-        conv_mode: 两个分支共享的 LGM 卷积模式。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
         dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
 
@@ -787,12 +693,9 @@ class CORE(nn.Module):
         ce_hidden_dim: int = 64,
         num_blocks: int = 1,
         spherical_order: int = 5,
-        encoding_type: str = "spherical_harmonic",
         num_heads: int = 4,
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
-        frequency_kernel_size: int = 3,
-        conv_mode: str = "T-GConv",
         conv_groups: int | None = 16,
         dropout: float = 0.0,
     ):
@@ -814,7 +717,6 @@ class CORE(nn.Module):
         self.n_channels = n_channels
         self.ce_hidden_dim = ce_hidden_dim
         self.num_blocks = num_blocks
-        self.conv_mode = conv_mode
         self.ce_output_dim = 2 * ce_hidden_dim
         self.cirm_K = 10.0
         self.cirm_C = 0.1
@@ -838,7 +740,6 @@ class CORE(nn.Module):
 
         self.condition_encoder = ConditionEncoder(
             spherical_order=spherical_order,
-            encoding_type=encoding_type,
         )
         self.condition_dim = self.condition_encoder.output_dim
         input_feature_dim = 2 * n_channels
@@ -859,8 +760,6 @@ class CORE(nn.Module):
             "num_heads": num_heads,
             "ffn_multiplier": ffn_multiplier,
             "temporal_kernel_size": temporal_kernel_size,
-            "frequency_kernel_size": frequency_kernel_size,
-            "conv_mode": conv_mode,
             "conv_groups": conv_groups,
             "dropout": dropout,
         }
@@ -976,7 +875,7 @@ class CORE(nn.Module):
         """返回双分支 CE 分支 与 FT-JNF 的主要配置。"""
         return (
             f"n_channels={self.n_channels}, ce_hidden_dim={self.ce_hidden_dim}, "
-            f"num_blocks={self.num_blocks}, conv_mode={self.conv_mode!r}, "
+            f"num_blocks={self.num_blocks}, "
             f"ce_output_dim={self.ce_output_dim}"
         )
 
@@ -1268,10 +1167,27 @@ class COREComplexityProfiler:
 
 
 if __name__ == "__main__":
-    # 直接使用模型与统一统计类的默认参数。
-    torch.manual_seed(16)
-    core_net = CORE().cpu().eval()
+    # 修改字典即可控制自检输入与复杂度统计规模。
+    args = {
+        "seed": 16,  # 自检随机种子。
+        "n_samples": 16000,  # 自检音频长度，单位为采样点。
+        "batch_size": 1,  # 自检样本数。
+        "network_config": {},  # 覆盖模型构造参数。
+    }
+    torch.manual_seed(args["seed"])
+    core_net = CORE(**args["network_config"]).cpu().eval()
+    noisy = torch.randn(args["batch_size"], core_net.n_channels, args["n_samples"])
+    directions = torch.zeros(args["batch_size"])
+    with torch.inference_mode():
+        output = core_net(noisy, directions)
+    if output.shape != (args["batch_size"], args["n_samples"]) or not torch.isfinite(output).all():
+        raise RuntimeError("前向自检失败")
+    print(f"输出形状：{tuple(output.shape)}")
     try:
-        COREComplexityProfiler(core_net).print_report()
-    except Exception as error:
-        print(f"ptflops complexity check failed (optional): {error}")
+        COREComplexityProfiler(
+            core_net,
+            n_samples=args["n_samples"],
+            batch_size=args["batch_size"],
+        ).print_report()
+    except ImportError as error:
+        print(error)

@@ -1,4 +1,4 @@
-"""组装逐 DOA 全说话人分离的训练组件，支持单文件 YAML 配置及公共启动计时。"""
+"""组装 JNF_CORE_ablation 逐 DOA 全说话人分离训练，保留完整可配置接口。"""
 
 import sys
 from pathlib import Path
@@ -27,7 +27,7 @@ from utils.training.training_engine import TrainingEngine
 from utils.training.training_launcher import launch_training, training_process
 from utils.training.startup_logger import startup_span
 
-from models.dse.JNF_CORE_v1 import CORE as Model
+from models.dse.JNF_CORE_ablation import CORE as Model
 
 args = {
     "config_path": configuration_path(__file__, "configs/training/cfg_train_doa_separation.yaml"),  # 本次实验的完整配置路径。

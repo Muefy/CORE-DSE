@@ -1,6 +1,6 @@
 """读取无 DOA 要求的统一配对增强数据，保留未知场景人数。"""
 
-from utils.data.dataloader_extraction import OfflineWaveDataset
+from utils.data.offline_wave_dataset import OfflineWaveDataset
 
 
 class EnhancementDataset(OfflineWaveDataset):

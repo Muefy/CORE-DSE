@@ -38,7 +38,7 @@ def verify_snapshot(code_root, expected_entry=None):
     hashes, entry = information.get("code_sha256"), information.get("entry")
     if not isinstance(hashes, dict) or not hashes or not isinstance(entry, str):
         raise ValueError("快照缺少非空完整code_sha256或有效入口")
-    if entry != "data/generate.py":
+    if entry not in {"data/generate.py", "data/generate_dataset.py"}:
         raise ValueError("快照入口路径不在允许的合成入口范围")
     if expected_entry is not None and entry != str(expected_entry).replace("\\", "/"):
         raise ValueError("实际复现入口与快照记录不一致")

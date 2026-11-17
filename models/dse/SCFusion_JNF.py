@@ -1,4 +1,4 @@
-"""SC-Fusion-JNF：SoundCompass 风格 SPIN/DOA 融合与 FT-JNF 主干。
+"""标准 SC-Fusion-JNF：SoundCompass 风格 SPIN/DOA 融合与 FT-JNF 主干。
 
 本脚本移除了 JNF_CORE_v1 的频谱/IPD 双分支及 CE 前端，仅保留：
 标准 Hann STFT、SoundCompass 的 SPIN 相位外积、重叠子带 DOA 融合、
@@ -428,7 +428,7 @@ class SCFusionJNF(nn.Module):
     参数:
         noisy_td: [B, n_channels, samples] 多通道时域输入。
         target_dirs: [B] 方位角，或 [B, 2] 的方位角/俯仰角，单位为度。
-        fe_projection_dim: 主干输入投影维度；为 None 时直接使用融合特征。
+        fe_projection_dim: 主干输入投影维度，必须为正整数。
     """
 
     def __init__(
@@ -443,7 +443,7 @@ class SCFusionJNF(nn.Module):
         n_lstm_hidden1: int = 256,
         n_lstm_hidden2: int = 128,
         dropout: float = 0.0,
-        fe_projection_dim: int | None = 128,
+        fe_projection_dim: int = 128,
     ):
         """初始化空间特征、方向融合与 JNF 增强网络。"""
         super().__init__()
@@ -451,16 +451,12 @@ class SCFusionJNF(nn.Module):
             raise ValueError("STFT 参数必须为正数")
         if sample_rate <= 0 or n_channels <= 0 or emb_dim <= 0:
             raise ValueError("sample_rate、n_channels 和 emb_dim 必须为正数")
-        if fe_projection_dim is not None:
-            if (
-                not isinstance(fe_projection_dim, int)
-                or isinstance(fe_projection_dim, bool)
-                or fe_projection_dim <= 0
-            ):
-                raise ValueError(
-                    "fe_projection_dim 必须为正整数或 None，"
-                    f"当前为 {fe_projection_dim}"
-                )
+        if (
+            not isinstance(fe_projection_dim, int)
+            or isinstance(fe_projection_dim, bool)
+            or fe_projection_dim <= 0
+        ):
+            raise ValueError(f"fe_projection_dim 必须为正整数，当前为 {fe_projection_dim}")
         if not 0.0 <= dropout <= 1.0:
             raise ValueError("dropout 必须位于 [0, 1]")
 
@@ -470,11 +466,7 @@ class SCFusionJNF(nn.Module):
         self.n_channels = n_channels
         self.emb_dim = emb_dim
         self.fe_projection_dim = fe_projection_dim
-        self.fe_input_dim = (
-            fe_projection_dim
-            if fe_projection_dim is not None
-            else emb_dim
-        )
+        self.fe_input_dim = fe_projection_dim
         self.sh_order = sh_order
         self.cirm_K = 10.0
         self.cirm_C = 0.1
@@ -489,13 +481,11 @@ class SCFusionJNF(nn.Module):
             sh_order=sh_order,
             n_bands=n_bands,
         )
-        self.fe_input_projection = None
-        if fe_projection_dim is not None:
-            self.fe_input_projection = nn.Conv2d(
-                emb_dim,
-                fe_projection_dim,
-                kernel_size=1,
-            )
+        self.fe_input_projection = nn.Conv2d(
+            emb_dim,
+            fe_projection_dim,
+            kernel_size=1,
+        )
         self.ft_jnf = FTJNF(
             input_dim=self.fe_input_dim,
             n_lstm_hidden1=n_lstm_hidden1,
@@ -568,9 +558,7 @@ class SCFusionJNF(nn.Module):
         )
         fused_t_f = self.fusion(noisy_stft, doa_clue)
         fused_f_t = fused_t_f.permute(0, 1, 3, 2).contiguous()
-        if self.fe_input_projection is not None:
-            fused_f_t = self.fe_input_projection(fused_f_t)
-        compressed_mask = self.ft_jnf(fused_f_t)
+        compressed_mask = self.ft_jnf(self.fe_input_projection(fused_f_t))
         speech_mask = self._get_complex_masks_from_stacked(compressed_mask)
         estimated_stft = noisy_stft[:, 0] * speech_mask
         return self._get_istft(estimated_stft, original_length)
@@ -694,7 +682,7 @@ class SCFusionJNFComplexityProfiler:
         return int(macs * self.batch_size), int(params)
 
     def profile(self) -> dict[str, int | float]:
-        """统计前端子模块、可选主干投影、主干和总复杂度。"""
+        """统计前端子模块、主干输入投影、主干和总复杂度。"""
         fusion = self.model.fusion
         main_macs, main_params = self._profile_module(
             fusion.main_encoder,
@@ -712,14 +700,11 @@ class SCFusionJNFComplexityProfiler:
             * fusion.spin.output_channels
         )
         main_fusion_macs = self.batch_size * self.n_times * self.n_freq * self.model.emb_dim
-        fe_projection_macs = 0
-        fe_projection_params = 0
-        if self.model.fe_input_projection is not None:
-            projection = self.model.fe_input_projection
-            fe_projection_macs, fe_projection_params = self._profile_module(
-                projection,
-                (projection.in_channels, self.n_freq, self.n_times),
-            )
+        projection = self.model.fe_input_projection
+        fe_projection_macs, fe_projection_params = self._profile_module(
+            projection,
+            (projection.in_channels, self.n_freq, self.n_times),
+        )
         fe_macs, fe_params = self._profile_module(
             self.model.ft_jnf,
             (self.model.fe_input_dim, self.n_freq, self.n_times),

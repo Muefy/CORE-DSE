@@ -6,7 +6,7 @@
 
 ```text
 CORE-DSE/
-├── configs/                # 数据合成、训练、推理和可视化配置
+├── configs/                # 数据合成、训练、推理和分析配置
 ├── data/                   # 词级时间戳与多通道数据合成
 ├── models/                 # PyTorch 模型
 │   ├── dse/                # 独立定向语音提取模型与特征 Probe
@@ -14,7 +14,7 @@ CORE-DSE/
 ├── scripts/
 │   ├── training/           # 训练与任务队列入口
 │   ├── inference/          # 推理与评估入口
-│   └── visualization/      # Probe 可视化入口
+│   └── analysis/           # 空间响应分析和 Probe 可视化入口
 ├── utils/                  # 数据读取、损失和公共运行组件
 ├── archive/legacy_datasets/ # dev-local 上的历史数据读取器源码
 └── requirements.txt
@@ -28,7 +28,7 @@ CORE-DSE/
 python -m pip install -r requirements.txt
 ```
 
-SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/state-spaces/mamba) 和 [FlashAttention](https://github.com/Dao-AILab/flash-attention)。
+SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/state-spaces/mamba) 和 [FlashAttention](https://github.com/Dao-AILab/flash-attention)。
 
 ## 快速开始
 
@@ -41,7 +41,7 @@ SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.
 | [Easy](configs/data/cfg_synthesis_easy.yaml) | `Easy_2D_ArrayA` | 二维同高，固定 2 人，矩形房间 |
 | [Hard](configs/data/cfg_synthesis_hard.yaml) | `Hard_3D_ArrayA` | 三维摆位，1～5 人，小、中、大房型等概率 |
 
-核对 YAML 中的素材路径，在 [generate.py](data/generate.py) 顶部用 `config_path` 选择场景后运行。合成结果保存到 `/data/ssd1/yifei.yang/Datasets/SimMC/` 下对应的输出目录。各划分的 CSV 通过相对路径指向混合和目标音频，注册语音与词级标注另有索引。
+核对 YAML 中的素材路径，在 [generate_dataset.py](data/generate_dataset.py) 顶部用 `config_path` 选择场景后运行。合成结果保存到 `/data/ssd1/yifei.yang/Datasets/SimMC/` 下对应的输出目录。各划分的 CSV 通过相对路径指向混合和目标音频，注册语音与词级标注另有索引。
 
 素材选择会检查实际读取窗口。噪声窗口静音时由 `annotation.noise_max_retries` 限制重选次数；混合语音在同一说话人内用 `speech_max_retries` 重选完整词窗口；注册窗口用 `enrollment_max_retries` 检查真实内容及所选 WAV 编码后的能量，仍保持注册录音与混合录音互斥。`runtime.sample_max_retries` 只处理既定场景的 RIR 渲染，`diffuse_max_retries` 独立处理扩散噪声渲染；`output_max_retries` 处理目标量化静音或末词到达越界，只重选对应说话人的片段。重试耗尽会明确失败，文件身份变化、解码错误、配置错误及写盘错误不会作为静音候选跳过。
 
@@ -85,6 +85,42 @@ MACs 统计网络本体，包括卷积、全连接、循环层、支持的模块
 
 测试集目录中的 `summary.csv` 和 `summary.txt` 按 PESQ、ESTOI、SDR 系列、SAR、SIR、DNSMOS 系列、NISQA 系列、SRMR 排列；文本指标保留四位小数。`overall.txt` 仅展示主模型的总体结果，ESTOI 转为百分数，带单位的信号指标标注 dB，数值保留两位小数。
 
+### 定向模型与旧版本参数
+
+`models/dse/` 中每个模型文件都包含完整的端到端实现。普通 2D 和逐 DOA 分离使用 `JNF_CORE.py`，普通 3D 使用 `SpatialNet_CORE_layerwise.py`。选择消融时，在入口显式导入目标模型的 `CORE`（SCFusion 使用 `SCFusionJNF`），再填写该类的 `network_config`。原 `network` 字段仍用于实验命名。
+
+| 原模型 | 新脚本及等效配置 |
+| --- | --- |
+| JNF 原版 / v1 | `JNF_CORE.py` 可复现原双分支结构。v1 的分支开关、DOA 编码和 FE 投影使用 `JNF_CORE_ablation.py`。旧 `ce_hidden_dim` 和 `num_blocks` 分别映射到两个 CE 分支的宽度和块数。 |
+| JNF v2 / v3 | `JNF_CORE_ablation.py`。v2 默认 `condition_fusion_type: concat`、`use_lgm: false`、`tf_gca_mode: swapped_explicit`；v3 默认 `projection_groups: 4`，其他轻量选项按原配置填写。 |
+| JNF v4 / v5 | v4 使用 `JNF_CORE_ablation_physics.py`，保留 `beam` 和 `phase_distance`。v5 使用 `JNF_CORE_ablation.py`，默认组合为 `spectral_input_type: magnitude` 与 `tf_gca_mode: swapped_explicit`，可选 `real_imag`。 |
+| JNF v1/v5 Probe | `JNF_CORE_probe.py`，v1 使用默认的 `multichannel_real_imag` 和 `standard_folded`，v5 使用上表的参考麦频谱和 TF-GCA 配置。 |
+| SpatialNet 原版 / v1 / v2 | `SpatialNet_CORE.py` 为仅 CE 注入 DOA 的标准版；v1/v2 使用 `SpatialNet_CORE_ablation.py`。v1 路径使用 TF-GCA 与 LGM；v2 的 FiLM 和 LGM 开关按原配置填写。 |
+| SpatialNet v3 / v4 / v5 | `SpatialNet_CORE_layerwise_ablation.py` 默认完整注入。v3 复现设置为 `spherical_order: 5`、`projection_groups: 1`、`tf_gca_mode: swapped_explicit`。v4 标准是 6 层、CE 64/64、主干宽度 128、前馈 256、全频压缩 4、投影分组 2；本地旧 v4 默认五阶球谐，当前标准默认七阶。v5 large 使用 `spectral_ce_hidden_dim: 96`、`ipd_ce_hidden_dim: 96`、`spatialnet_num_layers: 10`、`spatialnet_dim_hidden: 192`、`spatialnet_dim_ffn: 384`、`spatialnet_dim_squeeze: 16`，球谐阶数按原配置。 |
+| SpatialNet v3 Probe | `SpatialNet_CORE_layerwise_probe.py`，复现旧配置时设 `spherical_order: 5`、`projection_groups: 1`、`tf_gca_mode: standard_folded`。新默认与标准逐层融合版一致。 |
+| EaBNet v1 | `EaBNet_CORE_ablation.py`，v1 默认使用 `swapped_explicit`。匹配原标准版时使用 `standard_folded`、双分支、CE 宽度 32、无 FE 投影。 |
+| TFGridNet v1 / SCFusion v1 | 分别用 `TFGridNet_CORE_ablation.py`、`SCFusion_JNF_ablation.py`。TFGridNet v1 默认 `swapped_explicit`。SCFusion v1 的原默认值可用 `spatial_feature_mode: none`、`use_band_split: false` 恢复，当前标准使用 `spin` 和 `true`。 |
+
+逐层消融的 `doa_injection_depth: K` 给前 K 层使用真实方向条件。后续层用 `zero_condition` 保留融合块并传入零条件，或用 `remove` 移除融合块。3D Probe 保持六层，K 小于 6 时默认只训练底座。将 `probe.train_on_partial_doa` 设为 `true` 可继续训练 CE 和六层读出头。只有底座的实验推理和可视化选择 `output_names: [model]`。
+
+旧实验从 `codes/` 的冻结脚本继续运行。将旧模型用于新实验时，按上表设置等效模型，在新训练配置中填写 `runtime.init_checkpoint` 严格加载权重。相同权重与输入的对照不依赖不同版本的参数初始化顺序。
+
+### 空间响应分析
+
+在 [扫描集合成配置](configs/data/cfg_synthesis_spatial_scan.yaml) 中填写目标 WAV、双源模式的干扰 WAV、裁剪区间与输出目录。在 [扫描集合成入口](data/generate_spatial_scan.py) 中运行配置。支持固定房间混响和无混响平面波，双源场景只扫水平干扰方向并包含同向点。生成的 `test/test.csv` 使用项目标准索引，`test/scan.json` 记录阵列几何、扫描变量、参考类型及声学条件。
+
+| 实验 | 运行入口 | 配置 |
+|---|---|---|
+| 广义波束响应 | [analyze_beam_response.py](scripts/analysis/analyze_beam_response.py) | [cfg_beam_response.yaml](configs/analysis/cfg_beam_response.yaml) |
+| 导向扫描 | [analyze_spatial_spectrum.py](scripts/analysis/analyze_spatial_spectrum.py) | [cfg_spatial_spectrum.yaml](configs/analysis/cfg_spatial_spectrum.yaml) |
+| 空间模糊响应 | [analyze_spatial_ambiguity.py](scripts/analysis/analyze_spatial_ambiguity.py) | [cfg_spatial_ambiguity.yaml](configs/analysis/cfg_spatial_ambiguity.yaml) |
+
+各配置填写已训练并冻结的二维或三维目标提取实验目录 `experiment_dir`。波束响应以 `signal.kind` 选择单频、线性调频、白噪声、纯净语音或带通纯净语音，并读取同名参数块。例如，`kind: lfm` 读取 `signal.lfm`。使用单源扫描集时将 `signal.kind` 设为 `dataset` 并填写 `input.csv_path`。
+
+导向扫描填写任意标准测试集的 `input.csv_path` 和字符串 `input.sample_id`，三维模型可同时扫描方位与俯仰。空间模糊响应填写双源扫描集的 `input.csv_path`，三维模型的查询俯仰为 0°。
+
+每次运行在实验目录的 `analysis/` 下发布独立结果，包括逐角度响应表、逐项语音指标、频域 NPZ 和图。增益相对于输入参考通道，空间模糊响应的分母包含目标和干扰。逐角度浮点增强 WAV 可通过 `save_wav` 开启。
+
 ### Probe 可视化
 
-在 [cfg_visualize_probe.yaml](configs/visualization/cfg_visualize_probe.yaml) 填写 Probe 实验目录、带参考的测试集 CSV 和 `sample_ids`，再运行 [二维或三维可视化入口](scripts/visualization/)。
+在 [cfg_visualize_probe.yaml](configs/analysis/cfg_visualize_probe.yaml) 填写 Probe 实验目录、带参考的测试集 CSV 和 `sample_ids`，再运行 [二维入口](scripts/analysis/visualize_2D_probe.py) 或 [三维入口](scripts/analysis/visualize_3D_probe.py)。

@@ -1,4 +1,4 @@
-"""SpatialNet-CORE：自包含实现 CE 双分支与复频谱映射增强"""
+"""SpatialNet-CORE 标准模型，仅在频谱和 IPD 的粗提取分支注入方向条件。"""
 
 import copy
 import math
@@ -213,6 +213,7 @@ class TFGCA(nn.Module):
         norm_eps: float = 1.0e-5,
         bias: bool = True,
     ):
+        """初始化逐时频方向门控所需的注意力投影。"""
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
@@ -391,6 +392,7 @@ class LGM(nn.Module):
         norm_eps: float = 1.0e-5,
         bias: bool = True,
     ):
+        """初始化局部卷积、门控投影和残差连接。"""
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
@@ -559,6 +561,7 @@ class ConditionFusionBlock(nn.Module):
         conv_groups: int | None = None,
         dropout: float = 0.0,
     ):
+        """初始化由条件融合和局部门控组成的时频处理块。"""
         super().__init__()
         self.hidden_dim = hidden_dim
         self.condition_dim = condition_dim
@@ -623,6 +626,7 @@ class CoarseExtractorBranch(nn.Module):
         conv_groups: int | None = None,
         dropout: float = 0.0,
     ):
+        """初始化按顺序处理粗提取特征的条件融合块。"""
         super().__init__()
         if not isinstance(num_blocks, int) or isinstance(num_blocks, bool):
             raise ValueError(f"num_blocks 必须为正整数，当前为 {num_blocks}")
@@ -674,6 +678,7 @@ class LinearGroup(nn.Module):
     def __init__(
         self, in_features: int, out_features: int, num_groups: int, bias: bool = True
     ) -> None:
+        """初始化每组独立的全频带线性映射。"""
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
@@ -712,6 +717,7 @@ class LayerNorm(nn.LayerNorm):
     """兼容通道前置或通道后置布局的 LayerNorm。"""
 
     def __init__(self, seq_last: bool, **kwargs) -> None:
+        """初始化指定输入布局的层归一化。"""
         super().__init__(**kwargs)
         self.seq_last = seq_last
 
@@ -729,6 +735,7 @@ class GroupNorm(nn.GroupNorm):
     """兼容两种序列布局的 GroupNorm。"""
 
     def __init__(self, seq_last: bool, **kwargs) -> None:
+        """初始化指定输入布局的分组归一化。"""
         super().__init__(**kwargs)
         self.seq_last = seq_last
 
@@ -763,6 +770,7 @@ class SpatialNetLayer(nn.Module):
         padding: str = "zeros",
         full: nn.Module = None,
     ) -> None:
+        """初始化跨频带和窄带时序模块。"""
         super().__init__()
         f_conv_groups = conv_groups[0]
         t_conv_groups = conv_groups[1]
@@ -971,6 +979,7 @@ class SpatialNet(nn.Module):
         full_share: int = 0,
         encoder_kernel_size: int = 5,
     ):
+        """初始化频域精增强主干。"""
         super().__init__()
 
         if input_dim <= 0:
@@ -1066,7 +1075,7 @@ class SpatialNet(nn.Module):
         return torch.complex(real_output[:, 0, ...], real_output[:, 1, ...])
 
 class CORE(nn.Module):
-    """组装频谱/IPD 双分支 CE 分支 与 SpatialNet 的端到端 CORE-DSE。
+    """使用双分支 CE 的固定方向融合与原始 SpatialNet 精增强器。
 
     参数:
         stft_length: STFT 窗长和 FFT 点数。
@@ -1075,12 +1084,9 @@ class CORE(nn.Module):
         ce_hidden_dim: 每个 CE 分支的特征通道数。
         num_blocks: 每个分支顺序堆叠的 条件融合块 数量。
         spherical_order: ConditionEncoder 的球谐编码阶数。
-        encoding_type: ConditionEncoder 的编码类型。
         num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
         ffn_multiplier: LGM 的内部通道扩张倍数。
         temporal_kernel_size: 时间轴卷积核大小。
-        frequency_kernel_size: 频率轴卷积核大小。
-        conv_mode: 两个分支共享的 LGM 卷积模式。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
         dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
 
@@ -1100,16 +1106,15 @@ class CORE(nn.Module):
         ce_hidden_dim: int = 64,
         num_blocks: int = 1,
         spherical_order: int = 5,
-        encoding_type: str = "spherical_harmonic",
         num_heads: int = 4,
         ffn_multiplier: int = 1,
         temporal_kernel_size: int = 5,
-        frequency_kernel_size: int = 3,
-        conv_mode: str = "T-GConv",
         conv_groups: int | None = 16,
         dropout: float = 0.0,
     ):
+        """初始化固定球谐编码、TF-GCA 和时间卷积 LGM 的双分支 CE。"""
         super().__init__()
+        encoding_type, conv_mode, frequency_kernel_size = "spherical_harmonic", "T-GConv", 3
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
         if stft_shift <= 0:
@@ -1368,6 +1373,7 @@ class COREComplexityProfiler:
         """将双输入 TF-GCA 适配为 ptflops 所需的单输入模块。"""
 
         def __init__(self, module: nn.Module):
+            """建立带固定方向特征的 TF-GCA 统计接口。"""
             super().__init__()
             self.module = module
             self.register_buffer(
@@ -1389,6 +1395,7 @@ class COREComplexityProfiler:
         n_samples: int = 16000,
         batch_size: int = 1,
     ):
+        """初始化模型复杂度统计的输入形状。"""
         if not isinstance(model, CORE):
             raise TypeError("model 必须是 CORE 实例")
         if n_samples <= 0 or batch_size <= 0:

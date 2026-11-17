@@ -157,8 +157,8 @@ def publish_output(staged, destination, rows, samples):
     return read_predictions(destination / "outputs.csv", samples)
 
 
-def inspect_output_states(root, dataset_names=None, output_names=None):
-    """只读当前测试集与输出状态及清单SHA，供自动恢复选择推理或纯评估。"""
+def inspect_output_states(root, dataset_names=None, output_names=None, *, legacy_layout=False):
+    """按冻结目录规则核对清单 SHA，供自动恢复选择推理或纯评估。"""
     import hashlib
 
     root = Path(root).expanduser().resolve()
@@ -171,7 +171,8 @@ def inspect_output_states(root, dataset_names=None, output_names=None):
         states[name] = {}
         for output in outputs:
             state = dict(info.get("outputs", {}).get(output, {}))
-            manifest = root / name / output_directory(output) / "outputs.csv"
+            directory = output if legacy_layout else output_directory(output)
+            manifest = root / name / directory / "outputs.csv"
             ready = state.get("inference_status") == "completed" and manifest.is_file()
             if ready:
                 ready = hashlib.sha256(manifest.read_bytes()).hexdigest() == state.get("manifest_sha256")

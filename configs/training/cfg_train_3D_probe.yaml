@@ -4,7 +4,7 @@ exp_info: |  # 可自由填写多行实验说明
 
 workflow_kind: spatial_probe  # 两阶段训练流程类型
 
-network: SpatialNet_CORE_Probe  # 自定义实验名称标签，不用于选择模型
+network: SpatialNet_CORE_layerwise_probe  # 自定义实验名称标签，不用于选择模型
 
 network_config:
   stft_length: 512  # STFT窗长及FFT点数
@@ -20,7 +20,7 @@ network_config:
   encoding_type: spherical_harmonic  # 方向编码方式
   one_hot_num_classes: 360  # one-hot方位角类别数
   fourier_order: 16  # Fourier方向编码阶数
-  spherical_order: 5  # 球谐方向编码阶数
+  spherical_order: 7  # 球谐方向编码阶数
   condition_fusion_type: tf_gca  # 方向条件融合类型
   tf_gca_mode: standard_folded  # TF-GCA计算方式
   num_heads: 4  # 方向注意力头数
@@ -32,7 +32,9 @@ network_config:
   frequency_kernel_size: 3  # 频率卷积核大小
   dropout: 0.0  # 模型Dropout概率
   fe_projection_dim: null  # 主干输入投影通道数，null保持原维度
-  doa_injection_depth: 6  # 正确方向注入前缀层数K，仅K6训练Probe
+  projection_groups: 2  # LGM 输入和输出投影分组数
+  spatialnet_num_layers: 6  # 当前 Probe 工作流固定为六层
+  doa_injection_depth: 6  # 使用真实方向条件的前缀层数 K
   layer_condition_fusion_mode: zero_condition  # 前缀后方向方式：zero_condition或remove
 
 data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA  # 三维阵列 A 数据集根目录
@@ -103,6 +105,7 @@ runtime:
   auto_evaluate: true  # 完成训练后自动运行冻结的推理评估入口
 
 probe:
+  train_on_partial_doa: false  # K 小于 6 时是否继续训练第二阶段的七个 Probe
   epochs: 10  # 阶段二完整epoch数
   optimizer:
     type: Adam  # 优化器：Adam 或 AdamW

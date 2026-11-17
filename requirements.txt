@@ -33,6 +33,6 @@ matplotlib==3.10.7
 # 模型整体复杂度统计，按需加载。
 ptflops==0.7.5
 
-# SoundCompass-DSE 单独需要官方 CUDA 扩展：mamba-ssm、causal-conv1d、flash-attn。
+# SoundCompass 单独需要官方 CUDA 扩展：mamba-ssm、causal-conv1d、flash-attn。
 # 依照 README 的官方来源在匹配 PyTorch/CUDA 的环境安装；其他模型不需要这些扩展。
 # 注意力内部固定 BF16，不提供 GRU 或 SDPA 替代。

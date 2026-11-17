@@ -20,7 +20,7 @@ from utils.training.distributed_training import rank_zero_call
 from utils.training.experiment_snapshot import _write_json_atomic, record_resume, validate_resume_code
 from utils.training.optimizer_scheduler import OptimizerScheduler, create_optimizer
 from utils.training.probe_checkpoint_manager import ProbeCheckpointManager, file_sha256, resolve_probe_checkpoint
-from utils.training.probe_training_config import WORKFLOW_KINDS, effective_stage_config
+from utils.training.probe_training_config import WORKFLOW_KINDS, effective_stage_config, probe_stage2_enabled
 from utils.training.probe_training_engine import ProbeTrainingEngine, probe_head_module
 from utils.training.random_seed import seed_worker
 from utils.training.training_engine import TrainingEngine
@@ -34,8 +34,8 @@ def is_probe_workflow(config):
 
 
 def probe_total_epochs(config):
-    """给队列报告完整 workflow 长度，K<6 的消融只运行底座阶段。"""
-    enabled = config["workflow_kind"] != "spatial_probe" or config["network_config"].get("doa_injection_depth", 6) == 6
+    """报告本次工作流实际执行的阶段总轮数。"""
+    enabled = probe_stage2_enabled(config)
     return config["trainer"]["epochs"] + (config["probe"]["epochs"] if enabled else 0)
 
 
@@ -141,9 +141,8 @@ def inspect_probe_workflow(experiment_dir, repair=False):
                 if state["stage1"].get("best") and state["stage1"]["best"] != artifact:
                     raise ValueError("阶段二已绑定的 LOSS-best 底座发生变化")
                 state["stage1"]["best"] = artifact
-        enabled = config["workflow_kind"] != "spatial_probe" or config["network_config"].get("doa_injection_depth", 6) == 6
-        if state["stage1"]["status"] == "completed" and not enabled:
-            state["stage2"].update(status="skipped", reason="doa_injection_depth<6，仅运行底座消融")
+        if state["stage1"]["status"] == "completed" and not probe_stage2_enabled(config):
+            state["stage2"].update(status="skipped", reason="部分层注入 DOA，且未启用 probe.train_on_partial_doa")
         second = directory / "checkpoints" / "stage2" / "progress.tar"
         if second.is_file():
             manager = ProbeCheckpointManager(directory, config["probe"]["feature_names"])

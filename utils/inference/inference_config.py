@@ -69,11 +69,12 @@ def supply_legacy_metric_switches(options):
                 switches.setdefault(name, False)
 
 
-def resolve_auto_test_csv(options, experiment_dir, train=None):
-    """解析自动测试索引，并将默认名称替换为实际数据集目录名。"""
+def resolve_auto_test_csv(options, experiment_dir, train=None, *, preserve_test_name=False):
+    """解析自动测试索引和数据集名称，可保留旧冻结配置的 test 名称。"""
     datasets = options.get("datasets")
     if not OmegaConf.is_list(datasets):
         return
+    automatic_names = (None, "auto") if preserve_test_name else (None, "auto", "test")
     for dataset in datasets:
         if not OmegaConf.is_dict(dataset):
             continue
@@ -84,7 +85,7 @@ def resolve_auto_test_csv(options, experiment_dir, train=None):
             if not train_csv.is_absolute() or train_csv.parts[-2:] != ("train", "train.csv"):
                 raise ValueError("csv_path: auto 需要实验的训练索引位于 <数据集>/train/train.csv，请显式填写测试集 csv_path")
             dataset["csv_path"] = str(train_csv.parent.parent / "test" / "test.csv")
-        if dataset.get("name") in (None, "auto", "test") and dataset.get("csv_path"):
+        if dataset.get("name") in automatic_names and dataset.get("csv_path"):
             root = absolute_path(dataset["root"], experiment_dir) if dataset.get("root") is not None else experiment_dir
             directory = absolute_path(dataset["csv_path"], root).parent
             if directory.name.lower() in {"train", "valid", "validation", "val", "test"}:
