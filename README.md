@@ -28,7 +28,7 @@ CORE-DSE/
 python -m pip install -r requirements.txt
 ```
 
-SoundCompass-DSE 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/state-spaces/mamba) 和 [FlashAttention](https://github.com/Dao-AILab/flash-attention)。
+SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/state-spaces/mamba) 和 [FlashAttention](https://github.com/Dao-AILab/flash-attention)。
 
 ## 快速开始
 
