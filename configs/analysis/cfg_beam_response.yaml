@@ -1,28 +1,61 @@
 experiment_dir: null  # 含有冻结源码和检查点的训练实验目录
+
 checkpoint:
   metric: loss  # loss、pesq 或 si_sdr
   rank: 1  # 榜单名次
   file: null  # 显式权重，对相对路径以实验 checkpoints 为基准
+
 input:
-  csv_path: null  # 使用合成单源集时填写 test/test.csv，理想信号时保持 null
+  csv_path: null  # signal.kind 为 dataset 时使用的单源扫描集 test/test.csv
+
 query_doa_deg: [60.0, 0.0]  # 固定模型指向，[方位角, 俯仰角]
+
 scan:
   azimuth: [0.0, 359.0, 1.0]  # 理想信号真实方向的起点、终点、步长，或一个固定角
   elevation: 0.0  # 固定俯仰角，或三维单轴扫描的起点、终点、步长
+
 array:
   array_id: A  # A、B 或 custom
   microphone_positions_m: null  # custom 的米制坐标，顺序与模型通道一致
+
 sound_speed: 343.0  # 远场声速，单位 m/s
+
 signal:
   kind: white_noise  # dataset、single_tone、lfm、white_noise、clean_speech、bandpass_clean_speech
-  # duration_seconds: 4.0  # 单频、扫频和白噪声时长
-  # frequency_hz: 100.0  # 单频频率
-  # start_frequency_hz: 100.0  # 线性扫频起点
-  # end_frequency_hz: 7000.0  # 线性扫频终点
-  # wav_path: null  # 两种纯净语音探测信号使用的 WAV，与模型采样率一致
-  # low_hz: 300.0  # 带通语音下截止频率
-  # high_hz: 3400.0  # 带通语音上截止频率
-analysis_margin_seconds: null  # 理想信号首尾裁除时长，null 使用各信号默认值
+
+  single_tone:
+    frequency_hz: 100.0  # 单频频率
+    duration_seconds: 4.0  # 波形时长
+    amplitude: 0.1  # 正弦峰值
+    phase_deg: 0.0  # 初始相位
+    analysis_margin_seconds: 0.25  # 统计时首尾各裁除的时长
+
+  lfm:
+    start_frequency_hz: 100.0  # 线性调频起点
+    end_frequency_hz: 7000.0  # 线性调频终点
+    duration_seconds: 4.0  # 波形时长
+    amplitude: 0.1  # 调频信号峰值
+    phase_deg: 0.0  # 初始相位
+    analysis_margin_seconds: 0.0  # 保留完整扫频区间
+
+  white_noise:
+    duration_seconds: 4.0  # 波形时长
+    rms: 0.1  # 幅度均方根
+    random_seed: 10  # 白噪声种子
+    analysis_margin_seconds: 0.25  # 统计时首尾各裁除的时长
+
+  clean_speech:
+    wav_path: null  # 源 WAV，采样率与模型一致
+    channel: 0  # 读取通道，从 0 开始
+    analysis_margin_seconds: 0.25  # 统计时首尾各裁除的时长
+
+  bandpass_clean_speech:
+    wav_path: null  # 带通前的源 WAV，采样率与模型一致
+    channel: 0  # 读取通道，从 0 开始
+    low_hz: 300.0  # 带通下截止频率
+    high_hz: 3400.0  # 带通上截止频率
+    filter_order: 6  # Butterworth 滤波器的单次阶数
+    analysis_margin_seconds: 0.25  # 统计时首尾各裁除的时长
 
 runtime:
   device: auto  # auto、cpu 或 cuda
@@ -33,15 +66,23 @@ runtime:
   deterministic: false  # 是否启用确定性算子
 
 metrics:  # 仅用于语音数据集，省略的指标关闭
-  signal: {si_sdr: true}
-  perceptual: {pesq: true, estoi: true}
-  non_intrusive: {dnsmos: true}
+  signal:
+    si_sdr: true
+
+  perceptual:
+    pesq: true
+    estoi: true
+
+  non_intrusive:
+    dnsmos: true
 
 resources:
   root: null  # null 使用项目提供的评估资源
 
 reference_channel: null  # 增益比较通道，null 沿用模型参考通道或训练目标通道
+
 save_wav: false  # 是否保存所有扫描点的浮点增强 WAV
+
 style:
   dpi: 200  # 位图分辨率
   output_formats: [png]  # 支持 png、pdf、svg

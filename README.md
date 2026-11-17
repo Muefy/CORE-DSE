@@ -97,7 +97,9 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 | 导向扫描 | [analyze_spatial_spectrum.py](scripts/analysis/analyze_spatial_spectrum.py) | [cfg_spatial_spectrum.yaml](configs/analysis/cfg_spatial_spectrum.yaml) |
 | 空间模糊响应 | [analyze_spatial_ambiguity.py](scripts/analysis/analyze_spatial_ambiguity.py) | [cfg_spatial_ambiguity.yaml](configs/analysis/cfg_spatial_ambiguity.yaml) |
 
-各配置填写已训练并冻结的二维或三维目标提取实验目录 `experiment_dir`。语音波束响应将 `signal.kind` 设为 `dataset`，并填写单源扫描集的 `input.csv_path`。理想激励可选单频、线性调频、白噪声、纯净语音和带通纯净语音。导向扫描填写任意标准测试集的 `input.csv_path` 和字符串 `input.sample_id`，三维模型可同时扫描方位与俯仰。空间模糊响应填写双源扫描集的 `input.csv_path`，三维模型的查询俯仰为 0°。
+各配置填写已训练并冻结的二维或三维目标提取实验目录 `experiment_dir`。波束响应以 `signal.kind` 选择单频、线性调频、白噪声、纯净语音或带通纯净语音，并读取同名参数块。例如，`kind: lfm` 读取 `signal.lfm`。使用单源扫描集时将 `signal.kind` 设为 `dataset` 并填写 `input.csv_path`。
+
+导向扫描填写任意标准测试集的 `input.csv_path` 和字符串 `input.sample_id`，三维模型可同时扫描方位与俯仰。空间模糊响应填写双源扫描集的 `input.csv_path`，三维模型的查询俯仰为 0°。
 
 每次运行在实验目录的 `analysis/` 下发布独立结果，包括逐角度响应表、逐项语音指标、频域 NPZ 和图。增益相对于输入参考通道，空间模糊响应的分母包含目标和干扰。逐角度浮点增强 WAV 可通过 `save_wav` 开启。
 

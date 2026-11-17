@@ -29,6 +29,25 @@ POWER_FIELDS = ("input_power", "output_power", "gain_db", "matched_input_power",
 RESPONSE_FIELDS = ("point_index", "sample_id", *ANGLE_FIELDS, *POWER_FIELDS)
 
 
+def _beam_signal_parameters(signal):
+    """读取所选信号的参数块，兼容已有的平铺信号配置。"""
+    from utils.analysis.spatial_signals import SIGNAL_KINDS
+
+    if not isinstance(signal, dict):
+        raise ValueError("signal 必须为配置映射")
+    kind = signal.get("kind")
+    if kind == "dataset":
+        return {}
+    if kind not in SIGNAL_KINDS:
+        raise ValueError(f"未知的 signal.kind：{kind!r}")
+    if not any(name in signal for name in SIGNAL_KINDS):
+        return signal
+    parameters = signal.get(kind)
+    if not isinstance(parameters, dict):
+        raise ValueError(f"signal.{kind} 必须为所选信号的参数映射")
+    return parameters
+
+
 def _load_config(mode, config_path, overrides):
     """读取分析配置，补齐公共指标开关并解析路径。"""
     from omegaconf import OmegaConf
@@ -72,6 +91,7 @@ def _load_config(mode, config_path, overrides):
     }
     source = config.setdefault("input", {})
     signal = config.setdefault("signal", {"kind": "dataset"})
+    parameters = _beam_signal_parameters(signal) if mode == "beam" else {}
     if mode != "beam" or signal["kind"] == "dataset":
         if not source.get("csv_path"):
             raise ValueError("当前分析需要填写 input.csv_path")
@@ -80,8 +100,8 @@ def _load_config(mode, config_path, overrides):
             raise FileNotFoundError(f"测试索引不存在：{source['csv_path']}")
     if mode == "spectrum" and (not isinstance(source.get("sample_id"), str) or not source["sample_id"].strip()):
         raise ValueError("input.sample_id 必须为非空字符串，保留前导零")
-    if signal.get("wav_path") is not None:
-        signal["wav_path"] = str(absolute_path(signal["wav_path"], path.parent))
+    if parameters.get("wav_path") is not None:
+        parameters["wav_path"] = str(absolute_path(parameters["wav_path"], path.parent))
     if config["resources"]["root"] is not None:
         config["resources"]["root"] = str(absolute_path(config["resources"]["root"], path.parent))
     if type(config.get("save_wav", False)) is not bool:
@@ -238,7 +258,7 @@ def _ideal_scan(config, model):
     positions = get_array_positions(config["array"])
     if len(positions) != model["num_channels"]:
         raise ValueError("理想激励阵列通道数与模型不一致")
-    signal = config["signal"]
+    signal = {**_beam_signal_parameters(config["signal"]), "kind": config["signal"]["kind"]}
     probe = make_probe(signal, model["sample_rate"])
     identity = {"microphone_positions_m": positions.tolist(), "signal": signal}
     if signal.get("wav_path"):
@@ -306,6 +326,8 @@ def execute(config, inference):
     if model["dimension"] == 2 and query is not None and query[1] != 0.0:
         raise ValueError("二维模型的查询俯仰角必须为零")
     margin = config.get("analysis_margin_seconds")
+    if margin is None and probe is not None:
+        margin = _beam_signal_parameters(config["signal"]).get("analysis_margin_seconds")
     if margin is None:
         margin = 0.25 if probe is not None and probe.kind != "lfm" else 0.0
     meter = ResponseMeter(model["sample_rate"], model["stft_length"], model["stft_shift"], margin)
