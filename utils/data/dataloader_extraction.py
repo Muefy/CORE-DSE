@@ -67,9 +67,10 @@ class OfflineWaveDataset(Dataset):
             raise ValueError("Dataset 的种子或裁剪规则与断点不一致")
         self.set_epoch(state["epoch"])
 
-    def _read_aligned(self, sample):
-        """校验音频头后，对混合与全部目标使用相同起点读取和补齐。"""
-        paths = [sample["mixture_path"], *sample["target_paths"]]
+    def _read_aligned(self, sample, *, auxiliary_paths=()):
+        """校验音频头后，同步读取并补齐混合、目标和辅助参考。"""
+        target_paths = sample["target_paths"]
+        paths = [sample["mixture_path"], *target_paths, *auxiliary_paths]
         infos = [sf.info(str(path)) for path in paths]
         if any(info.samplerate != self.sample_rate for info in infos):
             raise ValueError(f"样本 {sample['sample_id']} 的采样率不等于 {self.sample_rate}")
@@ -94,7 +95,7 @@ class OfflineWaveDataset(Dataset):
             waveforms.append(np.pad(audio, ((0, self.segment_samples - length), (0, 0))))
         mixture = torch.from_numpy(np.ascontiguousarray(waveforms[0].T))
         targets = np.stack([audio[:, self.target_channel] for audio in waveforms[1:]])
-        for target, waveform in enumerate(targets):
+        for target, waveform in enumerate(targets[:len(target_paths)]):
             if not np.any(waveform[:length] != 0):
                 raise ValueError(f"样本 {sample['sample_id']} 的目标 {target} 有效片段全静音，请调整片段")
         return mixture, torch.from_numpy(np.ascontiguousarray(targets)), length

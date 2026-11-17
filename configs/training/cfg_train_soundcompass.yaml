@@ -1,0 +1,88 @@
+exp_info: |  # 可自由填写的多行实验描述
+  SoundCompass DoA before FA，六麦输入，Mic0 直达声与反射残差双头，CUDA BF16。
+
+network: SoundCompass  # 实验名称，用于输出目录及记录
+
+network_config:
+  stft_length: 640  # Gabor 分析与 Hann 合成的 FFT 点数和窗长
+  stft_shift: 320  # 帧移采样点数
+  n_channels: 6  # 输入麦克风通道数
+  sample_rate: 16000  # 模型采样率，单位 Hz
+  emb_dim: 64  # 特征嵌入维度
+  sh_order: 5  # 球谐方向编码阶数
+  n_bands: 31  # 带重叠的 Musical 频带数
+  n_layers: 6  # DeFTAN 层数
+  hidden_dim: 256  # 前馈层隐藏维度
+  n_head: 4  # 帧间注意力头数
+  emb_ks: 4  # 频率特征展开窗口
+  emb_hs: 1  # 频率特征展开步长
+  dropout: 0.1  # 随机失活概率
+  eps: 1.0e-05  # 模型数值稳定项
+
+data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA_SoundCompass  # 双头配对数据根目录
+exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC  # 项目外实验根目录
+
+target_type: null  # 使用派生 CSV 的完整混响主参考
+
+train_dataset:
+  csv_path: ${data_root}/train/train.csv  # 训练混合与完整混响参考索引
+  direct_manifest_path: ${data_root}/train/references.jsonl  # 训练参考配对清单
+  dimension: 3  # 方位角与俯仰角
+  sample_rate: 16000  # 波形采样率，单位 Hz
+  length_in_seconds: 4  # 训练片段长度，单位秒
+  random_start_point: false  # 是否同步随机裁剪
+  num_data_tot: 100000  # 可参与抽样的最大训练样本数
+  target_channel: 0  # 单路监督使用 Mic0
+
+validation_dataset:
+  csv_path: ${data_root}/valid/valid.csv  # 验证混合与完整混响参考索引
+  direct_manifest_path: ${data_root}/valid/references.jsonl  # 验证参考配对清单
+  dimension: 3  # 方位角与俯仰角
+  sample_rate: 16000  # 波形采样率，单位 Hz
+  length_in_seconds: 4  # 验证片段长度，单位秒
+  random_start_point: false  # 验证使用固定起点
+  target_channel: 0  # 单路监督使用 Mic0
+
+loss:
+  snr_weight: 0.9  # 负 SNR 项权重
+  si_snr_weight: 0.1  # 负 SI-SNR 项权重
+  zero_mean: false  # 是否先移除波形均值
+  reduction: mean  # 样本内损失归约方式
+
+trainer:
+  epochs: 250  # 完整训练轮数
+  exp_path: ${exp_root}/${network}  # 实验目录前缀
+  global_batch_size: 8  # 每次参数更新使用的混合样本数
+  micro_batch_size: 2  # 每个进程每次前向的样本数
+  validation_batch_size: 2  # 每个进程的验证批大小
+  samples_per_epoch: 10000  # 每轮无放回抽取的训练样本数
+  clip_grad_norm: 5.0  # 梯度范数裁剪上限
+  keep_top_k: 3  # 各验证榜单保留的权重数
+
+optimizer:
+  type: AdamW  # 参数更新所用的优化器
+  lr: 0.0005  # 初始学习率
+  betas: [0.9, 0.999]  # 一阶和二阶动量系数
+  eps: 1.0e-08  # 数值稳定项
+  weight_decay: 0.0  # 权重衰减系数
+  amsgrad: true  # 启用 AMSGrad
+
+scheduler:
+  type: plateau  # 按验证损失降低学习率
+  factor: 0.1  # 触发调度时乘以的学习率系数
+  patience: 5  # 允许验证损失无改善的轮数
+  min_lr: 5.0e-06  # 最低学习率
+
+runtime:
+  device: cuda  # Mamba2、FlashAttention 和 BF16 使用 CUDA
+  gpu_ids: [0]  # 使用的可见 GPU 编号
+  cpu_processes: 1  # 公共配置校验所需的 CPU 进程数
+  cpu_threads: 4  # 每个进程的 CPU 计算线程数
+  num_workers: 4  # 每个训练进程的数据读取进程数
+  seed: 0  # 唯一根随机种子
+  deterministic: false  # 是否强制所有 PyTorch CUDA 算子确定性
+  resume_path: null  # 从完整实验断点续训
+  init_checkpoint: null  # 新实验的初始化权重
+  log_interval: 5  # 训练与验证进度日志间隔，单位步
+  tensorboard: true  # 保存 TensorBoard 曲线
+  auto_evaluate: true  # 训练结束后自动执行冻结推理与评估
