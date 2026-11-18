@@ -1,4 +1,4 @@
-"""组装 FT-JNF 盲多路分离训练组件，默认使用 HybridLoss 执行 PIT。"""
+"""组装 SpatialNet 盲多路分离训练组件，使用 HybridLoss 执行 PIT。"""
 
 import sys
 from pathlib import Path
@@ -27,7 +27,7 @@ from utils.training.training_engine import TrainingEngine
 from utils.training.training_launcher import launch_training, training_process
 from utils.training.startup_logger import startup_span
 
-from models.bss.FTJNF import FTJNFSeparator as Model
+from models.bss.SpatialNet import SpatialNetSeparator as Model
 
 args = {
     "config_path": configuration_path(__file__, "configs/training/cfg_train_separation.yaml"),  # 本次实验的完整配置路径。

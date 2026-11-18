@@ -1,22 +1,33 @@
 exp_info: |  # 可自由填写的多行实验描述
-  数据集：Easy_2D_ArrayA；模型：FTJNF。盲分离。
+  使用 SpatialNet 在 Hard_3D_ArrayA 上训练盲分离模型。
 
-network: FTJNF  # 自定义模型或实验名称，用于输出目录及记录
+network: SpatialNet  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
+  # 音频输入与 STFT
   stft_length: 512  # STFT 窗长及 FFT 点数
   stft_shift: 256  # STFT 帧移采样点数
   sample_rate: 16000  # 模型实际音频采样率，单位 Hz
   n_channels: 6  # 输入麦克风通道数
-  max_sources: 5  # 最大输出槽数，按当前 batch 的已知人数读取有效输出
-  n_lstm_hidden1: 256  # 频率轴双向 LSTM 的单向隐藏维度
-  n_lstm_hidden2: 128  # 时间轴双向 LSTM 的单向隐藏维度
-  dropout: 0.0  # 两层 LSTM 输出的丢弃概率
-  cirm_K: 10.0  # 复数掩码压缩幅度常数
-  cirm_C: 0.1  # 复数掩码压缩斜率常数
 
-data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Easy_2D_ArrayA  # 数据集根目录
-exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Easy_2D_ArrayA  # 实验结果根目录
+  # 分离输出
+  max_sources: 5  # 最大输出槽数，按当前批次的目标数读取有效输出
+
+  # SpatialNet 主干
+  num_layers: 6  # 主干层数
+  dim_hidden: 128  # 主干隐藏维度
+  dim_ffn: 256  # 时间卷积前馈维度
+  dim_squeeze: 4  # 全频线性模块压缩维度
+  num_heads: 4  # 窄带自注意力头数
+  dropout: [0.0, 0.0, 0.0]  # 自注意力、时间前馈和全频模块的丢弃概率
+  kernel_size: [5, 3]  # 频率、时间卷积核大小
+  conv_groups: [8, 8]  # 频率、时间卷积分组数
+  padding: zeros  # 频率卷积的边界填充方式
+  full_share: 0  # 层索引大于该值时共享全频线性层
+  encoder_kernel_size: 5  # 输入时间卷积编码器的核大小
+
+data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA  # 数据集根目录
+exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayA  # 实验结果根目录
 
 target_type: early_reb  # 训练和验证共用：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
 
