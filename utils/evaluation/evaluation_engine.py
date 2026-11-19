@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from utils.evaluation.evaluation_output import METRIC_FIELDS, ordered_metric_rows
+from utils.evaluation.evaluation_output import METRIC_FIELDS, ordered_metric_rows, split_transcript_rows, write_transcripts
 from utils.inference.inference_config import read_json
 from utils.inference.inference_data import annotation_identity, audio_identity, file_sha256, json_sha256, read_sample
 from utils.inference.inference_output import output_directory, read_predictions, write_csv
@@ -73,7 +73,7 @@ def metric_suite_options(config, datasets):
 def prepare_speaker_references(dataset, samples, metrics):
     """按主 CSV 的原始说话人索引读取评分转录与注册语音身份。"""
     use_enrollment = metrics.get("speaker", {}).get("spksim", False)
-    use_transcript = metrics.get("text", {}).get("wer", False)
+    use_transcript = any(metrics.get("text", {}).values())
     if not (use_enrollment or use_transcript):
         return
     from utils.data.dataloader_annotations import _audio_path, _integer, _read_jsonl
@@ -178,15 +178,19 @@ def evaluate_sample(task, dataset, sample, rows, suite):
 
 
 def write_evaluation(dataset_dir, output_name, mapping, metrics):
-    """由评估主进程发布配对、指标和失败诊断。"""
+    """由评估主进程发布配对、指标、转录和失败诊断。"""
     directory = Path(dataset_dir)
     folder = directory / output_directory(output_name)
     mapping_path, metrics_path = folder / "target_mapping.csv", folder / "metrics.csv"
+    transcript_path = folder / "transcripts.csv"
+    metrics, transcripts = split_transcript_rows(ordered_metric_rows(metrics))
     try:
         write_csv(mapping_path, mapping, MAPPING_FIELDS)
-        write_csv(metrics_path, ordered_metric_rows(metrics), METRIC_FIELDS)
+        write_csv(metrics_path, metrics, METRIC_FIELDS)
+        if transcripts or transcript_path.is_file():
+            write_transcripts(transcript_path, transcripts)
     finally:
-        for path in (mapping_path, metrics_path):
+        for path in (mapping_path, metrics_path, transcript_path):
             path.with_name(path.name + ".tmp").unlink(missing_ok=True)
     failures = [
         f"metric_failed output={output_name} sample_id={row['sample_id']} target={row['target_index']} "

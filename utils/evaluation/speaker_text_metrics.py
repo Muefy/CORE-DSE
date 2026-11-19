@@ -1,4 +1,4 @@
-"""使用本地权重评估独立注册语音的声纹相似度与标注转写的词错误率。"""
+"""使用本地权重评估独立注册语音的声纹相似度及标注转写的词、字符错误率。"""
 
 # WavLM 权重转换及 ECAPA-TDNN 推理结构参考 Hugging Face Open TTS Leaderboard
 # (Apache-2.0) 和 Microsoft UniSpeech。来源及许可见 pretrained/README.md。
@@ -318,8 +318,8 @@ class LocalSpeakerSimilarity:
         return float(estimate.dot(self._embeddings[key]).clamp(-1.0, 1.0))
 
 
-def _word_errors(reference, hypothesis):
-    """用确定性的最短编辑路径统计替换、删除和插入次数。"""
+def _edit_counts(reference, hypothesis, reference_field):
+    """用同一确定性最短编辑路径统计词或字符的替换、删除和插入。"""
     previous = [(index, 0, 0, index) for index in range(len(hypothesis) + 1)]
     for index, expected in enumerate(reference, start=1):
         row = [(index, 0, index, 0)]
@@ -337,7 +337,18 @@ def _word_errors(reference, hypothesis):
         previous = row
     errors, substitutions, deletions, insertions = previous[-1]
     return {"value": errors / len(reference), "substitutions": substitutions, "deletions": deletions,
-            "insertions": insertions, "reference_words": len(reference)}
+            "insertions": insertions, reference_field: len(reference)}
+
+
+def character_error_counts(reference, asr_transcript, normalizer):
+    """使用与 WER 一致的文本规范化，去空白后按 Unicode 码点计算 CER。"""
+    if not isinstance(reference, str) or not isinstance(asr_transcript, str):
+        raise ValueError("CER 参考和 ASR 转写必须为字符串")
+    expected = "".join(normalizer(reference).split())
+    if not expected:
+        raise ValueError("CER 参考转写经英语规范化后没有字符")
+    hypothesis = "".join(normalizer(asr_transcript).split())
+    return _edit_counts(expected, hypothesis, "reference_chars")
 
 
 class LocalWordErrorRate:
@@ -375,17 +386,19 @@ class LocalWordErrorRate:
         """记录 ASR 模型来源及哈希、解码和文本规范化口径。"""
         return self._metadata
 
-    def __call__(self, waveform, sample_rate, transcript):
-        """返回逐目标 WER 和可按总词数汇总的编辑计数。"""
-        if not isinstance(transcript, str):
+    def _reference_tokens(self, reference):
+        """规范化参考转写并拒绝无法计算 WER 的空参考。"""
+        if not isinstance(reference, str):
             raise ValueError("WER 参考转写必须为字符串")
-        reference = self.normalizer(transcript).split()
-        if not reference:
+        tokens = self.normalizer(reference).split()
+        if not tokens:
             raise ValueError("WER 参考转写经英语规范化后没有单词")
-        audio = _mono_16k(waveform, sample_rate, "WER")
-        long_audio = len(audio) > self.processor.feature_extractor.n_samples
+        return tokens
+
+    def _decode(self, audio, *, long_audio=False):
+        """在已重采样波形上执行同一套贪心解码。"""
         inputs = self.processor(
-            audio.numpy(), sampling_rate=_SAMPLE_RATE, return_tensors="pt", return_attention_mask=True,
+            audio, sampling_rate=_SAMPLE_RATE, return_tensors="pt", return_attention_mask=True,
             truncation=False, padding="longest" if long_audio else "max_length",
         )
         with torch.inference_mode():
@@ -395,5 +408,37 @@ class LocalWordErrorRate:
                 language="en", task="transcribe", do_sample=False, num_beams=1,
                 return_timestamps=long_audio, condition_on_prev_tokens=False,
             )
-        text = self.processor.batch_decode(token_ids.cpu(), skip_special_tokens=True)[0]
-        return _word_errors(reference, self.normalizer(text).split())
+        return self.processor.batch_decode(token_ids.cpu(), skip_special_tokens=True)
+
+    def transcribe(self, waveform, sample_rate):
+        """返回单路音频的原始英语转写，长音频按时间戳分段。"""
+        audio = _mono_16k(waveform, sample_rate, "WER").numpy()
+        long_audio = len(audio) > self.processor.feature_extractor.n_samples
+        return self._decode(audio, long_audio=long_audio)[0]
+
+    def transcribe_batch(self, waveforms, sample_rate):
+        """同长度短音频共用一次解码，长音频或长度不同时逐路解码。"""
+        audio = [_mono_16k(waveform, sample_rate, "WER").numpy() for waveform in waveforms]
+        if not audio:
+            return []
+        sample_limit = self.processor.feature_extractor.n_samples
+        lengths = {len(waveform) for waveform in audio}
+        if len(lengths) == 1 and len(audio[0]) <= sample_limit:
+            return self._decode(audio)
+        return [self._decode(waveform, long_audio=len(waveform) > sample_limit)[0] for waveform in audio]
+
+    def score_transcript(self, reference, asr_transcript):
+        """对标注和原始 ASR 转写应用相同规范化，返回 WER 与编辑计数。"""
+        if not isinstance(asr_transcript, str):
+            raise ValueError("WER ASR 转写必须为字符串")
+        return _edit_counts(self._reference_tokens(reference), self.normalizer(asr_transcript).split(), "reference_words")
+
+    def score_character_error(self, reference, asr_transcript):
+        """复用同一 ASR 转写和英语规范化计算 CER。"""
+        return character_error_counts(reference, asr_transcript, self.normalizer)
+
+    def __call__(self, waveform, sample_rate, transcript):
+        """返回逐目标 WER、编辑计数与未作文本规范化的 ASR 转写。"""
+        reference = self._reference_tokens(transcript)
+        text = self.transcribe(waveform, sample_rate)
+        return {**_edit_counts(reference, self.normalizer(text).split(), "reference_words"), "asr_transcript": text}

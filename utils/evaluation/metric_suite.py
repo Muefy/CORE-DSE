@@ -16,7 +16,7 @@ DEFAULT_METRICS = {
     "signal": {name: True for name in ("sdr", "sdri", "si_sdr", "si_sdri")},
     "perceptual": {name: True for name in ("pesq", "estoi")},
     "speaker": {"spksim": False},
-    "text": {"wer": False},
+    "text": {"wer": False, "cer": False},
     "separation": {name: True for name in ("sir", "sar")},
     "non_intrusive": {"dnsmos": True, "utmos": False, "nisqa": True, "srmr": True},
 }
@@ -101,10 +101,10 @@ class MetricSuite:
             from utils.evaluation.speaker_text_metrics import LocalSpeakerSimilarity
 
             self.speech_metrics["spksim"] = LocalSpeakerSimilarity(self.resource_root, self.device, cpu_threads=cpu_threads)
-        if has_transcript and self.metrics["text"]["wer"]:
+        if has_transcript and any(self.metrics["text"].values()):
             from utils.evaluation.speaker_text_metrics import LocalWordErrorRate
 
-            self.speech_metrics["wer"] = LocalWordErrorRate(self.resource_root, self.device, cpu_threads=cpu_threads)
+            self.speech_metrics["asr"] = LocalWordErrorRate(self.resource_root, self.device, cpu_threads=cpu_threads)
         if self.metrics["non_intrusive"]["dnsmos"]:
             from utils.evaluation.dnsmos import LocalDNSMOS
 
@@ -215,29 +215,49 @@ class MetricSuite:
     def _speaker_text_records(self, target, waveform, sample_rate, reference):
         """评估已配对说话人的身份相似度和转写错误率。"""
         records = []
-        for group, name, label, field, missing in (
-            ("speaker", "spksim", "SpkSim", "enrollment", "缺少已配对说话人的注册语音"),
-            ("text", "wer", "WER", "transcript", "缺少已配对说话人的参考转录"),
-        ):
-            if not self.metrics[group][name]:
-                continue
-            value = reference.get(field)
-            if not value:
-                records.append(self._record(target, label, status="not_applicable", reason=missing))
-                continue
+        if self.metrics["speaker"]["spksim"]:
+            enrollment = reference.get("enrollment")
+            if enrollment:
+                try:
+                    value = self.speech_metrics["spksim"](waveform, sample_rate, enrollment)
+                    records.append(self._record(target, "SpkSim", value))
+                except Exception as error:
+                    records.append(self._record(target, "SpkSim", status="failed", reason=f"{type(error).__name__}: {error}"))
+            else:
+                records.append(self._record(target, "SpkSim", status="not_applicable", reason="缺少已配对说话人的注册语音"))
+        records.extend(self._text_records(target, waveform, sample_rate, reference))
+        return records
+
+    def _text_records(self, target, waveform, sample_rate, reference):
+        """一次解码供 WER 和 CER 共用，并保留一份原始文本。"""
+        metrics = [name for name in ("wer", "cer") if self.metrics["text"][name]]
+        if not metrics:
+            return []
+        transcript = reference.get("transcript")
+        if not transcript:
+            return [self._record(target, name.upper(), status="not_applicable", reason="缺少已配对说话人的参考转录")
+                    for name in metrics]
+        asr = self.speech_metrics["asr"]
+        try:
+            hypothesis = asr.transcribe(waveform, sample_rate)
+        except Exception as error:
+            return [self._record(target, name.upper(), status="failed", reason=f"{type(error).__name__}: {error}")
+                    for name in metrics]
+        scores = {"wer": asr.score_transcript, "cer": asr.score_character_error}
+        records, transcript_saved = [], False
+        for name in metrics:
             try:
-                with torch.inference_mode():
-                    result = self.speech_metrics[name](waveform, sample_rate, value)
-                if name == "wer":
-                    score = result.pop("value")
-                    record = self._record(target, label, score)
-                    if record["status"] == "ok":
-                        record.update(result)
-                else:
-                    record = self._record(target, label, result)
+                counts = scores[name](transcript, hypothesis)
+                record = self._record(target, name.upper(), counts.pop("value"))
+                if record["status"] == "ok":
+                    record.update(counts)
+                    if not transcript_saved:
+                        record.update(reference_transcript=transcript, asr_transcript=hypothesis,
+                                      speaker_index=reference.get("speaker_index"), speaker_id=reference.get("speaker_id"))
+                        transcript_saved = True
                 records.append(record)
             except Exception as error:
-                records.append(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}"))
+                records.append(self._record(target, name.upper(), status="failed", reason=f"{type(error).__name__}: {error}"))
         return records
 
     def evaluate(self, prediction, targets, mixture, sample_rate, task, mixture_channel=0, *, speaker_references=None):

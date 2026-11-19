@@ -1,4 +1,4 @@
-"""核验历史盲分离的匹配与音频，续算额外指标并更新汇总。"""
+"""核验历史盲分离的匹配与音频，补算额外指标并保存配对转录。"""
 
 import csv
 import os
@@ -14,7 +14,9 @@ import yaml
 from threadpoolctl import threadpool_limits
 
 from utils.evaluation.evaluation_engine import MAPPING_FIELDS, prepare_speaker_references, read_prediction_audio
-from utils.evaluation.evaluation_output import METRIC_FIELDS, ordered_metric_rows, read_metric_rows, rebuild_summary
+from utils.evaluation.evaluation_output import (
+    METRIC_FIELDS, ordered_metric_rows, read_metric_rows, rebuild_summary, split_transcript_rows, write_transcripts,
+)
 from utils.evaluation.metric_suite import DEFAULT_METRICS, MetricSuite
 from utils.inference.inference_config import read_json
 from utils.inference.inference_data import build_samples, file_sha256, input_identity, json_sha256, read_sample, waveform_sha256
@@ -26,13 +28,15 @@ _SCORES = {"SpkSim", "WER", "UTMOS", "SIR", "SAR"}
 _SWITCHES = {"spksim", "wer", "utmos", "sir", "sar"}
 _OUTPUT = output_directory("model")
 _METRICS = Path(_OUTPUT) / "metrics.csv"
-_REPORTS = (_METRICS, Path("summary.csv"), Path("summary.txt"), Path("overall.txt"), Path("run.json"))
+_TRANSCRIPTS = Path(_OUTPUT) / "transcripts.csv"
+_REPORTS = (_METRICS, Path("summary.csv"), Path("summary.txt"), Path("overall.txt"), _TRANSCRIPTS, Path("run.json"))
 
 
 def _snapshot(directory):
     """记录补评依赖的清单与报告版本，提交前核对是否被其他任务更新。"""
     paths = (*_REPORTS, Path("config.yaml"), Path(_OUTPUT) / "outputs.csv", Path(_OUTPUT) / "target_mapping.csv")
-    return {str(path): file_sha256(directory / path) for path in paths}
+    return {str(path): None if path == _TRANSCRIPTS and not (directory / path).exists() else file_sha256(directory / path)
+            for path in paths}
 
 
 def _load_run(directory, snapshot):
@@ -121,48 +125,63 @@ def _score_sample(dataset, sample, predictions, suite):
              **row} for row in rows]
 
 
-def _verify_batch(rows, samples, pairs):
-    """检查临时批次完整覆盖全部新增指标与原始预测槽位。"""
+def _verify_batch(rows, samples, pairs, *, score_names=_SCORES):
+    """检查临时批次完整覆盖各指标、原始输出槽位和成功的转录。"""
     expected = {(sample["sample_id"], index, row["prediction_index"], metric)
-                for sample in samples for index, row in enumerate(pairs[sample["sample_id"]]) for metric in _SCORES}
+                for sample in samples for index, row in enumerate(pairs[sample["sample_id"]]) for metric in score_names}
     observed = {(row["sample_id"], row["target_index"], row["prediction_index"], row["metric"]) for row in rows}
     if len(rows) != len(expected) or observed != expected:
         raise ValueError("补评批次存在缺失、重复或错配的逐目标指标")
+    for row in rows:
+        if row["metric"] == "WER" and row["status"] == "ok" and (
+            not isinstance(row.get("reference_transcript"), str) or not row["reference_transcript"].strip()
+            or not isinstance(row.get("asr_transcript"), str)
+        ):
+            raise ValueError(f"补评成功的 WER 缺少配对转录：{row['sample_id']} 目标 {row['target_index']}")
 
 
-def _original_summary(path):
+def _original_summary(path, score_names):
     """按分组读取历史指标汇总，忽略此次更新的指标和显示顺序。"""
     with path.open(encoding="utf-8-sig", newline="") as stream:
-        return sorted((row for row in csv.DictReader(stream) if row["metric"] not in _SCORES),
+        return sorted((row for row in csv.DictReader(stream) if row["metric"] not in score_names),
                       key=lambda row: (row["output_name"], row["target_count"], row["num_speakers"], row["metric"]))
 
 
-def _publish(directory, info, old_rows, new_rows, metadata, snapshot):
-    """暂存完整指标和汇总，通过校验后替换报告，失败时恢复原报告。"""
+def _publish(directory, info, old_rows, new_rows, metadata, snapshot, *, score_names=_SCORES):
+    """暂存指标、转录与汇总，校验后替换报告并支持失败恢复。"""
     with tempfile.TemporaryDirectory(prefix=".supplement_publish_", dir=directory) as temporary:
         buffer = Path(temporary)
         staging, backup = buffer / "staging", buffer / "backup"
         (staging / _OUTPUT).mkdir(parents=True)
-        original = [row for row in old_rows if row["metric"] not in _SCORES]
-        merged = ordered_metric_rows([*original, *new_rows])
+        original = [row for row in old_rows if row["metric"] not in score_names]
+        added, transcripts = split_transcript_rows(new_rows)
+        if len(transcripts) != sum(row["metric"] == "WER" for row in added):
+            raise ValueError("补评转录行数与 WER 目标数不一致")
+        write_transcripts(staging / _TRANSCRIPTS, transcripts)
+        merged = ordered_metric_rows([*original, *added])
         write_csv(staging / _METRICS, merged, METRIC_FIELDS)
         reread = read_metric_rows(staging / _METRICS)
         key = lambda row: (row["sample_id"], row["target_index"], row["metric"])
         if (len({key(row) for row in reread}) != len(merged)
-                or sorted(original, key=key) != sorted((row for row in reread if row["metric"] not in _SCORES), key=key)):
+                or sorted(original, key=key) != sorted((row for row in reread if row["metric"] not in score_names), key=key)):
             raise ValueError("合并校验失败，历史指标存在重复或被改写")
         state = info["outputs"]["model"]
-        state["supplemental_evaluation"] = metadata
+        state["supplemental_evaluation"] = {
+            **metadata,
+            "transcripts": {"path": _TRANSCRIPTS.as_posix(), "rows": len(transcripts),
+                            "sha256": file_sha256(staging / _TRANSCRIPTS)},
+        }
         rebuild_summary(staging, info["dataset"], info["outputs"])
-        if _original_summary(directory / "summary.csv") != _original_summary(staging / "summary.csv"):
+        if _original_summary(directory / "summary.csv", score_names) != _original_summary(staging / "summary.csv", score_names):
             raise ValueError("合并校验失败，原有指标的汇总有变化")
         write_json(staging / "run.json", info)
         # 所有报告生成后核验磁盘版本，避免覆盖其他评估进程的结果。
         if _snapshot(directory) != snapshot:
             raise RuntimeError("补评期间历史结果发生变化，请核对后重新运行")
         for relative in _REPORTS:
-            (backup / relative).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(directory / relative, backup / relative)
+            if snapshot[str(relative)] is not None:
+                (backup / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(directory / relative, backup / relative)
         published = []
         try:
             for relative in _REPORTS:
@@ -170,17 +189,25 @@ def _publish(directory, info, old_rows, new_rows, metadata, snapshot):
                 published.append(relative)
         except BaseException:
             for relative in reversed(published):
-                os.replace(backup / relative, directory / relative)
+                if snapshot[str(relative)] is None:
+                    (directory / relative).unlink(missing_ok=True)
+                else:
+                    os.replace(backup / relative, directory / relative)
             raise
 
 
-def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=4, checkpoint_samples=10, limit=None):
-    """补算盲分离测试指标，支持分批续算和只读试算。"""
+def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=4, checkpoint_samples=10, limit=None,
+                          include_cer=False):
+    """补算盲分离测试指标和转录，支持分批续算和只读试算。"""
     for label, value in (("cpu_threads", cpu_threads), ("checkpoint_samples", checkpoint_samples)):
         if type(value) is not int or value < 1:
             raise ValueError(f"{label} 必须为正整数")
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("limit 必须为正整数或 None")
+    if type(include_cer) is not bool:
+        raise ValueError("include_cer 必须为布尔值")
+    score_names = _SCORES | {"CER"} if include_cer else _SCORES
+    selected = _SWITCHES | {"cer"} if include_cer else _SWITCHES
     directory = Path(dataset_dir).expanduser().resolve(strict=True)
     cache_root = directory / ".supplemental_evaluation"
     if limit is None:
@@ -197,11 +224,11 @@ def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=
                           for sample_id, rows in pairs.items() for index, row in enumerate(rows)}
         if {(row["sample_id"], row["target_index"], row["prediction_index"]) for row in old_rows} != expected_pairs:
             raise ValueError("历史逐目标结果与已保存的 SI-SDR 配对不一致")
-        metrics = {group: {name: name in _SWITCHES for name in switches}
+        metrics = {group: {name: name in selected for name in switches}
                    for group, switches in DEFAULT_METRICS.items()}
         enabled = {name for switches in metrics.values() for name, flag in switches.items() if flag}
-        if enabled != _SWITCHES:
-            raise RuntimeError(f"缺少补评指标实现：{sorted(_SWITCHES - enabled)}")
+        if enabled != selected:
+            raise RuntimeError(f"缺少补评指标实现：{sorted(selected - enabled)}")
         work = samples if limit is None else samples[:limit]
         prepare_speaker_references(dataset, work, metrics)
         suite = MetricSuite(metrics, resource_root, device, has_targets=True,
@@ -229,7 +256,7 @@ def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=
             loaded = loaded and all(row["status"] == "ok" for row in rows)
             if not loaded:
                 rows = [row for sample in batch for row in _score_sample(dataset, sample, pairs[sample["sample_id"]], suite)]
-            _verify_batch(rows, batch, pairs)
+            _verify_batch(rows, batch, pairs, score_names=score_names)
             failed = next((row for row in rows if row["status"] != "ok"), None)
             if failed is not None:
                 error = (f"{failed['sample_id']} 目标 {failed['target_index']} 的 {failed['metric']} "
@@ -244,11 +271,11 @@ def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=
         counts = Counter((row["metric"], row["status"]) for row in new_rows)
         result = {"status": "checked" if limit is not None else "completed", "samples": len(work),
                   "metrics": {name: {status: count for (metric, status), count in counts.items() if metric == name}
-                              for name in sorted(_SCORES)}}
+                              for name in sorted(score_names)}}
         if limit is None:
             metadata["result"] = result
             metadata["implementations_sha256"] = version
-            _publish(directory, info, old_rows, new_rows, metadata, snapshot)
+            _publish(directory, info, old_rows, new_rows, metadata, snapshot, score_names=score_names)
             print(f"[补评] 汇总已更新 {directory / 'overall.txt'}", flush=True)
         print(f"[补评] 指标状态 {result['metrics']}", flush=True)
         return result

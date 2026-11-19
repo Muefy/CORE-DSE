@@ -19,10 +19,10 @@ TASK_ENTRIES = {
 METRIC_GROUPS = {
     "perceptual": {"pesq", "estoi"},
     "signal": {"sdr", "sdri", "si_sdr", "si_sdri"},
-    "speaker": {"spksim"}, "text": {"wer"}, "separation": {"sir", "sar"},
+    "speaker": {"spksim"}, "text": {"wer", "cer"}, "separation": {"sir", "sar"},
     "non_intrusive": {"dnsmos", "utmos", "nisqa", "srmr"},
 }
-_NEW_METRIC_KEYS = {"speaker": ("spksim",), "text": ("wer",), "non_intrusive": ("utmos",)}
+_NEW_METRIC_KEYS = {"speaker": ("spksim",), "text": ("wer", "cer"), "non_intrusive": ("utmos",)}
 _LEGACY_METRIC_KEYS = {"signal": ("snr", "snri", "si_snr", "si_snri"), "perceptual": ("stoi",)}
 
 
@@ -175,9 +175,9 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         raise ValueError("metrics 必须包含 signal、perceptual、separation、non_intrusive，可包含 speaker 和 text")
     for group, names in METRIC_GROUPS.items():
         switches = metrics.get(group, {})
-        optional_names = set(_NEW_METRIC_KEYS.get(group, ()))
+        optional_names = _NEW_METRIC_KEYS.get(group, ())
         allowed_names = names.union(_LEGACY_METRIC_KEYS.get(group, ()))
-        if not isinstance(switches, dict) or not (names - optional_names) <= switches.keys() <= allowed_names:
+        if not isinstance(switches, dict) or not names.difference(optional_names) <= switches.keys() <= allowed_names:
             raise ValueError(f"metrics.{group} 的指标键不完整或存在未知键")
         if any(not isinstance(value, bool) for value in switches.values()):
             raise ValueError(f"metrics.{group} 的各指标必须为布尔值")

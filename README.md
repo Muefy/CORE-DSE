@@ -91,7 +91,9 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 默认评估包括 SpkSim、WER 和 UTMOS。SpkSim 对比每路输出与标注指定的独立注册语音，WER 将 Whisper Large-v3 的英文转写与片段标注比较，UTMOS22 Strong 预测输出语音自然度。运行前按 [评估权重说明](utils/evaluation/pretrained/README.md) 准备权重。已完成的盲分离实验可用 [补评入口](scripts/inference/supplement_evaluation.py) 的 `args` 指定测试结果目录，复用保存的音频和配对，补算这三项及 SAR、SIR。
 
-逐目标指标与汇总按 PESQ、ESTOI、SDR 系列、SpkSim、WER、SAR、SIR、DNSMOS 系列、UTMOS、NISQA 系列、SRMR 排列。WER 按总编辑次数除以总参考词数汇总。`summary.txt` 保留四位小数，`overall.txt` 展示主模型总体结果，其中 ESTOI 和 WER 使用百分数，带单位的信号指标标注 dB，数值保留两位小数。
+`model_output/transcripts.csv` 保存 WER 或 CER 成功计算时的参考文本和 ASR 转录，每条样本和目标占一行。配对字段沿用 `target_mapping.csv`，`speaker_index` 对应数据集中原始的说话人序号。CER 默认关闭，开启后复用同一 ASR 转写，以归一化后去掉空格的字符计数。
+
+逐目标指标与汇总按 PESQ、ESTOI、SDR 系列、SpkSim、WER、CER、SAR、SIR、DNSMOS 系列、UTMOS、NISQA 系列、SRMR 排列。WER 和 CER 分别按总编辑次数除以总参考词数或字符数汇总。`summary.txt` 保留四位小数，`overall.txt` 展示主模型总体结果，其中 ESTOI、WER 和 CER 使用百分数，带单位的信号指标标注 dB，数值保留两位小数。
 
 ### 定向模型与旧版本参数
 

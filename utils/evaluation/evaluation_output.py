@@ -1,4 +1,4 @@
-"""统一评估指标顺序，按语料词数汇总 WER、按混合等权汇总其余指标。"""
+"""统一评估指标顺序、汇总口径和逐目标转录输出。"""
 
 import csv
 import math
@@ -10,12 +10,20 @@ from utils.data.data_contract import get_target_count
 from utils.inference.inference_output import output_directory, write_csv
 
 
-WER_COUNT_FIELDS = ("substitutions", "deletions", "insertions", "reference_words")
+_EDIT_COUNT_FIELDS = ("substitutions", "deletions", "insertions")
+WER_COUNT_FIELDS = (*_EDIT_COUNT_FIELDS, "reference_words")
+_TEXT_COUNT_FIELDS = (*WER_COUNT_FIELDS, "reference_chars")
+_REFERENCE_COUNTS = {"wer": "reference_words", "cer": "reference_chars"}
 METRIC_FIELDS = ("sample_id", "target_index", "prediction_index", "metric", "value", "status", "reason",
-                 *WER_COUNT_FIELDS)
+                 *_TEXT_COUNT_FIELDS)
+TRANSCRIPT_FIELDS = (
+    "sample_id", "target_index", "prediction_index", "speaker_index", "speaker_id",
+    "reference_transcript", "asr_transcript",
+)
+_TRANSCRIPT_ONLY_FIELDS = TRANSCRIPT_FIELDS[3:]
 SUMMARY_FIELDS = ("dataset", "output_name", "target_count", "num_speakers", "metric", "mean", "total_mixtures", "successful_mixtures", "failed_mixtures", "not_applicable_mixtures", "valid_targets", "failed_targets", "not_applicable_targets")
 METRIC_ORDER = (
-    "PESQ", "ESTOI", "SDR", "SDRi", "SI-SDR", "SI-SDRi", "SpkSim", "WER", "SAR", "SIR",
+    "PESQ", "ESTOI", "SDR", "SDRi", "SI-SDR", "SI-SDRi", "SpkSim", "WER", "CER", "SAR", "SIR",
     "DNSMOS_OVRL", "DNSMOS_SIG", "DNSMOS_BAK", "DNSMOS_P808_MOS", "UTMOS",
     "NISQA_MOS", "NISQA_NOISINESS", "NISQA_DISCONTINUITY", "NISQA_COLORATION", "NISQA_LOUDNESS",
     "SRMR",
@@ -42,15 +50,40 @@ def ordered_metric_rows(rows):
     ]
 
 
+def split_transcript_rows(rows):
+    """保留逐目标指标顺序，并从成功的 WER 或 CER 记录提取原始转录。"""
+    metrics, transcripts = [], []
+    for row in rows:
+        if str(row["metric"]).casefold() not in _REFERENCE_COUNTS:
+            metrics.append(row)
+            continue
+        metrics.append({field: value for field, value in row.items() if field not in _TRANSCRIPT_ONLY_FIELDS})
+        if row["status"] != "ok" or not ("reference_transcript" in row or "asr_transcript" in row):
+            continue
+        if any(not isinstance(row.get(name), str) for name in ("reference_transcript", "asr_transcript")):
+            raise ValueError(f"{row['metric']} 原始转录字段不完整：{row['sample_id']}，目标 {row['target_index']}")
+        transcripts.append({field: row.get(field) for field in TRANSCRIPT_FIELDS})
+    return metrics, transcripts
+
+
+def write_transcripts(path, transcripts):
+    """核对每个样本与目标组合唯一，并按固定列序发布转录表。"""
+    rows = list(transcripts)
+    targets = {(row["sample_id"], int(row["target_index"])) for row in rows}
+    if len(targets) != len(rows):
+        raise ValueError("逐目标转录包含重复的 sample_id 和 target_index")
+    write_csv(path, rows, TRANSCRIPT_FIELDS)
+
+
 def read_metric_rows(path):
-    """读取逐目标指标及可选 WER 计数，兼容未保存计数列的旧 CSV。"""
+    """读取逐目标指标及可选 WER、CER 计数，兼容缺省计数列的旧 CSV。"""
     with Path(path).open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
     for row in rows:
         row["target_index"] = int(row["target_index"])
         row["prediction_index"] = int(row["prediction_index"])
         row["value"] = None if row["value"] == "" else float(row["value"])
-        for field in WER_COUNT_FIELDS:
+        for field in _TEXT_COUNT_FIELDS:
             raw_count = row.get(field)
             row[field] = None if raw_count in (None, "") else int(raw_count)
     return rows
@@ -81,23 +114,23 @@ def _overall_metric_label(metric):
         return str(metric).upper(), 1.0
     rank = _METRIC_RANKS.get(str(metric).casefold())
     name = str(metric) if rank is None else METRIC_ORDER[rank]
-    if name in {"ESTOI", "WER"}:
+    if name in {"ESTOI", "WER", "CER"}:
         return f"{name}(%)", 100.0
     return (f"{name}(dB)" if name in _DECIBEL_METRICS else name), 1.0
 
 
-def _word_error_counts(row):
-    """核对有效 WER 的编辑次数和参考词数，返回语料汇总所需计数。"""
-    counts = [row.get(field) for field in WER_COUNT_FIELDS]
+def _text_error_counts(row, reference_field):
+    """校验编辑次数与对应参考长度，返回语料级汇总的分子和分母。"""
+    counts = [row.get(field) for field in (*_EDIT_COUNT_FIELDS, reference_field)]
     if any(isinstance(value, bool) or not isinstance(value, Integral) or value < 0 for value in counts) or counts[-1] == 0:
         raise ValueError(
-            f"有效 WER 缺少合法编辑次数或正参考词数：{row['sample_id']}，目标 {row['target_index']}"
+            f"有效 {row['metric']} 缺少合法编辑次数或正参考计数：{row['sample_id']}，目标 {row['target_index']}"
         )
     return sum(counts[:-1]), counts[-1]
 
 
 def _summarize_group(dataset_name, samples, rows, target_count="all", num_speakers="all"):
-    """汇总全部目标均有效的混合，WER 使用词数加权，其余指标混合等权。"""
+    """汇总全部目标均有效的混合，WER 和 CER 按参考长度加权。"""
     by_metric = defaultdict(lambda: defaultdict(list))
     counts = {sample["sample_id"]: get_target_count(sample) for sample in samples}
     if len(counts) != len(samples):
@@ -110,7 +143,7 @@ def _summarize_group(dataset_name, samples, rows, target_count="all", num_speake
     for metric, mixtures in sorted(by_metric.items()):
         numerator, denominator = 0, 0
         successful, failed, inapplicable = 0, 0, 0
-        is_wer = str(metric).casefold() == "wer"
+        reference_field = _REFERENCE_COUNTS.get(str(metric).casefold())
         target_counts = {"ok": 0, "failed": 0, "not_applicable": 0}
         for sample_id, count in counts.items():
             entries = mixtures.get(sample_id, [])
@@ -129,11 +162,11 @@ def _summarize_group(dataset_name, samples, rows, target_count="all", num_speake
                 if not all(math.isfinite(number) for number in numbers):
                     raise ValueError("ok 指标必须为有限数值")
                 successful += 1
-                if is_wer:
+                if reference_field is not None:
                     for row in entries:
-                        errors, words = _word_error_counts(row)
+                        errors, reference_length = _text_error_counts(row, reference_field)
                         numerator += errors
-                        denominator += words
+                        denominator += reference_length
                 else:
                     numerator += sum(numbers) / count
                     denominator += 1

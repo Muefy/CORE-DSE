@@ -1,4 +1,4 @@
-"""复用历史盲分离实验的音频和配对，补算并合并五项测试指标。"""
+"""复用历史盲分离实验的音频和配对，补算指标并保存转录。"""
 
 import sys
 from pathlib import Path
@@ -20,6 +20,7 @@ args = {
     "cpu_threads": 4,  # 指标计算使用的 CPU 线程数。
     "checkpoint_samples": 10,  # 每计算多少条混合样本保存一次补评进度。
     "limit": None,  # 正整数只试算前若干条并返回状态，None 执行全量补评。
+    "include_cer": False,  # 是否同时补算字符错误率。
 }
 
 
