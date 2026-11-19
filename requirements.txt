@@ -21,6 +21,8 @@ librosa==0.11.0
 gammatone==1.0.3
 # 默认在 CPU 上算指标。用 CUDA 跑 DNSMOS 时改用 onnxruntime-gpu==1.23.0，二者择一。
 onnxruntime==1.23.0
+# 启用 SpkSim 或 WER 时加载本地 WavLM 和 Whisper。
+transformers==4.46.3
 
 # 离线数据合成。
 pyroomacoustics==0.8.6

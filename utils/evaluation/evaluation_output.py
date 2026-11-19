@@ -1,24 +1,59 @@
-"""按混合等权汇总评估，统一指标顺序并保存完整摘要和模型总体指标。"""
+"""统一评估指标顺序，按语料词数汇总 WER、按混合等权汇总其余指标。"""
 
+import csv
 import math
 from collections import defaultdict
+from numbers import Integral
 from pathlib import Path
 
 from utils.data.data_contract import get_target_count
 from utils.inference.inference_output import output_directory, write_csv
 
 
-METRIC_FIELDS = ("sample_id", "target_index", "prediction_index", "metric", "value", "status", "reason")
+WER_COUNT_FIELDS = ("substitutions", "deletions", "insertions", "reference_words")
+METRIC_FIELDS = ("sample_id", "target_index", "prediction_index", "metric", "value", "status", "reason",
+                 *WER_COUNT_FIELDS)
 SUMMARY_FIELDS = ("dataset", "output_name", "target_count", "num_speakers", "metric", "mean", "total_mixtures", "successful_mixtures", "failed_mixtures", "not_applicable_mixtures", "valid_targets", "failed_targets", "not_applicable_targets")
 METRIC_ORDER = (
-    "PESQ", "ESTOI", "SDR", "SDRi", "SI-SDR", "SI-SDRi", "SAR", "SIR",
-    "DNSMOS_OVRL", "DNSMOS_SIG", "DNSMOS_BAK", "DNSMOS_P808_MOS",
+    "PESQ", "ESTOI", "SDR", "SDRi", "SI-SDR", "SI-SDRi", "SpkSim", "WER", "SAR", "SIR",
+    "DNSMOS_OVRL", "DNSMOS_SIG", "DNSMOS_BAK", "DNSMOS_P808_MOS", "UTMOS",
     "NISQA_MOS", "NISQA_NOISINESS", "NISQA_DISCONTINUITY", "NISQA_COLORATION", "NISQA_LOUDNESS",
     "SRMR",
 )
 _METRIC_RANKS = {name.casefold(): index for index, name in enumerate(METRIC_ORDER)}
 _METRIC_RANKS.update({"wb-pesq": 0, "nb-pesq": 0})
 _DECIBEL_METRICS = {"SDR", "SDRi", "SI-SDR", "SI-SDRi", "SAR", "SIR"}
+
+
+def _metric_sort_key(metric):
+    """按固定优先级排列内置指标，按名称排列其余指标。"""
+    name = str(metric).casefold()
+    return _METRIC_RANKS.get(name, len(METRIC_ORDER)), name
+
+
+def ordered_metric_rows(rows):
+    """保留样本顺序，并按目标索引及公共指标顺序排列逐目标结果。"""
+    samples = defaultdict(list)
+    for row in rows:
+        samples[row["sample_id"]].append(row)
+    return [
+        row for entries in samples.values()
+        for row in sorted(entries, key=lambda row: (int(row["target_index"]), _metric_sort_key(row["metric"])))
+    ]
+
+
+def read_metric_rows(path):
+    """读取逐目标指标及可选 WER 计数，兼容未保存计数列的旧 CSV。"""
+    with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    for row in rows:
+        row["target_index"] = int(row["target_index"])
+        row["prediction_index"] = int(row["prediction_index"])
+        row["value"] = None if row["value"] == "" else float(row["value"])
+        for field in WER_COUNT_FIELDS:
+            raw_count = row.get(field)
+            row[field] = None if raw_count in (None, "") else int(raw_count)
+    return rows
 
 
 def _ordered_summary_rows(rows):
@@ -29,10 +64,7 @@ def _ordered_summary_rows(rows):
         groups[key].append(row)
     result = []
     for group in groups.values():
-        result.extend(sorted(group, key=lambda row: (
-            _METRIC_RANKS.get(str(row["metric"]).casefold(), len(METRIC_ORDER)),
-            str(row["metric"]).casefold(),
-        )))
+        result.extend(sorted(group, key=lambda row: _metric_sort_key(row["metric"])))
     return result
 
 
@@ -49,13 +81,23 @@ def _overall_metric_label(metric):
         return str(metric).upper(), 1.0
     rank = _METRIC_RANKS.get(str(metric).casefold())
     name = str(metric) if rank is None else METRIC_ORDER[rank]
-    if name == "ESTOI":
-        return "ESTOI(%)", 100.0
+    if name in {"ESTOI", "WER"}:
+        return f"{name}(%)", 100.0
     return (f"{name}(dB)" if name in _DECIBEL_METRICS else name), 1.0
 
 
+def _word_error_counts(row):
+    """核对有效 WER 的编辑次数和参考词数，返回语料汇总所需计数。"""
+    counts = [row.get(field) for field in WER_COUNT_FIELDS]
+    if any(isinstance(value, bool) or not isinstance(value, Integral) or value < 0 for value in counts) or counts[-1] == 0:
+        raise ValueError(
+            f"有效 WER 缺少合法编辑次数或正参考词数：{row['sample_id']}，目标 {row['target_index']}"
+        )
+    return sum(counts[:-1]), counts[-1]
+
+
 def _summarize_group(dataset_name, samples, rows, target_count="all", num_speakers="all"):
-    """每个 metric 先平均 mixture 内全部目标，再按 mixture 等权平均。"""
+    """汇总全部目标均有效的混合，WER 使用词数加权，其余指标混合等权。"""
     by_metric = defaultdict(lambda: defaultdict(list))
     counts = {sample["sample_id"]: get_target_count(sample) for sample in samples}
     if len(counts) != len(samples):
@@ -66,7 +108,9 @@ def _summarize_group(dataset_name, samples, rows, target_count="all", num_speake
         by_metric[row["metric"]][row["sample_id"]].append(row)
     summary = []
     for metric, mixtures in sorted(by_metric.items()):
-        values, failed, inapplicable = [], 0, 0
+        numerator, denominator = 0, 0
+        successful, failed, inapplicable = 0, 0, 0
+        is_wer = str(metric).casefold() == "wer"
         target_counts = {"ok": 0, "failed": 0, "not_applicable": 0}
         for sample_id, count in counts.items():
             entries = mixtures.get(sample_id, [])
@@ -84,16 +128,24 @@ def _summarize_group(dataset_name, samples, rows, target_count="all", num_speake
                 numbers = [float(row["value"]) for row in entries]
                 if not all(math.isfinite(number) for number in numbers):
                     raise ValueError("ok 指标必须为有限数值")
-                values.append(sum(numbers) / count)
-        summary.append({"dataset": dataset_name, "target_count": target_count, "num_speakers": num_speakers, "metric": metric, "mean": sum(values) / len(values) if values else None,
-                        "total_mixtures": len(samples), "successful_mixtures": len(values), "failed_mixtures": failed,
+                successful += 1
+                if is_wer:
+                    for row in entries:
+                        errors, words = _word_error_counts(row)
+                        numerator += errors
+                        denominator += words
+                else:
+                    numerator += sum(numbers) / count
+                    denominator += 1
+        summary.append({"dataset": dataset_name, "target_count": target_count, "num_speakers": num_speakers, "metric": metric, "mean": numerator / denominator if denominator else None,
+                        "total_mixtures": len(samples), "successful_mixtures": successful, "failed_mixtures": failed,
                         "not_applicable_mixtures": inapplicable, "valid_targets": target_counts["ok"],
                         "failed_targets": target_counts["failed"], "not_applicable_targets": target_counts["not_applicable"]})
     return summary
 
 
 def summarize_metrics(dataset_name, samples, rows):
-    """分别按全部混合、监督目标数量和实际场景人数生成等权汇总。"""
+    """分别按全部混合、监督目标数量和实际场景人数汇总指标。"""
     summary = _summarize_group(dataset_name, samples, rows)
     for count in sorted({sample["target_count"] for sample in samples}):
         subset = [sample for sample in samples if sample["target_count"] == count]
@@ -125,8 +177,6 @@ def write_summary(run_dir, rows):
 
 def rebuild_summary(dataset_dir, dataset_name, output_states):
     """按所有保留分支的当前已完成评估重建摘要，不把输出变体当作目标 S。"""
-    import csv
-
     directory, summaries = Path(dataset_dir), []
     for name, state in output_states.items():
         if state.get("evaluation_status") != "completed":
@@ -135,11 +185,6 @@ def rebuild_summary(dataset_dir, dataset_name, output_states):
         path = directory / output_directory(name) / "metrics.csv"
         if not path.is_file() or not samples:
             raise ValueError(f"已完成分支 {name} 缺少指标或样本声明")
-        with path.open(encoding="utf-8-sig", newline="") as stream:
-            rows = list(csv.DictReader(stream))
-        for row in rows:
-            row["target_index"] = int(row["target_index"])
-            row["prediction_index"] = int(row["prediction_index"])
-            row["value"] = None if row["value"] == "" else float(row["value"])
+        rows = read_metric_rows(path)
         summaries.extend({"output_name": name, **row} for row in summarize_metrics(dataset_name, samples, rows))
     write_summary(directory, summaries)

@@ -227,7 +227,11 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
         options["experiment_dir"] = str(experiment)
         if tool == "inference":
             resolve_frozen_test_csv(options, experiment, inference, options.get("prediction_run"))
-            supply_legacy_metric_switches(options)
+            unavailable = supply_legacy_metric_switches(
+                options, supports_speech_metrics=inference.get("supports_speech_metrics", False),
+            )
+            if unavailable:
+                print(f"[评估] 历史冻结入口使用原有指标，需单独补评 {', '.join(unavailable)}", flush=True)
             if not inference.get("supports_reference_target_type"):
                 if options.get("target_type") is not None and options.get("mode") != "infer":
                     raise ValueError("此实验的冻结推理入口早于 target_type 参考选择功能")

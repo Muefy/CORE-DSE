@@ -22,9 +22,9 @@ import psutil
 import torch
 
 from utils.inference.inference_config import absolute_path, load_inference_config, read_json, write_yaml
-from utils.inference.inference_data import audio_identity, build_samples, file_sha256, input_identity, read_sample
+from utils.inference.inference_data import audio_identity, build_samples, file_sha256, input_identity, json_sha256, read_sample
 from utils.inference.inference_launcher import map_device_tokens
-from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_output, prepare_evaluation
+from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_output, prepare_evaluation, prepare_speaker_references
 from utils.evaluation.evaluation_output import rebuild_summary
 from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
@@ -340,6 +340,9 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                 "input_identity": identities[dataset["name"]], "execution_runtime": config["runtime"],
                 "execution_device": job.get("execution_device"),
                 "started_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+            # 本次运行重新建立评估身份，旧的补评和注册记录不适用于新结果。
+            for field in ("supplemental_evaluation", "speaker_reference_sha256"):
+                info["outputs"][name].pop(field, None)
             saved["outputs"][name] = copy.deepcopy({**config, "datasets": [dataset], "output_names": [name], "prediction_run": None})
         write_yaml(yaml_path, saved)
         with (folder / "run.log").open("a", encoding="utf-8") as log:
@@ -412,6 +415,8 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
             output_count = len(config["output_names"])
             progress.start("evaluate", first_dataset, len(first_samples) * output_count)
             _prepare_labels(datasets)
+            for dataset, samples in datasets:
+                prepare_speaker_references(dataset, samples, config["metrics"])
             temporary_root = Path(job["event_file"]).parent if job.get("event_file") else None
             context = (evaluation_workers(entry.parent, config, datasets, temporary_root=temporary_root)
                        if config["runtime"]["metric_device"] == "cpu" else nullcontext())
@@ -446,6 +451,10 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                                  "num_speakers": sample["num_speakers"]} for sample in samples
                             ],
                         )
+                        if "speaker_references" in samples[0]:
+                            state["speaker_reference_sha256"] = json_sha256([
+                                [sample["sample_id"], sample["speaker_references"]] for sample in samples
+                            ])
                         publish()
                         if workers is not None:
                             workers.release_branch()

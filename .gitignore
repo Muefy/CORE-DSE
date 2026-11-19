@@ -33,3 +33,8 @@ Thumbs.db
 /results/
 /EXP_Results/
 /wandb/
+
+# 本地大型评估权重
+/utils/evaluation/pretrained/spksim/
+/utils/evaluation/pretrained/wer/
+/utils/evaluation/pretrained/utmos/

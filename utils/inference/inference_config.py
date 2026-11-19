@@ -17,10 +17,12 @@ TASK_ENTRIES = {
     "doa_separation": "infer_doa_separation.py",
 }
 METRIC_GROUPS = {
+    "perceptual": {"pesq", "estoi"},
     "signal": {"sdr", "sdri", "si_sdr", "si_sdri"},
-    "perceptual": {"pesq", "estoi"}, "separation": {"sir", "sar"},
-    "non_intrusive": {"dnsmos", "nisqa", "srmr"},
+    "speaker": {"spksim"}, "text": {"wer"}, "separation": {"sir", "sar"},
+    "non_intrusive": {"dnsmos", "utmos", "nisqa", "srmr"},
 }
+_NEW_METRIC_KEYS = {"speaker": ("spksim",), "text": ("wer",), "non_intrusive": ("utmos",)}
 _LEGACY_METRIC_KEYS = {"signal": ("snr", "snri", "si_snr", "si_snri"), "perceptual": ("stoi",)}
 
 
@@ -57,16 +59,31 @@ def read_inference_options(path, overrides=None, replace_sections=None):
     return apply_config_overrides(configuration, overrides=overrides, replace_sections=replace_sections)
 
 
-def supply_legacy_metric_switches(options):
-    """补齐旧冻结入口要求的开关，新增的兼容项默认关闭。"""
+def supply_legacy_metric_switches(options, *, supports_speech_metrics=True):
+    """适配冻结快照的指标字段，返回其无法计算的已启用新增指标。"""
     metrics = options.get("metrics")
     if not OmegaConf.is_dict(metrics):
-        return
+        return []
     for group, names in _LEGACY_METRIC_KEYS.items():
         switches = metrics.get(group)
         if OmegaConf.is_dict(switches):
             for name in names:
                 switches.setdefault(name, False)
+    unavailable = []
+    if not supports_speech_metrics:
+        for group, names in _NEW_METRIC_KEYS.items():
+            switches = metrics.get(group)
+            if not OmegaConf.is_dict(switches):
+                continue
+            for name in names:
+                enabled = switches.pop(name, False)
+                if type(enabled) is not bool:
+                    raise ValueError(f"metrics.{group}.{name} 必须为布尔值")
+                if enabled and options.get("mode") != "infer":
+                    unavailable.append(name)
+            if group != "non_intrusive" and not switches:
+                metrics.pop(group)
+    return unavailable
 
 
 def resolve_auto_test_csv(options, experiment_dir, train=None, *, preserve_test_name=False):
@@ -152,16 +169,21 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         raise ValueError("cpu_threads 必须为正整数，seed 必须为整数")
     if not isinstance(runtime["deterministic"], bool):
         raise ValueError("deterministic 必须为布尔值")
-    if not isinstance(config["metrics"], dict) or set(config["metrics"]) != set(METRIC_GROUPS):
-        raise ValueError("metrics 必须包含 signal、perceptual、separation、non_intrusive 四组")
+    metrics = config["metrics"]
+    required_groups = {"signal", "perceptual", "separation", "non_intrusive"}
+    if not isinstance(metrics, dict) or not required_groups <= metrics.keys() <= METRIC_GROUPS.keys():
+        raise ValueError("metrics 必须包含 signal、perceptual、separation、non_intrusive，可包含 speaker 和 text")
     for group, names in METRIC_GROUPS.items():
-        switches = config["metrics"][group]
+        switches = metrics.get(group, {})
+        optional_names = set(_NEW_METRIC_KEYS.get(group, ()))
         allowed_names = names.union(_LEGACY_METRIC_KEYS.get(group, ()))
-        if not isinstance(switches, dict) or not names <= switches.keys() <= allowed_names:
+        if not isinstance(switches, dict) or not (names - optional_names) <= switches.keys() <= allowed_names:
             raise ValueError(f"metrics.{group} 的指标键不完整或存在未知键")
         if any(not isinstance(value, bool) for value in switches.values()):
             raise ValueError(f"metrics.{group} 的各指标必须为布尔值")
-        config["metrics"][group] = {name: enabled for name, enabled in switches.items() if name in names}
+        metrics[group] = {name: enabled for name, enabled in switches.items() if name in names}
+        for name in optional_names:
+            metrics[group].setdefault(name, False)
     if not isinstance(config["resources"], dict) or set(config["resources"]) != {"root"}:
         raise ValueError("resources 只允许 root")
     resource = config["resources"]["root"]

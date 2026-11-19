@@ -15,8 +15,10 @@ from utils.evaluation.validation_metrics import match_predictions
 DEFAULT_METRICS = {
     "signal": {name: True for name in ("sdr", "sdri", "si_sdr", "si_sdri")},
     "perceptual": {name: True for name in ("pesq", "estoi")},
+    "speaker": {"spksim": False},
+    "text": {"wer": False},
     "separation": {name: True for name in ("sir", "sar")},
-    "non_intrusive": {name: True for name in ("dnsmos", "nisqa", "srmr")},
+    "non_intrusive": {"dnsmos": True, "utmos": False, "nisqa": True, "srmr": True},
 }
 SIGNAL_NAMES = {
     "sdr": "SDR", "sdri": "SDRi", "si_sdr": "SI-SDR", "si_sdri": "SI-SDRi",
@@ -49,12 +51,12 @@ class MetricSuite:
     """按启用组计算逐目标指标，分开记录计算失败和条件不适用。"""
 
     def __init__(self, metrics, resource_root, device="cpu", has_targets=True,
-                 has_multiple_targets=True, *, cpu_threads=None):
+                 has_multiple_targets=True, *, has_enrollment=True, has_transcript=True, cpu_threads=None):
         """校验布尔开关、依赖和共享权重，提前构造需要复用的评估模型。"""
         self.metrics = copy.deepcopy(DEFAULT_METRICS)
         if metrics is not None:
             if not isinstance(metrics, dict) or set(metrics) - set(self.metrics):
-                raise ValueError("metrics 只允许 signal/perceptual/separation/non_intrusive 分组")
+                raise ValueError("metrics 包含未知分组")
             for group, options in metrics.items():
                 if not isinstance(options, dict) or set(options) - set(self.metrics[group]):
                     raise ValueError(f"未知或错误的指标组：{group}")
@@ -68,10 +70,11 @@ class MetricSuite:
             raise RuntimeError("所选 CUDA 评估设备不可用")
         self.resource_root = Path(resource_root).expanduser().resolve()
         self.functions, self.resources, self.dependencies = {}, {}, {}
+        self.speech_metrics = {}
         self._pesq_eligibility = {}
         self.dependencies["torch"] = _version("torch")
         self.dependencies["numpy"] = _version("numpy")
-        if any(any(options.values()) for group, options in self.metrics.items() if group != "non_intrusive") or self.metrics["non_intrusive"]["srmr"]:
+        if any(any(self.metrics[group].values()) for group in ("signal", "perceptual", "separation")) or self.metrics["non_intrusive"]["srmr"]:
             self.dependencies["torchmetrics"] = _version("torchmetrics")
         if has_targets and any(self.metrics["signal"].values()):
             from torchmetrics.functional.audio.sdr import scale_invariant_signal_distortion_ratio, signal_distortion_ratio
@@ -94,6 +97,14 @@ class MetricSuite:
 
             self.functions["bss"] = fixed_bss_metrics
             self.dependencies["fast_bss_eval"] = _version("fast-bss-eval")
+        if has_enrollment and self.metrics["speaker"]["spksim"]:
+            from utils.evaluation.speaker_text_metrics import LocalSpeakerSimilarity
+
+            self.speech_metrics["spksim"] = LocalSpeakerSimilarity(self.resource_root, self.device, cpu_threads=cpu_threads)
+        if has_transcript and self.metrics["text"]["wer"]:
+            from utils.evaluation.speaker_text_metrics import LocalWordErrorRate
+
+            self.speech_metrics["wer"] = LocalWordErrorRate(self.resource_root, self.device, cpu_threads=cpu_threads)
         if self.metrics["non_intrusive"]["dnsmos"]:
             from utils.evaluation.dnsmos import LocalDNSMOS
 
@@ -101,6 +112,10 @@ class MetricSuite:
             p808 = self._resource("dnsmos/model_v8.onnx")
             self.dnsmos = LocalDNSMOS(primary, p808, str(self.device), cpu_threads=cpu_threads)
             self.dependencies["onnxruntime"] = _version("onnxruntime-gpu", "onnxruntime")
+        if self.metrics["non_intrusive"]["utmos"]:
+            from utils.evaluation.utmos import LocalUTMOS
+
+            self.speech_metrics["utmos"] = LocalUTMOS(self.resource_root, self.device, cpu_threads=cpu_threads)
         if self.metrics["non_intrusive"]["nisqa"]:
             from utils.evaluation.nisqa import LocalNISQA
 
@@ -129,6 +144,7 @@ class MetricSuite:
         return copy.deepcopy({
             "metrics": self.metrics, "device": str(self.device), "resource_root": str(self.resource_root),
             "resources": self.resources, "dependencies": self.dependencies,
+            "speech_metrics": {name: implementation.metadata() for name, implementation in self.speech_metrics.items()},
             "dnsmos_providers": self.dnsmos.providers if self.metrics["non_intrusive"]["dnsmos"] else [],
             "parameters": {"si_sdr_zero_mean": True,
                            "bss": {**BSS_PARAMETERS, "backend": "numpy", "dtype": "float64", "compute_permutation": False},
@@ -196,7 +212,35 @@ class MetricSuite:
             self._pesq_eligibility[key] = status
         return self._pesq_eligibility[key]
 
-    def evaluate(self, prediction, targets, mixture, sample_rate, task, mixture_channel=0):
+    def _speaker_text_records(self, target, waveform, sample_rate, reference):
+        """评估已配对说话人的身份相似度和转写错误率。"""
+        records = []
+        for group, name, label, field, missing in (
+            ("speaker", "spksim", "SpkSim", "enrollment", "缺少已配对说话人的注册语音"),
+            ("text", "wer", "WER", "transcript", "缺少已配对说话人的参考转录"),
+        ):
+            if not self.metrics[group][name]:
+                continue
+            value = reference.get(field)
+            if not value:
+                records.append(self._record(target, label, status="not_applicable", reason=missing))
+                continue
+            try:
+                with torch.inference_mode():
+                    result = self.speech_metrics[name](waveform, sample_rate, value)
+                if name == "wer":
+                    score = result.pop("value")
+                    record = self._record(target, label, score)
+                    if record["status"] == "ok":
+                        record.update(result)
+                else:
+                    record = self._record(target, label, result)
+                records.append(record)
+            except Exception as error:
+                records.append(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}"))
+        return records
+
+    def evaluate(self, prediction, targets, mixture, sample_rate, task, mixture_channel=0, *, speaker_references=None):
         """评估已配对的完整有效波形，返回逐目标指标及其成功、失败或不适用原因。"""
         prediction, mixture = _array(prediction, "prediction[S,T]"), _array(mixture, "mixture[C,T]")
         targets = None if targets is None else _array(targets, "targets[S,T]")
@@ -206,6 +250,8 @@ class MetricSuite:
             raise ValueError("评估波形的目标数和有效长度必须严格一致")
         if type(mixture_channel) is not int or not 0 <= mixture_channel < mixture.shape[0]:
             raise ValueError("mixture_channel 超出 mixture 的通道范围")
+        if speaker_references and len(speaker_references) != prediction.shape[0]:
+            raise ValueError("说话人参考数量与已配对输出不一致")
         estimate = torch.from_numpy(prediction).to(self.device)
         expected = None if targets is None else torch.from_numpy(targets).to(self.device)
         mixture_channel_waveform = torch.from_numpy(mixture[mixture_channel]).to(self.device)
@@ -242,12 +288,17 @@ class MetricSuite:
                             records.append(record)
                         except Exception as error:
                             records.append(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}"))
+            reference = speaker_references[target] if speaker_references else {}
+            records.extend(self._speaker_text_records(target, prediction[target], sample_rate, reference))
             for name, enabled in self.metrics["non_intrusive"].items():
                 if not enabled:
                     continue
-                labels = [f"DNSMOS_{key}" for key in DNSMOS_NAMES] if name == "dnsmos" else (
-                    [f"NISQA_{key}" for key in NISQA_NAMES] if name == "nisqa" else ["SRMR"]
-                )
+                if name == "dnsmos":
+                    labels = [f"DNSMOS_{key}" for key in DNSMOS_NAMES]
+                elif name == "nisqa":
+                    labels = [f"NISQA_{key}" for key in NISQA_NAMES]
+                else:
+                    labels = [name.upper()]
                 try:
                     with torch.inference_mode():
                         if name == "dnsmos":
@@ -255,6 +306,8 @@ class MetricSuite:
                             values = [result[key] for key in DNSMOS_NAMES]
                         elif name == "nisqa":
                             values = self.nisqa(prediction[target], sample_rate)
+                        elif name == "utmos":
+                            values = [self.speech_metrics["utmos"](prediction[target], sample_rate)]
                         else:
                             values = [self.functions["srmr"](estimate[target], sample_rate, **SRMR_PARAMETERS)]
                     records.extend(self._record(target, label, value) for label, value in zip(labels, values))

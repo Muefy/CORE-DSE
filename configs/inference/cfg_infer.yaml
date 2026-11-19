@@ -43,12 +43,19 @@ metrics:
     si_sdr: true  # SI-SDR
     si_sdri: true  # SI-SDR 改善量
 
+  speaker:
+    spksim: true  # 与标注指定的独立注册语音比较声纹
+
+  text:
+    wer: true  # Whisper Large-v3 英文转写与片段真值的词错误率
+
   separation:
     sir: false  # SIR，仅真实多源分离参考适用
     sar: false  # SAR，仅真实多源分离参考适用
 
   non_intrusive:
     dnsmos: true  # DNSMOS 的 OVRL、SIG、BAK、P808 四项
+    utmos: true  # UTMOS22 Strong 自然度预测
     nisqa: true  # NISQA
     srmr: true  # SRMR
 

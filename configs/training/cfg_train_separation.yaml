@@ -1,5 +1,5 @@
 exp_info: |  # 可自由填写的多行实验描述
-  使用 SpatialNet 在 Hard_3D_ArrayA 上训练盲分离模型。
+  数据集：Hard_3D_ArrayA；模型：SpatialNet。盲分离。
 
 network: SpatialNet  # 自定义模型或实验名称，用于输出目录及记录
 
@@ -79,8 +79,8 @@ scheduler:
   min_lr: 1.0e-06  # 最低学习率
 
 runtime:
-  device: auto  # 运行设备：auto、cpu 或 cuda
-  gpu_ids: [4,5,6,7]  # 可见 GPU 编号列表
+  device: cuda  # 运行设备：auto、cpu 或 cuda
+  gpu_ids: [0,1,2,3]  # 可见 GPU 编号列表
   cpu_processes: 1  # CPU/Gloo 训练进程数
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 4  # 每个进程的数据读取 worker 数

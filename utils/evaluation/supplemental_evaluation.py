@@ -1,0 +1,254 @@
+"""核验历史盲分离的匹配与音频，续算额外指标并更新汇总。"""
+
+import csv
+import os
+import shutil
+import sys
+import tempfile
+from collections import Counter
+from contextlib import nullcontext
+from pathlib import Path
+
+import torch
+import yaml
+from threadpoolctl import threadpool_limits
+
+from utils.evaluation.evaluation_engine import MAPPING_FIELDS, prepare_speaker_references, read_prediction_audio
+from utils.evaluation.evaluation_output import METRIC_FIELDS, ordered_metric_rows, read_metric_rows, rebuild_summary
+from utils.evaluation.metric_suite import DEFAULT_METRICS, MetricSuite
+from utils.inference.inference_config import read_json
+from utils.inference.inference_data import build_samples, file_sha256, input_identity, json_sha256, read_sample, waveform_sha256
+from utils.inference.inference_output import output_directory, read_predictions, write_csv, write_json
+from utils.training.automatic_evaluation import _automatic_lock
+
+
+_SCORES = {"SpkSim", "WER", "UTMOS", "SIR", "SAR"}
+_SWITCHES = {"spksim", "wer", "utmos", "sir", "sar"}
+_OUTPUT = output_directory("model")
+_METRICS = Path(_OUTPUT) / "metrics.csv"
+_REPORTS = (_METRICS, Path("summary.csv"), Path("summary.txt"), Path("overall.txt"), Path("run.json"))
+
+
+def _snapshot(directory):
+    """记录补评依赖的清单与报告版本，提交前核对是否被其他任务更新。"""
+    paths = (*_REPORTS, Path("config.yaml"), Path(_OUTPUT) / "outputs.csv", Path(_OUTPUT) / "target_mapping.csv")
+    return {str(path): file_sha256(directory / path) for path in paths}
+
+
+def _load_run(directory, snapshot):
+    """从已完成的 model 输出恢复测试配置，验证混合、目标和 PCM16 预测。"""
+    info = read_json(directory / "run.json")
+    if info.get("schema") != 1 or info.get("dataset") != directory.name or set(info.get("outputs", {})) != {"model"}:
+        raise ValueError("补评目录必须是已发布的单模型测试集目录")
+    state = info["outputs"]["model"]
+    definition = state["prediction_definition"]
+    if definition["task"] != "separation" or any(
+        state.get(field) != "completed" for field in ("inference_status", "evaluation_status")
+    ):
+        raise ValueError("补评需要已完成推理和评估的盲分离输出")
+    if state["manifest_sha256"] != snapshot[f"{_OUTPUT}/outputs.csv"]:
+        raise ValueError("历史预测清单 SHA256 与已发布的 run.json 不一致")
+    saved = yaml.safe_load((directory / "config.yaml").read_text(encoding="utf-8"))["outputs"]["model"]
+    dataset, = saved["datasets"]
+    if dataset["name"] != directory.name:
+        raise ValueError("补评目录名与测试配置不一致")
+    target_type = state["evaluation_target_type"]
+    samples = build_samples(dataset, "separation", for_evaluation=True, target_type=target_type)
+    identity = input_identity(dataset, samples, "separation", definition["count_conditioned"])
+    if identity["input_sha256"] != state["input_identity"]["input_sha256"]:
+        raise ValueError("当前混合或查询人数与历史预测输入不一致")
+    by_id = {sample["sample_id"]: sample for sample in samples}
+    annotations = {item["sample_id"]: item for item in state["annotations"]}
+    evaluated = {item["sample_id"]: item for item in state["evaluation_samples"]}
+    if set(by_id) != set(annotations) or set(by_id) != set(evaluated):
+        raise ValueError("当前测试集与旧评估的样本覆盖不一致")
+    for sample_id, sample in by_id.items():
+        prior = annotations[sample_id]
+        identities = sample["target_identities"]
+        if (not identities or [item["waveform_sha256"] for item in identities] !=
+                [item["waveform_sha256"] for item in prior["audio_files"]]
+                or any(sample[key] != prior[key] for key in ("target_paths", "target_indices", "num_speakers"))
+                or any(sample[key] != evaluated[sample_id][key] for key in ("target_count", "num_speakers"))):
+            raise ValueError(f"当前评估参考与历史标注不一致：{sample_id}")
+    indexed = read_predictions(directory / _OUTPUT / "outputs.csv", samples)
+    return info, state, dataset, samples, indexed
+
+
+def _read_pairs(path, samples, indexed):
+    """把已保存的 SI-SDR 配对转换为参考顺序的原始预测记录。"""
+    by_id = {sample["sample_id"]: sample for sample in samples}
+    pairs = {sample_id: {} for sample_id in by_id}
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if len(reader.fieldnames or ()) != len(MAPPING_FIELDS) or set(reader.fieldnames) != set(MAPPING_FIELDS):
+            raise ValueError("历史匹配清单表头不完整")
+        for row in reader:
+            sample_id = row["sample_id"]
+            target_index = int(row["target_index"])
+            prediction_index = int(row["prediction_index"])
+            sample = by_id.get(sample_id)
+            count = sample["target_count"] if sample is not None else 0
+            if (row["matching"] != "si_sdr" or int(row["target_count"]) != count
+                    or not (0 <= target_index < count and 0 <= prediction_index < count)
+                    or target_index in pairs[sample_id]):
+                raise ValueError(f"历史 SI-SDR 匹配无效：{sample_id}")
+            prediction = indexed[sample_id][prediction_index]
+            if (row["prediction_path"] != prediction["prediction_path"]
+                    or row["target_path"] != sample["target_paths"][target_index]):
+                raise ValueError(f"匹配记录与历史预测、当前参考不一致：{sample_id}")
+            pairs[sample_id][target_index] = prediction
+    ordered = {}
+    for sample_id, matches in pairs.items():
+        count = by_id[sample_id]["target_count"]
+        if (set(matches) != set(range(count))
+                or {row["prediction_index"] for row in matches.values()} != set(range(count))):
+            raise ValueError(f"匹配记录未形成完整排列：{sample_id}")
+        ordered[sample_id] = [matches[index] for index in range(count)]
+    return ordered
+
+
+def _score_sample(dataset, sample, predictions, suite):
+    """按既有排列计算额外指标，保留原始输出槽位作为逐目标元数据。"""
+    mixture, targets = read_sample(sample, dataset)
+    prediction = read_prediction_audio(predictions, sample)
+    if any(waveform_sha256(waveform) != row["waveform_sha256"] for waveform, row in zip(prediction, predictions)):
+        raise ValueError(f"预测波形在预检后发生变化：{sample['sample_id']}")
+    rows = suite.evaluate(
+        prediction, targets, mixture, sample["sample_rate"], "separation",
+        mixture_channel=dataset["target_channel"], speaker_references=sample["speaker_references"],
+    )
+    return [{"sample_id": sample["sample_id"], "prediction_index": predictions[row["target_index"]]["prediction_index"],
+             **row} for row in rows]
+
+
+def _verify_batch(rows, samples, pairs):
+    """检查临时批次完整覆盖全部新增指标与原始预测槽位。"""
+    expected = {(sample["sample_id"], index, row["prediction_index"], metric)
+                for sample in samples for index, row in enumerate(pairs[sample["sample_id"]]) for metric in _SCORES}
+    observed = {(row["sample_id"], row["target_index"], row["prediction_index"], row["metric"]) for row in rows}
+    if len(rows) != len(expected) or observed != expected:
+        raise ValueError("补评批次存在缺失、重复或错配的逐目标指标")
+
+
+def _original_summary(path):
+    """按分组读取历史指标汇总，忽略此次更新的指标和显示顺序。"""
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        return sorted((row for row in csv.DictReader(stream) if row["metric"] not in _SCORES),
+                      key=lambda row: (row["output_name"], row["target_count"], row["num_speakers"], row["metric"]))
+
+
+def _publish(directory, info, old_rows, new_rows, metadata, snapshot):
+    """暂存完整指标和汇总，通过校验后替换报告，失败时恢复原报告。"""
+    with tempfile.TemporaryDirectory(prefix=".supplement_publish_", dir=directory) as temporary:
+        buffer = Path(temporary)
+        staging, backup = buffer / "staging", buffer / "backup"
+        (staging / _OUTPUT).mkdir(parents=True)
+        original = [row for row in old_rows if row["metric"] not in _SCORES]
+        merged = ordered_metric_rows([*original, *new_rows])
+        write_csv(staging / _METRICS, merged, METRIC_FIELDS)
+        reread = read_metric_rows(staging / _METRICS)
+        key = lambda row: (row["sample_id"], row["target_index"], row["metric"])
+        if (len({key(row) for row in reread}) != len(merged)
+                or sorted(original, key=key) != sorted((row for row in reread if row["metric"] not in _SCORES), key=key)):
+            raise ValueError("合并校验失败，历史指标存在重复或被改写")
+        state = info["outputs"]["model"]
+        state["supplemental_evaluation"] = metadata
+        rebuild_summary(staging, info["dataset"], info["outputs"])
+        if _original_summary(directory / "summary.csv") != _original_summary(staging / "summary.csv"):
+            raise ValueError("合并校验失败，原有指标的汇总有变化")
+        write_json(staging / "run.json", info)
+        # 所有报告生成后核验磁盘版本，避免覆盖其他评估进程的结果。
+        if _snapshot(directory) != snapshot:
+            raise RuntimeError("补评期间历史结果发生变化，请核对后重新运行")
+        for relative in _REPORTS:
+            (backup / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(directory / relative, backup / relative)
+        published = []
+        try:
+            for relative in _REPORTS:
+                os.replace(staging / relative, directory / relative)
+                published.append(relative)
+        except BaseException:
+            for relative in reversed(published):
+                os.replace(backup / relative, directory / relative)
+            raise
+
+
+def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=4, checkpoint_samples=10, limit=None):
+    """补算盲分离测试指标，支持分批续算和只读试算。"""
+    for label, value in (("cpu_threads", cpu_threads), ("checkpoint_samples", checkpoint_samples)):
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{label} 必须为正整数")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("limit 必须为正整数或 None")
+    directory = Path(dataset_dir).expanduser().resolve(strict=True)
+    cache_root = directory / ".supplemental_evaluation"
+    if limit is None:
+        cache_root.mkdir(exist_ok=True)
+    lock = _automatic_lock(cache_root / ".lock") if limit is None else nullcontext()
+    with lock, threadpool_limits(limits=cpu_threads), torch.inference_mode():
+        torch.set_num_threads(cpu_threads)
+        snapshot = _snapshot(directory)
+        print(f"[补评] 核验预测、参考和历史配对 {directory}", flush=True)
+        info, state, dataset, samples, indexed = _load_run(directory, snapshot)
+        pairs = _read_pairs(directory / _OUTPUT / "target_mapping.csv", samples, indexed)
+        old_rows = read_metric_rows(directory / _METRICS)
+        expected_pairs = {(sample_id, index, row["prediction_index"])
+                          for sample_id, rows in pairs.items() for index, row in enumerate(rows)}
+        if {(row["sample_id"], row["target_index"], row["prediction_index"]) for row in old_rows} != expected_pairs:
+            raise ValueError("历史逐目标结果与已保存的 SI-SDR 配对不一致")
+        metrics = {group: {name: name in _SWITCHES for name in switches}
+                   for group, switches in DEFAULT_METRICS.items()}
+        enabled = {name for switches in metrics.values() for name, flag in switches.items() if flag}
+        if enabled != _SWITCHES:
+            raise RuntimeError(f"缺少补评指标实现：{sorted(_SWITCHES - enabled)}")
+        work = samples if limit is None else samples[:limit]
+        prepare_speaker_references(dataset, work, metrics)
+        suite = MetricSuite(metrics, resource_root, device, has_targets=True,
+                           has_multiple_targets=any(sample["target_count"] > 1 for sample in work),
+                           has_enrollment=True, has_transcript=True, cpu_threads=cpu_threads)
+        metadata = {
+            "manifest_sha256": state["manifest_sha256"],
+            "mapping_sha256": snapshot[f"{_OUTPUT}/target_mapping.csv"],
+            "references_sha256": json_sha256([sample["speaker_references"] for sample in work]),
+            "annotation_sha256": json_sha256(state["annotations"]),
+            "metric_metadata": suite.metadata(),
+        }
+        # 以实际资源、实现和参考的内容身份隔离可续算缓存。
+        version = {str(path.name): file_sha256(path) for path in Path(__file__).parent.glob("*.py")}
+        fingerprint = json_sha256({"metadata": metadata, "version": version, "batch_size": checkpoint_samples})
+        cache = cache_root / fingerprint
+        if limit is None:
+            cache.mkdir(exist_ok=True)
+        new_rows = []
+        for offset in range(0, len(work), checkpoint_samples):
+            batch = work[offset:offset + checkpoint_samples]
+            path = cache / f"{offset:06d}.json"
+            loaded = limit is None and path.is_file()
+            rows = read_json(path) if loaded else []
+            loaded = loaded and all(row["status"] == "ok" for row in rows)
+            if not loaded:
+                rows = [row for sample in batch for row in _score_sample(dataset, sample, pairs[sample["sample_id"]], suite)]
+            _verify_batch(rows, batch, pairs)
+            failed = next((row for row in rows if row["status"] != "ok"), None)
+            if failed is not None:
+                error = (f"{failed['sample_id']} 目标 {failed['target_index']} 的 {failed['metric']} "
+                         f"状态为 {failed['status']}，原因：{failed['reason']}")
+                print(f"[补评] {error}", file=sys.stderr, flush=True)
+                return {"status": "failed", "samples": offset, "error": error}
+            if limit is None and not loaded:
+                write_json(path, rows)
+            new_rows.extend(rows)
+            status = "已恢复" if loaded else "已计算"
+            print(f"[补评] {status} {offset + len(batch)}/{len(work)} 条混合", flush=True)
+        counts = Counter((row["metric"], row["status"]) for row in new_rows)
+        result = {"status": "checked" if limit is not None else "completed", "samples": len(work),
+                  "metrics": {name: {status: count for (metric, status), count in counts.items() if metric == name}
+                              for name in sorted(_SCORES)}}
+        if limit is None:
+            metadata["result"] = result
+            metadata["implementations_sha256"] = version
+            _publish(directory, info, old_rows, new_rows, metadata, snapshot)
+            print(f"[补评] 汇总已更新 {directory / 'overall.txt'}", flush=True)
+        print(f"[补评] 指标状态 {result['metrics']}", flush=True)
+        return result

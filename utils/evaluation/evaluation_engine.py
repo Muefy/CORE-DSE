@@ -6,9 +6,9 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from utils.evaluation.evaluation_output import METRIC_FIELDS
+from utils.evaluation.evaluation_output import METRIC_FIELDS, ordered_metric_rows
 from utils.inference.inference_config import read_json
-from utils.inference.inference_data import annotation_identity, file_sha256, json_sha256, read_sample
+from utils.inference.inference_data import annotation_identity, audio_identity, file_sha256, json_sha256, read_sample
 from utils.inference.inference_output import output_directory, read_predictions, write_csv
 
 MAPPING_FIELDS = ("sample_id", "target_index", "prediction_index", "target_count", "target_path",
@@ -61,9 +61,64 @@ def metric_suite_options(config, datasets):
     """根据所有待评估样本选择各进程使用的同一套指标依赖。"""
     has_targets = any(sample["target_paths"] for _, samples in datasets for sample in samples)
     has_multiple = any(len(sample["target_paths"]) > 1 for _, samples in datasets for sample in samples)
+    references = [reference for _, samples in datasets for sample in samples
+                  for reference in sample.get("speaker_references", [])]
     return {"metrics": config["metrics"], "resource_root": config["resources"]["root"],
             "device": config["runtime"]["metric_device"], "has_targets": has_targets,
-            "has_multiple_targets": has_multiple}
+            "has_multiple_targets": has_multiple,
+            "has_enrollment": any(reference["enrollment"] for reference in references),
+            "has_transcript": any(reference["transcript"] for reference in references)}
+
+
+def prepare_speaker_references(dataset, samples, metrics):
+    """按主 CSV 的原始说话人索引读取评分转录与注册语音身份。"""
+    use_enrollment = metrics.get("speaker", {}).get("spksim", False)
+    use_transcript = metrics.get("text", {}).get("wer", False)
+    if not (use_enrollment or use_transcript):
+        return
+    from utils.data.dataloader_annotations import _audio_path, _integer, _read_jsonl
+
+    root = Path(dataset["csv_path"]).resolve().parent
+    annotations_path, enrollments_path = root / "annotations.jsonl", root / "enrollment.jsonl"
+    annotations = _read_jsonl(annotations_path, "sample_id") if annotations_path.is_file() else {}
+    enrollments = _read_jsonl(enrollments_path, "enrollment_id") if use_enrollment and enrollments_path.is_file() else {}
+    enrollment_identities = {}
+    for sample in samples:
+        sample_id = sample["sample_id"]
+        annotation = annotations.get(sample_id, {})
+        speakers = {}
+        for row in annotation.get("speakers", []):
+            index = _integer(row.get("speaker_index"), f"{sample_id}.speaker_index")
+            if index in speakers:
+                raise ValueError(f"说话人目标索引重复：{sample_id}/{index}")
+            speakers[index] = row
+        references = []
+        for index in sample["target_indices"]:
+            row = speakers.get(index, {})
+            speaker_id = row.get("speaker_id")
+            transcript = row.get("transcript") if use_transcript else None
+            if transcript is not None and not isinstance(transcript, str):
+                raise ValueError(f"说话人参考转录必须为字符串：{sample_id}/{index}")
+            enrollment_id = row.get("enrollment_id") if use_enrollment else None
+            entry = enrollments.get(enrollment_id)
+            enrollment = None
+            if entry is not None:
+                if not speaker_id or entry.get("speaker_id") != speaker_id:
+                    raise ValueError(f"注册语音与目标说话人不一致：{sample_id}/{index}")
+                if enrollment_id not in enrollment_identities:
+                    path = _audio_path(entry.get("enrollment_path"), root, enrollment_id)
+                    identity = audio_identity(path, 0)
+                    if (identity["channels"] != 1 or identity["sample_rate"] != entry.get("sample_rate")
+                            or identity["num_samples"] != entry.get("num_samples")):
+                        raise ValueError(f"注册语音与清单声明不一致：{path}")
+                    enrollment_identities[enrollment_id] = {
+                        "enrollment_path": str(path), "enrollment_id": enrollment_id,
+                        **{key: identity[key] for key in ("sample_rate", "num_samples", "waveform_sha256")},
+                    }
+                enrollment = enrollment_identities[enrollment_id]
+            references.append({"speaker_index": index, "speaker_id": speaker_id,
+                               "transcript": transcript, "enrollment": enrollment})
+        sample["speaker_references"] = references
 
 
 def create_metric_suite(config, datasets):
@@ -111,8 +166,10 @@ def evaluate_sample(task, dataset, sample, rows, suite):
                         "prediction_path": rows[prediction_index]["prediction_path"],
                         "speaker_doa_deg": json.dumps(directions[target_index]) if directions else "",
                         "matching": matching})
-    for record in suite.evaluate(prediction, targets, mixture, sample["sample_rate"], task,
-                                 mixture_channel=dataset["target_channel"]):
+    options = {"mixture_channel": dataset["target_channel"]}
+    if "speaker_references" in sample and matching != "unmatched":
+        options["speaker_references"] = sample["speaker_references"]
+    for record in suite.evaluate(prediction, targets, mixture, sample["sample_rate"], task, **options):
         target_index = int(record["target_index"])
         if not 0 <= target_index < count:
             raise ValueError("指标记录引用不存在的目标")
@@ -127,7 +184,7 @@ def write_evaluation(dataset_dir, output_name, mapping, metrics):
     mapping_path, metrics_path = folder / "target_mapping.csv", folder / "metrics.csv"
     try:
         write_csv(mapping_path, mapping, MAPPING_FIELDS)
-        write_csv(metrics_path, metrics, METRIC_FIELDS)
+        write_csv(metrics_path, ordered_metric_rows(metrics), METRIC_FIELDS)
     finally:
         for path in (mapping_path, metrics_path):
             path.with_name(path.name + ".tmp").unlink(missing_ok=True)
