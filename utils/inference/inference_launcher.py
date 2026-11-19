@@ -229,6 +229,7 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
             resolve_frozen_test_csv(options, experiment, inference, options.get("prediction_run"))
             unavailable = supply_legacy_metric_switches(
                 options, supports_speech_metrics=inference.get("supports_speech_metrics", False),
+                supports_cer=inference.get("supports_cer", False),
             )
             if unavailable:
                 print(f"[评估] 历史冻结入口使用原有指标，需单独补评 {', '.join(unavailable)}", flush=True)

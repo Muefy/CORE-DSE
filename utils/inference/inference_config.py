@@ -59,7 +59,7 @@ def read_inference_options(path, overrides=None, replace_sections=None):
     return apply_config_overrides(configuration, overrides=overrides, replace_sections=replace_sections)
 
 
-def supply_legacy_metric_switches(options, *, supports_speech_metrics=True):
+def supply_legacy_metric_switches(options, *, supports_speech_metrics=True, supports_cer=True):
     """适配冻结快照的指标字段，返回其无法计算的已启用新增指标。"""
     metrics = options.get("metrics")
     if not OmegaConf.is_dict(metrics):
@@ -70,19 +70,23 @@ def supply_legacy_metric_switches(options, *, supports_speech_metrics=True):
             for name in names:
                 switches.setdefault(name, False)
     unavailable = []
+    unsupported = {}
     if not supports_speech_metrics:
-        for group, names in _NEW_METRIC_KEYS.items():
-            switches = metrics.get(group)
-            if not OmegaConf.is_dict(switches):
-                continue
-            for name in names:
-                enabled = switches.pop(name, False)
-                if type(enabled) is not bool:
-                    raise ValueError(f"metrics.{group}.{name} 必须为布尔值")
-                if enabled and options.get("mode") != "infer":
-                    unavailable.append(name)
-            if group != "non_intrusive" and not switches:
-                metrics.pop(group)
+        unsupported = _NEW_METRIC_KEYS
+    elif not supports_cer:
+        unsupported = {"text": ("cer",)}
+    for group, names in unsupported.items():
+        switches = metrics.get(group)
+        if not OmegaConf.is_dict(switches):
+            continue
+        for name in names:
+            enabled = switches.pop(name, False)
+            if type(enabled) is not bool:
+                raise ValueError(f"metrics.{group}.{name} 必须为布尔值")
+            if enabled and options.get("mode") != "infer":
+                unavailable.append(name)
+        if group != "non_intrusive" and not switches:
+            metrics.pop(group)
     return unavailable
 
 

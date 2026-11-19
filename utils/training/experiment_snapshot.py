@@ -361,6 +361,7 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
             "resource_root": resource_root,
             "supports_reference_target_type": True,
             "supports_speech_metrics": True,
+            "supports_cer": True,
         },
         "environment": _environment_info(training_packages | inference_packages),
         "data_indices": _data_index_info(config),
