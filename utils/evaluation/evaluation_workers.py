@@ -1,4 +1,4 @@
-"""监督本地 CPU 评估进程，按原始样本顺序汇总各分支的指标。"""
+"""监督本地 CPU 或逐卡 CUDA 评估进程，按原始样本顺序汇总指标。"""
 
 import os
 import subprocess
@@ -28,7 +28,12 @@ def _run_worker(directory):
     try:
         torch.set_num_threads(1)
         torch.set_num_interop_threads(1)
-        suite = MetricSuite(**read_json(directory / "metrics.json"), cpu_threads=1)
+        options = read_json(directory / "metrics.json")
+        if options["device"] == "cuda":
+            if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+                raise RuntimeError("CUDA 评估进程必须恰好看到指派的一张卡")
+            torch.cuda.set_device(0)
+        suite = MetricSuite(**options, cpu_threads=1)
         with threadpool_limits(limits=1):
             write_json(directory / "ready.json", suite.metadata())
             sequence = 0
@@ -58,7 +63,7 @@ def _run_worker(directory):
 
 
 class EvaluationWorkers:
-    """让固定的 CPU 进程组连续处理各输出分支。"""
+    """让固定的评估进程组连续处理各输出分支。"""
 
     def __init__(self, directory):
         """记录临时控制目录及本次启动的进程身份。"""
@@ -69,22 +74,22 @@ class EvaluationWorkers:
         self.sequence = 0
         self.metadata = None
 
-    def start(self, code_root, count, options):
-        """为每个进程设置单线程计算环境，等待模型加载完成。"""
+    def start(self, code_root, device_tokens, options):
+        """按进程隔离 GPU 可见性，设置单线程计算环境并等待模型加载。"""
         environment = os.environ.copy()
         environment.update(
-            CUDA_VISIBLE_DEVICES="", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1",
+            PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1",
             OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
             BLIS_NUM_THREADS="1", VECLIB_MAXIMUM_THREADS="1", NUMEXPR_NUM_THREADS="1",
         )
         with self.log_path.open("a", encoding="utf-8") as log:
-            for rank in range(count):
+            for rank, token in enumerate(device_tokens):
                 folder = self.directory / str(rank)
                 folder.mkdir()
                 write_json(folder / "metrics.json", options)
                 child = subprocess.Popen(
                     [sys.executable, "-B", "-m", "utils.evaluation.evaluation_workers"],
-                    cwd=code_root, env={**environment, WORKER_ENV: str(folder)},
+                    cwd=code_root, env={**environment, "CUDA_VISIBLE_DEVICES": token, WORKER_ENV: str(folder)},
                     stdout=log, stderr=subprocess.STDOUT, close_fds=True,
                 )
                 self.processes.append((child, folder))
@@ -101,16 +106,18 @@ class EvaluationWorkers:
         self.metadata = read_json(ready[0])
         if any(read_json(path) != self.metadata for path in ready[1:]):
             raise RuntimeError("评估进程加载的指标环境或权重不一致")
+        if options["device"] == "cuda":
+            self.metadata["evaluation_workers"] = {"count": len(device_tokens), "device_tokens": list(device_tokens)}
 
     def _check_processes(self):
         """及时报告真实 worker 异常，避免等待永远不会出现的结果。"""
         for child, folder in self.processes:
             error_path = folder / "error.json"
             if error_path.is_file():
-                raise RuntimeError(f"CPU 评估进程 {folder.name} 失败：{read_json(error_path)['error']}")
+                raise RuntimeError(f"评估进程 {folder.name} 失败：{read_json(error_path)['error']}")
             if child.poll() is not None:
                 detail = self.log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
-                raise RuntimeError(f"CPU 评估进程 {folder.name} 提前退出，退出码={child.returncode}\n{detail}")
+                raise RuntimeError(f"评估进程 {folder.name} 提前退出，退出码={child.returncode}\n{detail}")
 
     def evaluate(self, dataset_dir, output_name, task, dataset, samples, indexed, on_progress, on_saving=None):
         """分发一个输出分支，按输入顺序合并完整结果后统一发布。"""
@@ -141,12 +148,12 @@ class EvaluationWorkers:
         for positions, _, result in shards:
             records = read_json(result)
             if len(records) != len(positions):
-                raise RuntimeError(f"CPU 评估分片结果数与任务数不一致：{output_name}")
+                raise RuntimeError(f"评估分片结果数与任务数不一致：{output_name}")
             for index, record in zip(positions, records):
                 sample = samples[index]
                 count = record["target_count"]
                 if sample["sample_id"] != record["sample_id"] or (sample["target_count"] not in (None, count)):
-                    raise RuntimeError(f"CPU 评估结果与任务不一致：{output_name}/{sample['sample_id']}")
+                    raise RuntimeError(f"评估结果与任务不一致：{output_name}/{sample['sample_id']}")
                 sample["target_count"] = count
                 ordered[index] = record
 
@@ -167,7 +174,7 @@ class EvaluationWorkers:
         (self.directory / "stop").touch()
         for child, folder in self.processes:
             if child.wait(timeout=5) != 0:
-                raise RuntimeError(f"CPU 评估进程 {folder.name} 未正常退出，退出码={child.returncode}")
+                raise RuntimeError(f"评估进程 {folder.name} 未正常退出，退出码={child.returncode}")
 
     def terminate(self):
         """清理当前评估创建的进程及其后代。"""
@@ -181,14 +188,23 @@ class EvaluationWorkers:
 
 
 @contextmanager
-def evaluation_workers(code_root, config, datasets, temporary_root=None):
-    """为本次 CPU 评估复用同一组 worker，结束或取消时回收进程。"""
+def evaluation_workers(code_root, config, datasets, temporary_root=None, *, device_tokens=()):
+    """复用 CPU 进程或按所分配的设备令牌创建 CUDA 进程。"""
     options = metric_suite_options(config, datasets)
     count = min(config["runtime"]["metric_workers"], max(len(samples) for _, samples in datasets))
+    if options["device"] == "cuda":
+        if isinstance(device_tokens, (str, bytes)) or not device_tokens:
+            raise ValueError("CUDA 评估需要已分配的设备令牌序列")
+        tokens = tuple(str(token).strip() for token in device_tokens)
+        if len(set(tokens)) != len(tokens) or any(token in {"", "-1"} or "," in token for token in tokens):
+            raise ValueError("CUDA 评估设备令牌必须非空、唯一且每项只对应一张卡")
+        tokens = tokens[:count]
+    else:
+        tokens = ("",) * count
     with tempfile.TemporaryDirectory(prefix="core_dse_evaluation_", dir=temporary_root) as temporary:
         pool = EvaluationWorkers(Path(temporary))
         try:
-            pool.start(code_root, count, options)
+            pool.start(code_root, tokens, options)
             yield pool
             pool.close()
         finally:

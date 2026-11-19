@@ -157,13 +157,18 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         raise ValueError("checkpoint.file 必须是文件路径字符串或 null")
     runtime = config["runtime"]
     runtime_keys = {"device", "gpu_ids", "cpu_threads", "metric_device", "seed", "deterministic"}
-    if not isinstance(runtime, dict) or runtime_keys - set(runtime) or set(runtime) - runtime_keys - {"metric_workers"}:
-        raise ValueError(f"runtime 必须显式配置 {sorted(runtime_keys)}，并可选配置 metric_workers")
+    optional_runtime_keys = {"metric_workers", "metric_dns_device"}
+    if not isinstance(runtime, dict) or runtime_keys - set(runtime) or set(runtime) - runtime_keys - optional_runtime_keys:
+        raise ValueError(f"runtime 必须显式配置 {sorted(runtime_keys)}，并可选配置 {sorted(optional_runtime_keys)}")
     metric_workers = runtime.setdefault("metric_workers", 4)
     if type(metric_workers) is not int or metric_workers < 1:
         raise ValueError("metric_workers 必须为正整数")
     if runtime["device"] not in {"auto", "cpu", "cuda"} or runtime["metric_device"] not in {"cpu", "cuda"}:
         raise ValueError("runtime.device 或 metric_device 不合法")
+    if runtime.get("metric_dns_device") not in (None, "cpu", "cuda"):
+        raise ValueError("runtime.metric_dns_device 必须为 cpu、cuda 或 null")
+    if runtime["metric_device"] == "cpu" and runtime.get("metric_dns_device") == "cuda":
+        raise ValueError("CPU 评估 worker 不支持在 CUDA 上计算 DNSMOS")
     ids = runtime["gpu_ids"]
     if not isinstance(ids, list) or any(type(item) is not int or item < 0 for item in ids) or len(ids) != len(set(ids)):
         raise ValueError("gpu_ids 必须为不重复的非负整数列表")

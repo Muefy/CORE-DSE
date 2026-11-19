@@ -23,7 +23,7 @@ import torch
 
 from utils.inference.inference_config import absolute_path, load_inference_config, read_json, write_yaml
 from utils.inference.inference_data import audio_identity, build_samples, file_sha256, input_identity, json_sha256, read_sample
-from utils.inference.inference_launcher import map_device_tokens
+from utils.inference.inference_launcher import DSE_TASKS, map_device_tokens
 from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_output, prepare_evaluation, prepare_speaker_references
 from utils.evaluation.evaluation_output import rebuild_summary
 from utils.evaluation.evaluation_workers import evaluation_workers
@@ -284,15 +284,49 @@ def _prepare_labels(datasets):
             sample["target_identities"] = identities
 
 
+def _staged_dse_output(directory, worker_output, rows, samples):
+    """统一历史 DSE worker 的暂存目录和音频编号。"""
+    staged = directory / worker_output
+    stems = audio_sample_stems(samples)
+    names = []
+    for row in rows:
+        source = Path(row["prediction_path"])
+        if source.parent != staged / "audio":
+            raise ValueError("冻结 DSE worker 的音频越过暂存目录")
+        stem = stems[row["sample_id"]]
+        filename = (f"{stem}_target_{row['prediction_index'] + 1:02d}.wav"
+                    if row["prediction_count"] > 1 else f"{stem}_enhanced.wav")
+        names.append((source, filename))
+    if all(source.name == name for source, name in names):
+        return staged
+    normalized = directory / ".normalized_dse_output"
+    audio = normalized / "audio"
+    audio.mkdir(parents=True)
+    for row, (source, name) in zip(rows, names):
+        destination = audio / name
+        source.rename(destination)
+        row["prediction_path"] = str(destination)
+    return normalized
+
+
 def _coordinate(entry, model_class, probe_class, task, config_path, overrides, replacements, job, progress):
     """按底座固定结果根目录，更新所选分支的当前状态，完整发布后再评估。"""
     experiment = entry.parent.parent
-    config, train, information = load_inference_config(experiment, config_path, task, overrides, replacements)
+    dse_worker_output = job.get("dse_worker_output")
+    training_task = task
+    if dse_worker_output is not None:
+        training_task = yaml.safe_load((experiment / "config.yaml").read_text(encoding="utf-8"))["task"]
+        if task != "doa_separation" or training_task not in DSE_TASKS or dse_worker_output not in {"model", "model_output"}:
+            raise ValueError("逐 DOA 推理需要兼容的 DSE 实验及冻结入口")
+    config, train, information = load_inference_config(experiment, config_path, training_task, overrides, replacements)
+    if dse_worker_output is not None and config["output_names"] != ["model"]:
+        raise ValueError("DSE 模型的逐 DOA 推理要求 output_names: [model]")
     artifacts = resolve_artifacts(experiment, train, config)
     base = artifacts["base"]
-    run = experiment / "inference" / (Path(base["file"]).stem + "_outputs")
+    suffix = "_doa_separation_outputs" if dse_worker_output is not None else "_outputs"
+    run = experiment / "inference" / (Path(base["file"]).stem + suffix)
     run.mkdir(parents=True, exist_ok=True)
-    if config["mode"] != "evaluate" and model_class is None:
+    if config["mode"] != "evaluate" and model_class is None and dse_worker_output is None:
         raise ValueError("推理入口没有绑定实际模型")
     parameter = _count_parameter(model_class) if task == "separation" and config["mode"] != "evaluate" else None
     conditioned = parameter is not None
@@ -306,6 +340,8 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
     definitions = {name: {"task": task, "model_class": information["model_class"], "network_config": train["network_config"],
         "artifacts": branch_artifacts(artifacts, name), "count_conditioned": conditioned,
         "runtime": {key: config["runtime"][key] for key in ("seed", "deterministic")}} for name in config["output_names"]}
+    if dse_worker_output is not None:
+        definitions["model"]["training_task"] = training_task
     identities = {dataset["name"]: input_identity(dataset, samples, task, conditioned) for dataset, samples in datasets}
     previous = prepare_evaluation(config, datasets, definitions, identities, run)
     reused = set()
@@ -383,8 +419,10 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
             with tempfile.TemporaryDirectory(prefix=".staging_", dir=run) as temporary:
                 staging = Path(temporary)
                 try:
+                    # 多方向提取直接前向底座，冻结 worker 继续校验原训练任务和模型。
+                    worker_artifacts = {**artifacts, "workflow_kind": "normal"} if dse_worker_output is not None else artifacts
                     outcomes = _run_workers(entry, model_class, probe_class, task, pending_datasets,
-                                            config, train, artifacts, devices, staging, progress)
+                                            config, train, worker_artifacts, devices, staging, progress)
                 finally:
                     worker_log = staging / "run.log"
                     if worker_log.is_file():
@@ -398,7 +436,10 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                     for output in config["output_names"]:
                         rows = [row for outcome in outcomes for row in outcome["records"][name][output]]
                         output_folder = output_directory(output)
-                        indexed = publish_output(staging / name / output_folder, run / name / output_folder, rows, samples)
+                        staged = staging / name / output_folder
+                        if dse_worker_output is not None:
+                            staged = _staged_dse_output(staging / name, dse_worker_output, rows, samples)
+                        indexed = publish_output(staged, run / name / output_folder, rows, samples)
                         previous[name][output] = indexed
                         states[name]["outputs"][output].update(inference_status="completed",
                             manifest_sha256=file_sha256(run / name / output_folder / "outputs.csv"),
@@ -418,8 +459,11 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
             for dataset, samples in datasets:
                 prepare_speaker_references(dataset, samples, config["metrics"])
             temporary_root = Path(job["event_file"]).parent if job.get("event_file") else None
-            context = (evaluation_workers(entry.parent, config, datasets, temporary_root=temporary_root)
-                       if config["runtime"]["metric_device"] == "cpu" else nullcontext())
+            evaluation_root = Path(__file__).resolve().parents[2] if dse_worker_output is not None else entry.parent
+            cuda_tokens = tuple(device["token"] for device in devices if device["device"] == "cuda")
+            parallel_metrics = config["runtime"]["metric_device"] == "cpu" or len(cuda_tokens) > 1
+            context = (evaluation_workers(evaluation_root, config, datasets, temporary_root=temporary_root,
+                                          device_tokens=cuda_tokens) if parallel_metrics else nullcontext())
             with context as workers:
                 suite = create_metric_suite(config, datasets) if workers is None else None
                 metadata = suite.metadata() if workers is None else workers.metadata

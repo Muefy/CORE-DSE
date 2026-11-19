@@ -27,8 +27,9 @@ runtime:
   device: auto  # auto、cpu 或 cuda；显式 cuda 不会回退到 CPU
   gpu_ids: [0]  # 当前父进程可见 GPU 中的编号，每卡独立处理不同 mixture
   cpu_threads: 4  # 每个推理 worker 的 CPU 线程数
-  metric_device: cpu  # 使用 CPU 进程评估，或在可见第0张卡上串行评估
-  # metric_workers: 4  # CPU 评估并行进程数，缺省为 4
+  metric_device: cpu  # CPU 或 CUDA 评估，旧冻结入口沿用原有设备规则
+  # metric_workers: 4  # CPU 并行进程数或新版 CUDA 评估用卡上限，缺省为 4
+  # metric_dns_device: cpu  # 新版评估可单独指定 DNSMOS 设备，缺省跟随 metric_device
   seed: 10  # 全部随机流的根种子
   deterministic: false  # 是否强制确定性算子
 

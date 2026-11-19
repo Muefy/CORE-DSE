@@ -21,6 +21,9 @@ from utils.runtime.processes import collect_processes, live_process, process_ide
 from utils.runtime.progress_display import ProgressDisplay
 
 
+DSE_TASKS = {"extraction_2d", "extraction_3d"}
+
+
 def map_device_tokens(gpu_ids, visible=None):
     """将父进程可见编号转换为实际 CUDA 设备 token。"""
     if not isinstance(gpu_ids, list) or any(type(item) is not int or item < 0 for item in gpu_ids) or len(set(gpu_ids)) != len(gpu_ids):
@@ -210,7 +213,8 @@ def _only_control_processes(identities):
 
 
 def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replace_sections=None,
-                        on_started=None, on_event=None, device_context=None, tool="inference", reuse_completed_predictions=False):
+                        on_started=None, on_event=None, device_context=None, tool="inference", reuse_completed_predictions=False,
+                        dse_doa_entry=None):
     """独立执行冻结推理并返回状态；中断时清理整棵子进程树后重新抛出。"""
     result = {"status": "failed", "run_dir": None, "error": None}
     process, known, identity = None, {}, None
@@ -225,7 +229,11 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
         if reuse_completed_predictions and (tool != "inference" or options.get("mode") != "infer_evaluate" or list(options.get("output_names", [])) != ["model"]):
             raise ValueError("自动原始输出复用只适用于 infer_evaluate 且 output_names=[model]")
         options["experiment_dir"] = str(experiment)
-        if tool == "inference":
+        if dse_doa_entry is not None:
+            worker_output = "model_output" if _uses_output_suffix(experiment, inference) else "model"
+            resolve_auto_test_csv(options, experiment)
+            entry = dse_doa_entry
+        elif tool == "inference":
             resolve_frozen_test_csv(options, experiment, inference, options.get("prediction_run"))
             unavailable = supply_legacy_metric_switches(
                 options, supports_speech_metrics=inference.get("supports_speech_metrics", False),
@@ -245,6 +253,8 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
             spec = {"experiment_dir": str(experiment), "config_path": str(effective),
                     "event_file": str(folder / "event.json"), "result_file": str(folder / "result.json"),
                     "execution_device": execution, "reuse_completed_predictions": reuse_completed_predictions}
+            if dse_doa_entry is not None:
+                spec["dse_worker_output"] = worker_output
             if display is not None:
                 spec["progress_file"] = str(folder / "progress.jsonl")
             spec_path = folder / "job.json"
@@ -310,19 +320,24 @@ def launch_frozen_visualization(experiment_dir, config_path=None, overrides=None
 
 
 def inference_entry_main(entry_path, model_class, expected_task, config_path, overrides=None, replace_sections=None, probe_class=None):
-    """项目入口只负责定位实验；冻结入口直接执行对应的推理或评估引擎。"""
+    """按实验任务启动冻结入口，也可用当前逐 DOA 流程调度 DSE 模型。"""
     entry = Path(entry_path).resolve()
     frozen = entry.parent.name == "codes" and (entry.parent / "experiment_info.json").is_file()
+    job_file = os.environ.get("CORE_DSE_INFERENCE_JOB")
+    job = read_json(job_file) if job_file else {}
     if frozen:
         recorded_entry, _ = _frozen_entry(entry.parent.parent)
         if recorded_entry != entry:
             raise ValueError("直接运行的入口不是本实验记录的冻结入口")
         from utils.inference.inference_engine import execute_frozen_inference
 
-        job_file = os.environ.get("CORE_DSE_INFERENCE_JOB")
-        job = read_json(job_file) if job_file else {}
         return execute_frozen_inference(entry, model_class, expected_task, job.get("config_path", config_path),
                                         overrides=overrides, replace_sections=replace_sections, job=job, probe_class=probe_class)
+    if expected_task == "doa_separation" and "dse_worker_output" in job:
+        from utils.inference.inference_engine import execute_frozen_inference
+
+        recorded_entry, _ = _frozen_entry(Path(job["experiment_dir"]))
+        return execute_frozen_inference(recorded_entry, None, expected_task, job["config_path"], job=job)
     try:
         options = read_inference_options(config_path, overrides, replace_sections)
         experiment = OmegaConf.select(options, "experiment_dir")
@@ -330,6 +345,8 @@ def inference_entry_main(entry_path, model_class, expected_task, config_path, ov
             raise ValueError("项目推理入口必须在 cfg_infer.yaml 中填写 experiment_dir")
         experiment = absolute_path(experiment, entry.parents[2])
         saved_task = OmegaConf.load(experiment / "config.yaml").get("task")
+        if expected_task == "doa_separation" and saved_task in DSE_TASKS:
+            return _launch_frozen_tool(experiment, config_path, overrides, replace_sections, dse_doa_entry=entry)
         if saved_task != expected_task:
             raise ValueError(f"项目推理入口任务 {expected_task} 与目标实验 {saved_task} 不一致")
         return launch_frozen_inference(experiment, config_path, overrides, replace_sections)

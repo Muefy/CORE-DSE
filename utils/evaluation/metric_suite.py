@@ -51,7 +51,7 @@ class MetricSuite:
     """按启用组计算逐目标指标，分开记录计算失败和条件不适用。"""
 
     def __init__(self, metrics, resource_root, device="cpu", has_targets=True,
-                 has_multiple_targets=True, *, has_enrollment=True, has_transcript=True, cpu_threads=None):
+                 has_multiple_targets=True, *, has_enrollment=True, has_transcript=True, cpu_threads=None, dns_device=None):
         """校验布尔开关、依赖和共享权重，提前构造需要复用的评估模型。"""
         self.metrics = copy.deepcopy(DEFAULT_METRICS)
         if metrics is not None:
@@ -68,6 +68,9 @@ class MetricSuite:
             raise ValueError("评估设备只支持 cpu 或 cuda")
         if self.device.type == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("所选 CUDA 评估设备不可用")
+        dns_device = self.device if dns_device is None else torch.device(dns_device)
+        if dns_device.type not in {"cpu", "cuda"}:
+            raise ValueError("DNSMOS 评估设备只支持 cpu 或 cuda")
         self.resource_root = Path(resource_root).expanduser().resolve()
         self.functions, self.resources, self.dependencies = {}, {}, {}
         self.speech_metrics = {}
@@ -110,7 +113,7 @@ class MetricSuite:
 
             primary = self._resource("dnsmos/sig_bak_ovr.onnx")
             p808 = self._resource("dnsmos/model_v8.onnx")
-            self.dnsmos = LocalDNSMOS(primary, p808, str(self.device), cpu_threads=cpu_threads)
+            self.dnsmos = LocalDNSMOS(primary, p808, str(dns_device), cpu_threads=cpu_threads)
             self.dependencies["onnxruntime"] = _version("onnxruntime-gpu", "onnxruntime")
         if self.metrics["non_intrusive"]["utmos"]:
             from utils.evaluation.utmos import LocalUTMOS
@@ -145,6 +148,7 @@ class MetricSuite:
             "metrics": self.metrics, "device": str(self.device), "resource_root": str(self.resource_root),
             "resources": self.resources, "dependencies": self.dependencies,
             "speech_metrics": {name: implementation.metadata() for name, implementation in self.speech_metrics.items()},
+            "dnsmos_device": self.dnsmos.device if self.metrics["non_intrusive"]["dnsmos"] else None,
             "dnsmos_providers": self.dnsmos.providers if self.metrics["non_intrusive"]["dnsmos"] else [],
             "parameters": {"si_sdr_zero_mean": True,
                            "bss": {**BSS_PARAMETERS, "backend": "numpy", "dtype": "float64", "compute_permutation": False},

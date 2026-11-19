@@ -64,7 +64,8 @@ def metric_suite_options(config, datasets):
     references = [reference for _, samples in datasets for sample in samples
                   for reference in sample.get("speaker_references", [])]
     return {"metrics": config["metrics"], "resource_root": config["resources"]["root"],
-            "device": config["runtime"]["metric_device"], "has_targets": has_targets,
+            "device": config["runtime"]["metric_device"], "dns_device": config["runtime"].get("metric_dns_device"),
+            "has_targets": has_targets,
             "has_multiple_targets": has_multiple,
             "has_enrollment": any(reference["enrollment"] for reference in references),
             "has_transcript": any(reference["transcript"] for reference in references)}
