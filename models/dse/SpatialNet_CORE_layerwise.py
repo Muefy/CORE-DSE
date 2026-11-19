@@ -1,10 +1,13 @@
 """SpatialNet-CORE 逐层标准模型，在粗提取器和每个 SpatialNet 层注入方向条件。
 
 双分支前端使用球谐编码、TF-GCA 和时间卷积 LGM，主干尺寸可配置。
+波形入口按参考麦的时频幅度归一化，重建前恢复原幅度尺度。
 """
 
 import copy
 import math
+import sys
+from pathlib import Path
 from typing import Optional, Tuple
 
 import torch
@@ -12,6 +15,11 @@ import torch.nn.init as init
 from torch import Tensor, nn
 from torch.nn import MultiheadAttention
 from torch.nn.parameter import Parameter
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from models.input_scaling import normalize_spatialnet_spectrum
 
 
 CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
@@ -1966,6 +1974,8 @@ class CORE(nn.Module):
         spatialnet_padding: str = "zeros",
         spatialnet_full_share: int = 0,
         spatialnet_encoder_kernel_size: int = 5,
+        *,
+        use_input_normalization: bool = True,
     ):
         """初始化双分支前端和逐层使用方向条件的 SpatialNet 主干。
 
@@ -1993,11 +2003,14 @@ class CORE(nn.Module):
             spatialnet_full_share: 从编号大于该值的层开始共享上一层的全频线性参数；
                 层编号从 0 开始，设为层数减 1 或更大时各层独立。
             spatialnet_encoder_kernel_size: 主干输入时间卷积编码器的卷积核大小。
+            use_input_normalization: 是否按参考麦时频幅度归一化并在输出恢复尺度。
 
         LGM 配置由启用的CE 条件融合块 和所有FE 条件融合块 共同使用，
         各 条件融合块 的模型参数相互独立。
         """
         super().__init__()
+        if not isinstance(use_input_normalization, bool):
+            raise ValueError("use_input_normalization 必须为布尔值")
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
         if stft_shift <= 0:
@@ -2033,6 +2046,7 @@ class CORE(nn.Module):
         self.stft_length = stft_length
         self.stft_shift = stft_shift
         self.n_channels = n_channels
+        self.use_input_normalization = use_input_normalization
         self.sample_rate = sample_rate
         self.spectral_ce_hidden_dim = spectral_ce_hidden_dim
         self.ipd_ce_hidden_dim = ipd_ce_hidden_dim
@@ -2197,6 +2211,9 @@ class CORE(nn.Module):
         """执行双分支和逐层方向融合，重建参考通道波形。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
+        input_scale = None
+        if self.use_input_normalization:
+            noisy_stft, input_scale = normalize_spatialnet_spectrum(noisy_stft)
         if target_dirs is None:
             raise ValueError("启用 SpatialNetLayer ConditionFusionBlock 时必须提供 target_dirs")
         condition_feature = self.condition_encoder(target_dirs).to(
@@ -2205,6 +2222,8 @@ class CORE(nn.Module):
         )
         fused_feature = self._extract_ce_feature_from_stft(noisy_stft, condition_feature)
         estimated_stft = self.spatial_net(fused_feature, condition_feature)
+        if input_scale is not None:
+            estimated_stft = estimated_stft * input_scale[:, 0]
         return self._get_istft(estimated_stft, original_length)
 
     def extra_repr(self) -> str:

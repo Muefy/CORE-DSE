@@ -4,6 +4,7 @@
 基于本项目既有 EaBNet 主干，按以下固定上游版本核对：
 https://github.com/Andong-Li-speech/EaBNet/blob/719f764bbc5128df8cf5eaf59d91e7a2a577939d/EaBNet.py
 采用 U²-Net、S-TCN 与复系数跨麦求和，每个输出源使用独立的一组滤波系数。
+默认在平方根幅度压缩域执行滤波，并在波形重建前还原复谱幅度。
 复杂度仅统计网络本体，不含 STFT、iSTFT 和末端复数波束形成的信号恢复。
 """
 
@@ -17,6 +18,7 @@ CODE_ROOT = Path(__file__).resolve().parents[2]
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from models.input_scaling import compress_eabnet_spectrum, restore_eabnet_spectrum
 from utils.bss_complexity import BSSComplexityProfiler
 
 
@@ -392,6 +394,7 @@ class EaBNetSeparator(nn.Module):
         n_channels: 混合音频的麦克风通道数，默认 6。
         max_sources: 分离头支持的最大目标数，默认 5。
         bf_type: 波束形成头，"lstm" 为 R-BF，"cnn" 为 C-BF。
+        use_magnitude_compression: 是否使用原版的平方根幅度压缩，默认开启。
 
     输入:
         mixture: [B, M, T] 实值混合波形。
@@ -409,6 +412,7 @@ class EaBNetSeparator(nn.Module):
         n_channels: int = 6,
         max_sources: int = 5,
         bf_type: str = "lstm",
+        use_magnitude_compression: bool = True,
     ):
         """初始化 U²-Net、时序嵌入和固定容量的多源滤波头。"""
         super().__init__()
@@ -427,6 +431,8 @@ class EaBNetSeparator(nn.Module):
             raise ValueError("stft_shift 不能大于 stft_length")
         if bf_type not in ("lstm", "cnn"):
             raise ValueError("bf_type 必须是 'lstm' 或 'cnn'")
+        if not isinstance(use_magnitude_compression, bool):
+            raise TypeError("use_magnitude_compression 必须为布尔值")
 
         self.stft_length = stft_length
         self.stft_shift = stft_shift
@@ -434,6 +440,7 @@ class EaBNetSeparator(nn.Module):
         self.n_channels = n_channels
         self.max_sources = max_sources
         self.bf_type = bf_type
+        self.use_magnitude_compression = use_magnitude_compression
         self.register_buffer("window", torch.sqrt(torch.hann_window(stft_length)))
 
         base_channels = 64
@@ -556,7 +563,7 @@ class EaBNetSeparator(nn.Module):
         return waveform.reshape(batch, sources, original_length)
 
     def forward(self, mixture: torch.Tensor, *, target_count: int) -> torch.Tensor:
-        """对混合波形执行 STFT、复数波束形成与逐源 iSTFT。"""
+        """对混合波形执行 STFT、幅度压缩、复数波束形成与逐源重建。"""
         if (
             isinstance(target_count, bool)
             or not isinstance(target_count, int)
@@ -571,7 +578,11 @@ class EaBNetSeparator(nn.Module):
         if samples <= self.stft_length // 2:
             raise ValueError("混合波形长度必须大于 STFT 反射填充长度")
         spectrum = self._get_stft(mixture)
+        if self.use_magnitude_compression:
+            spectrum = compress_eabnet_spectrum(spectrum)
         estimated = self._separate_spectrum(spectrum, target_count)
+        if self.use_magnitude_compression:
+            estimated = restore_eabnet_spectrum(estimated)
         return self._get_istft(estimated, samples)
 
 
@@ -588,6 +599,7 @@ if __name__ == "__main__":
             "n_channels": 6,  # 麦克风通道数。
             "max_sources": 5,  # 分离头支持的最大说话人数。
             "bf_type": "lstm",  # "lstm" 使用 R-BF，"cnn" 使用 C-BF。
+            "use_magnitude_compression": True,  # 是否在平方根幅度压缩域滤波。
         },
         "target_count": 2,  # 本次自检的已知说话人数。
         "self_check_samples": 1027,  # 自检输入的采样点数，用于验证原长恢复。

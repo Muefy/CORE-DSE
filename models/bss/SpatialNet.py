@@ -18,6 +18,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import MultiheadAttention, Parameter, init
 
+from models.input_scaling import normalize_spatialnet_spectrum
 from utils.bss_complexity import BSSComplexityProfiler
 
 
@@ -445,10 +446,8 @@ class SpatialNetSeparator(nn.Module):
         if mixture.shape[-1] <= self.stft_length // 2:
             raise ValueError("混合波形长度必须大于 STFT 反射填充长度")
         spectrum = self._get_stft(mixture)
-        # 按官方 frequency 设置，使用参考麦克风每个时频点的幅度归一化。
-        scale = spectrum[:, :1].abs() + 1e-6
-        normalized = (spectrum / scale).permute(0, 2, 3, 1)
-        features = torch.view_as_real(normalized).flatten(-2)
+        spectrum, scale = normalize_spatialnet_spectrum(spectrum)
+        features = torch.view_as_real(spectrum.permute(0, 2, 3, 1)).flatten(-2)
         batch, freqs, frames, _ = features.shape
         prediction = self.spatial_net(features).reshape(batch, freqs, frames, self.max_sources, 2)
         prediction = prediction[:, :, :, :target_count]

@@ -1,7 +1,12 @@
-"""SpatialNet-CORE 标准模型，仅在频谱和 IPD 的粗提取分支注入方向条件。"""
+"""SpatialNet-CORE 标准模型，仅在频谱和 IPD 的粗提取分支注入方向条件。
+
+波形入口按参考麦的时频幅度归一化，重建前恢复原幅度尺度。
+"""
 
 import copy
 import math
+import sys
+from pathlib import Path
 from typing import Optional, Tuple
 
 import torch
@@ -9,6 +14,11 @@ import torch.nn.init as init
 from torch import Tensor, nn
 from torch.nn import MultiheadAttention
 from torch.nn.parameter import Parameter
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from models.input_scaling import normalize_spatialnet_spectrum
 
 
 CONDITION_ENCODING_TYPES = ("spherical_harmonic",)
@@ -1089,6 +1099,7 @@ class CORE(nn.Module):
         temporal_kernel_size: 时间轴卷积核大小。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
         dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
+        use_input_normalization: 是否按参考麦时频幅度归一化并在输出恢复尺度。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1111,9 +1122,13 @@ class CORE(nn.Module):
         temporal_kernel_size: int = 5,
         conv_groups: int | None = 16,
         dropout: float = 0.0,
+        *,
+        use_input_normalization: bool = True,
     ):
         """初始化固定球谐编码、TF-GCA 和时间卷积 LGM 的双分支 CE。"""
         super().__init__()
+        if not isinstance(use_input_normalization, bool):
+            raise ValueError("use_input_normalization 必须为布尔值")
         encoding_type, conv_mode, frequency_kernel_size = "spherical_harmonic", "T-GConv", 3
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
@@ -1129,6 +1144,7 @@ class CORE(nn.Module):
         self.stft_length = stft_length
         self.stft_shift = stft_shift
         self.n_channels = n_channels
+        self.use_input_normalization = use_input_normalization
         self.ce_hidden_dim = ce_hidden_dim
         self.num_blocks = num_blocks
         self.spherical_order = spherical_order
@@ -1281,8 +1297,13 @@ class CORE(nn.Module):
         """执行方向融合、复频谱映射和参考通道波形重建。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
+        input_scale = None
+        if self.use_input_normalization:
+            noisy_stft, input_scale = normalize_spatialnet_spectrum(noisy_stft)
         fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
         estimated_stft = self.spatial_net(fused_feature)
+        if input_scale is not None:
+            estimated_stft = estimated_stft * input_scale[:, 0]
         return self._get_istft(estimated_stft, original_length)
 
     def extra_repr(self) -> str:

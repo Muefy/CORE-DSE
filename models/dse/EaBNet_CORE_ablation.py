@@ -1,14 +1,22 @@
 """实现支持分支消融、CE 旁路与 FE 投影的 EaBNet CORE-DSE 模型。
 
 当前版本在 EaBNet_CORE 的因果 CE 与 EaBNet 主干基础上，加入
-JNF_CORE_v1 的分支选择、原始特征旁路、DOA 编码和 FE 投影功能。
+JNF_CORE_v1 的分支选择、特征旁路、DOA 编码和 FE 投影功能。
+默认在平方根幅度压缩域提取特征并滤波，重建前还原复谱幅度。
 """
 
 import copy
 import math
+import sys
+from pathlib import Path
 
 import torch
 from torch import nn
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from models.input_scaling import compress_eabnet_spectrum, restore_eabnet_spectrum
 
 
 CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
@@ -1686,6 +1694,7 @@ class CORE(nn.Module):
         output_mode: str = "mimo",
         bf_type: str = "lstm",
         causal: bool = True,
+        use_magnitude_compression: bool = True,
     ):
         """初始化可配置的 CORE-DSE。
 
@@ -1695,8 +1704,7 @@ class CORE(nn.Module):
             sample_rate: 输入波形采样率，用于复指数 DOA 编码。
             n_channels: 输入麦克风通道数。
             use_spectral_branch: 是否启用频谱分支。
-            spectral_num_blocks: 频谱分支的 条件融合块 数量；为 0 时输出
-                原始特征。
+            spectral_num_blocks: 频谱分支的条件融合块数量；为 0 时直接输出实部和虚部。
             spectral_ce_hidden_dim: 频谱 CE 分支的特征通道数。
             use_ipd_branch: 是否启用 IPD 分支。
             ipd_num_blocks: IPD 分支的 条件融合块 数量；为 0 时输出原始特征。
@@ -1719,6 +1727,7 @@ class CORE(nn.Module):
             output_mode: EaBNet 输出模式，可选 "mimo" 或 "miso"。
             bf_type: EaBNet 波束形成头，可选 "lstm" 或 "cnn"。
             causal: 是否对两个 CE 分支的时间卷积使用左侧因果填充。
+            use_magnitude_compression: 是否使用原版的平方根幅度压缩，默认开启。
         """
         super().__init__()
         if stft_length <= 0:
@@ -1768,6 +1777,8 @@ class CORE(nn.Module):
             raise ValueError("频谱分支和 IPD 分支不能同时关闭")
         if not isinstance(causal, bool):
             raise TypeError(f"causal 必须是布尔值，当前为 {causal!r}")
+        if not isinstance(use_magnitude_compression, bool):
+            raise TypeError("use_magnitude_compression 必须为布尔值")
         if fe_projection_dim is not None:
             if (
                 not isinstance(fe_projection_dim, int)
@@ -1783,6 +1794,7 @@ class CORE(nn.Module):
         self.stft_shift = stft_shift
         self.n_channels = n_channels
         self.sample_rate = sample_rate
+        self.use_magnitude_compression = use_magnitude_compression
         self.spectral_ce_hidden_dim = spectral_ce_hidden_dim
         self.ipd_ce_hidden_dim = ipd_ce_hidden_dim
         self.spectral_num_blocks = spectral_num_blocks
@@ -2024,13 +2036,17 @@ class CORE(nn.Module):
         noisy_td: torch.Tensor,
         target_dirs: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """执行可选分支融合、EaBNet 空间滤波和波形重建。"""
+        """在配置的幅度域中执行可选分支融合与空间滤波，并重建波形。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
+        if self.use_magnitude_compression:
+            noisy_stft = compress_eabnet_spectrum(noisy_stft)
         fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
         if self.fe_input_projection is not None:
             fused_feature = self.fe_input_projection(fused_feature)
         estimated_stft = self.eabnet_backbone(fused_feature, noisy_stft)
+        if self.use_magnitude_compression:
+            estimated_stft = restore_eabnet_spectrum(estimated_stft)
         return self._get_istft(estimated_stft, original_length)
 
     def extra_repr(self) -> str:
@@ -2049,7 +2065,8 @@ class CORE(nn.Module):
             f"causal={self.causal}, output_mode={self.output_mode!r}, "
             f"bf_type={self.bf_type!r}, "
             f"ce_output_dim={self.ce_output_dim}, "
-            f"fe_input_dim={self.fe_input_dim}"
+            f"fe_input_dim={self.fe_input_dim}, "
+            f"use_magnitude_compression={self.use_magnitude_compression}"
         )
 
 

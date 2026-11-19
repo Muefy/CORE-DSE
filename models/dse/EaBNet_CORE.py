@@ -1,14 +1,22 @@
 """实现球谐条件双分支粗提取与 EaBNet 精细增强的标准 CORE-DSE 模型。
 
 CE 使用折叠 TF-GCA 和因果时间组卷积，EaBNet 使用 MIMO 与 LSTM 波束形成。
+默认在平方根幅度压缩域提取特征并滤波，重建前还原复谱幅度。
 保留独立的复杂度统计与固定 DOA 下的频域逐帧因果性自检。
 """
 
 import copy
 import math
+import sys
+from pathlib import Path
 
 import torch
 from torch import nn
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from models.input_scaling import compress_eabnet_spectrum, restore_eabnet_spectrum
 
 
 CONDITION_ENCODING_TYPES = ("spherical_harmonic",)
@@ -1287,6 +1295,7 @@ class CORE(nn.Module):
         frequency_kernel_size: 频率轴卷积核大小。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
         dropout: 两个 CE 分支中 TF-GCA 与 LGM 的丢弃概率。
+        use_magnitude_compression: 是否使用原版的平方根幅度压缩，默认开启。
 
     输入:
         noisy_td: [B, n_channels, samples] 多通道时域信号。
@@ -1310,6 +1319,7 @@ class CORE(nn.Module):
         frequency_kernel_size: int = 3,
         conv_groups: int | None = 16,
         dropout: float = 0.0,
+        use_magnitude_compression: bool = True,
     ):
         """构造固定双分支及因果 EaBNet 的标准模型。"""
         super().__init__()
@@ -1321,6 +1331,8 @@ class CORE(nn.Module):
             raise ValueError(f"n_channels 必须至少为 2，当前为 {n_channels}")
         if ce_hidden_dim <= 0:
             raise ValueError(f"ce_hidden_dim 必须为正数，当前为 {ce_hidden_dim}")
+        if not isinstance(use_magnitude_compression, bool):
+            raise TypeError("use_magnitude_compression 必须为布尔值")
 
         self.stft_length = stft_length
         self.stft_shift = stft_shift
@@ -1331,6 +1343,7 @@ class CORE(nn.Module):
         self.causal = True
         self.output_mode = "mimo"
         self.bf_type = "lstm"
+        self.use_magnitude_compression = use_magnitude_compression
         self.ce_output_dim = 2 * ce_hidden_dim
 
         self.register_buffer(
@@ -1472,11 +1485,15 @@ class CORE(nn.Module):
         noisy_td: torch.Tensor,
         target_dirs: torch.Tensor,
     ) -> torch.Tensor:
-        """执行双分支方向融合、EaBNet 空间滤波和波形重建。"""
+        """在配置的幅度域中执行方向融合和空间滤波，并重建波形。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
+        if self.use_magnitude_compression:
+            noisy_stft = compress_eabnet_spectrum(noisy_stft)
         fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
         estimated_stft = self.eabnet_backbone(fused_feature, noisy_stft)
+        if self.use_magnitude_compression:
+            estimated_stft = restore_eabnet_spectrum(estimated_stft)
         return self._get_istft(estimated_stft, original_length)
 
     def extra_repr(self) -> str:
@@ -1486,7 +1503,8 @@ class CORE(nn.Module):
             f"num_blocks={self.num_blocks}, conv_mode={self.conv_mode!r}, "
             f"causal={self.causal}, "
             f"ce_output_dim={self.ce_output_dim}, "
-            f"output_mode={self.output_mode!r}, bf_type={self.bf_type!r}"
+            f"output_mode={self.output_mode!r}, bf_type={self.bf_type!r}, "
+            f"use_magnitude_compression={self.use_magnitude_compression}"
         )
 
 
