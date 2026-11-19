@@ -1,6 +1,7 @@
-"""核验历史盲分离的匹配与音频，补算额外指标并保存配对转录。"""
+"""核验历史语音分离的配对与音频，补算额外指标并保存转录。"""
 
 import csv
+import json
 import os
 import shutil
 import sys
@@ -26,6 +27,7 @@ from utils.training.automatic_evaluation import _automatic_lock
 
 _SCORES = {"SpkSim", "WER", "UTMOS", "SIR", "SAR"}
 _SWITCHES = {"spksim", "wer", "utmos", "sir", "sar"}
+_MATCHING_BY_TASK = {"separation": "si_sdr", "doa_separation": "fixed"}
 _OUTPUT = output_directory("model")
 _METRICS = Path(_OUTPUT) / "metrics.csv"
 _TRANSCRIPTS = Path(_OUTPUT) / "transcripts.csv"
@@ -46,10 +48,11 @@ def _load_run(directory, snapshot):
         raise ValueError("补评目录必须是已发布的单模型测试集目录")
     state = info["outputs"]["model"]
     definition = state["prediction_definition"]
-    if definition["task"] != "separation" or any(
+    task = definition["task"]
+    if task not in _MATCHING_BY_TASK or any(
         state.get(field) != "completed" for field in ("inference_status", "evaluation_status")
     ):
-        raise ValueError("补评需要已完成推理和评估的盲分离输出")
+        raise ValueError("补评需要已完成推理和评估的盲分离或逐 DOA 分离输出")
     if state["manifest_sha256"] != snapshot[f"{_OUTPUT}/outputs.csv"]:
         raise ValueError("历史预测清单 SHA256 与已发布的 run.json 不一致")
     saved = yaml.safe_load((directory / "config.yaml").read_text(encoding="utf-8"))["outputs"]["model"]
@@ -57,10 +60,10 @@ def _load_run(directory, snapshot):
     if dataset["name"] != directory.name:
         raise ValueError("补评目录名与测试配置不一致")
     target_type = state["evaluation_target_type"]
-    samples = build_samples(dataset, "separation", for_evaluation=True, target_type=target_type)
-    identity = input_identity(dataset, samples, "separation", definition["count_conditioned"])
+    samples = build_samples(dataset, task, for_evaluation=True, target_type=target_type)
+    identity = input_identity(dataset, samples, task, definition["count_conditioned"])
     if identity["input_sha256"] != state["input_identity"]["input_sha256"]:
-        raise ValueError("当前混合或查询人数与历史预测输入不一致")
+        raise ValueError("当前混合或查询条件与历史预测输入不一致")
     by_id = {sample["sample_id"]: sample for sample in samples}
     annotations = {item["sample_id"]: item for item in state["annotations"]}
     evaluated = {item["sample_id"]: item for item in state["evaluation_samples"]}
@@ -78,8 +81,9 @@ def _load_run(directory, snapshot):
     return info, state, dataset, samples, indexed
 
 
-def _read_pairs(path, samples, indexed):
-    """把已保存的 SI-SDR 配对转换为参考顺序的原始预测记录。"""
+def _read_pairs(path, samples, indexed, task):
+    """核验历史配对，按参考说话人顺序返回原始预测记录。"""
+    matching = _MATCHING_BY_TASK[task]
     by_id = {sample["sample_id"]: sample for sample in samples}
     pairs = {sample_id: {} for sample_id in by_id}
     with path.open(encoding="utf-8-sig", newline="") as stream:
@@ -92,14 +96,17 @@ def _read_pairs(path, samples, indexed):
             prediction_index = int(row["prediction_index"])
             sample = by_id.get(sample_id)
             count = sample["target_count"] if sample is not None else 0
-            if (row["matching"] != "si_sdr" or int(row["target_count"]) != count
+            if (row["matching"] != matching or int(row["target_count"]) != count
                     or not (0 <= target_index < count and 0 <= prediction_index < count)
+                    or (matching == "fixed" and target_index != prediction_index)
                     or target_index in pairs[sample_id]):
-                raise ValueError(f"历史 SI-SDR 匹配无效：{sample_id}")
+                raise ValueError(f"历史 {matching} 配对无效：{sample_id}")
             prediction = indexed[sample_id][prediction_index]
             if (row["prediction_path"] != prediction["prediction_path"]
                     or row["target_path"] != sample["target_paths"][target_index]):
                 raise ValueError(f"匹配记录与历史预测、当前参考不一致：{sample_id}")
+            if matching == "fixed" and json.loads(row["speaker_doa_deg"]) != sample["speaker_doas_deg"][target_index]:
+                raise ValueError(f"历史固定配对方向与当前标注不一致：{sample_id}/{target_index}")
             pairs[sample_id][target_index] = prediction
     ordered = {}
     for sample_id, matches in pairs.items():
@@ -111,14 +118,14 @@ def _read_pairs(path, samples, indexed):
     return ordered
 
 
-def _score_sample(dataset, sample, predictions, suite):
+def _score_sample(dataset, sample, predictions, suite, task):
     """按既有排列计算额外指标，保留原始输出槽位作为逐目标元数据。"""
     mixture, targets = read_sample(sample, dataset)
     prediction = read_prediction_audio(predictions, sample)
     if any(waveform_sha256(waveform) != row["waveform_sha256"] for waveform, row in zip(prediction, predictions)):
         raise ValueError(f"预测波形在预检后发生变化：{sample['sample_id']}")
     rows = suite.evaluate(
-        prediction, targets, mixture, sample["sample_rate"], "separation",
+        prediction, targets, mixture, sample["sample_rate"], task,
         mixture_channel=dataset["target_channel"], speaker_references=sample["speaker_references"],
     )
     return [{"sample_id": sample["sample_id"], "prediction_index": predictions[row["target_index"]]["prediction_index"],
@@ -198,7 +205,7 @@ def _publish(directory, info, old_rows, new_rows, metadata, snapshot, *, score_n
 
 def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=4, checkpoint_samples=10, limit=None,
                           include_cer=False):
-    """补算盲分离测试指标和转录，支持分批续算和只读试算。"""
+    """补算分离测试指标和转录，支持分批续算和只读试算。"""
     for label, value in (("cpu_threads", cpu_threads), ("checkpoint_samples", checkpoint_samples)):
         if type(value) is not int or value < 1:
             raise ValueError(f"{label} 必须为正整数")
@@ -218,12 +225,13 @@ def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=
         snapshot = _snapshot(directory)
         print(f"[补评] 核验预测、参考和历史配对 {directory}", flush=True)
         info, state, dataset, samples, indexed = _load_run(directory, snapshot)
-        pairs = _read_pairs(directory / _OUTPUT / "target_mapping.csv", samples, indexed)
+        task = state["prediction_definition"]["task"]
+        pairs = _read_pairs(directory / _OUTPUT / "target_mapping.csv", samples, indexed, task)
         old_rows = read_metric_rows(directory / _METRICS)
         expected_pairs = {(sample_id, index, row["prediction_index"])
                           for sample_id, rows in pairs.items() for index, row in enumerate(rows)}
         if {(row["sample_id"], row["target_index"], row["prediction_index"]) for row in old_rows} != expected_pairs:
-            raise ValueError("历史逐目标结果与已保存的 SI-SDR 配对不一致")
+            raise ValueError("历史逐目标结果与已保存的配对不一致")
         metrics = {group: {name: name in selected for name in switches}
                    for group, switches in DEFAULT_METRICS.items()}
         enabled = {name for switches in metrics.values() for name, flag in switches.items() if flag}
@@ -255,7 +263,7 @@ def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=
             rows = read_json(path) if loaded else []
             loaded = loaded and all(row["status"] == "ok" for row in rows)
             if not loaded:
-                rows = [row for sample in batch for row in _score_sample(dataset, sample, pairs[sample["sample_id"]], suite)]
+                rows = [row for sample in batch for row in _score_sample(dataset, sample, pairs[sample["sample_id"]], suite, task)]
             _verify_batch(rows, batch, pairs, score_names=score_names)
             failed = next((row for row in rows if row["status"] != "ok"), None)
             if failed is not None:

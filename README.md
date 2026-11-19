@@ -89,7 +89,7 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 盲分离有参考时，按整段 SI-SDR 最优配对保存音频，`target_01`、`target_02` 等对应 CSV 中的参考说话人顺序，与逐 DOA 分离一致。无参考时按模型输出槽位保存。`outputs.csv` 保留模型的原始 `prediction_index`，文件路径指向实际保存的编号。单独评估可按当前参考重新计算配对，已有文件的编号由保存时的参考顺序决定。
 
-默认评估包括 SpkSim、WER 和 UTMOS。SpkSim 对比每路输出与标注指定的独立注册语音，WER 将 Whisper Large-v3 的英文转写与片段标注比较，UTMOS22 Strong 预测输出语音自然度。运行前按 [评估权重说明](utils/evaluation/pretrained/README.md) 准备权重。已完成的盲分离实验可用 [补评入口](scripts/inference/supplement_evaluation.py) 的 `args` 指定测试结果目录，复用保存的音频和配对，补算这三项及 SAR、SIR。
+默认评估包括 SpkSim、WER 和 UTMOS。SpkSim 对比每路输出与标注指定的独立注册语音，WER 将 Whisper Large-v3 的英文转写与片段标注比较，UTMOS22 Strong 预测输出语音自然度。运行前按 [评估权重说明](utils/evaluation/pretrained/README.md) 准备权重。已完成的盲分离和逐 DOA 分离实验可用 [补评入口](scripts/inference/supplement_evaluation.py) 的 `args` 指定测试结果目录，复用保存的音频和配对，补算这三项及 SAR、SIR。
 
 `model_output/transcripts.csv` 保存 WER 或 CER 成功计算时的参考文本和 ASR 转录，每条样本和目标占一行。配对字段沿用 `target_mapping.csv`，`speaker_index` 对应数据集中原始的说话人序号。CER 默认关闭，开启后复用同一 ASR 转写，以归一化后去掉空格的字符计数。
 
