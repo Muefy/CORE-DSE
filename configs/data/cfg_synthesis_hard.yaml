@@ -1,7 +1,7 @@
 paths:
   librispeech_root: /data/ssd1/wentao.hua/DataSet/LibriSpeech
   noise_root: /data/ssd1/wentao.hua/DataSet/DNS3_Noise
-  save_root: /data/ssd1/yifei.yang/Datasets/SimMC/${scene.name}  # 运行时追加 _3D_ArrayA
+  save_root: /data/ssd1/yifei.yang/Datasets/SimMC/${scene.name}  # 运行时按 array_id 追加后缀，如 _3D_ArrayC
 
 dataset:
   splits: [train, valid, test]  # 仅生成测试集时改为 [test]
@@ -10,9 +10,9 @@ dataset:
   noise_split_ratios: [0.8, 0.1, 0.1]  # 按 train、valid、test 划分噪声文件
 
 array:
-  array_id: A  # A 六麦圆阵、B 八麦矩形阵或 custom
+  array_id: A  # 可选 A（6 麦）、B（8 麦）、C（4 麦）、D（2 麦）、E（6 麦）或 custom
   microphone_positions_m: null  # custom 时填写按通道顺序排列的 [x, y, z] 坐标
-  array_height: [0.5, 2.0]  # 阵列中心高度范围，单位米
+  array_height: [0.5, 2.0]  # 阵列参考原点高度范围，单位米
 
 scene:
   name: Hard  # 输出目录的场景名
