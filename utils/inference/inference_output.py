@@ -1,4 +1,4 @@
-"""统一输出目录与测试集自适应编号，原子发布清单并校验槽位及 PCM16 音频。"""
+"""统一音频编号和参考顺序，原子发布清单并校验槽位及 PCM16 音频。"""
 
 import csv
 import json
@@ -43,6 +43,39 @@ def _replace(temporary, path):
             if attempt == 50:
                 raise
             time.sleep(0.02)
+
+
+def save_prediction_audio(folder, stem, sample, prediction, targets=None):
+    """暂存并回读 PCM16 输出，按可用参考的 SI-SDR 配对命名，保留原始槽位记录。"""
+    count = len(prediction)
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = [folder / (f"{stem}_target_{index + 1:02d}.wav" if count > 1 else f"{stem}_enhanced.wav")
+             for index in range(count)]
+    temporary_paths = [path.with_name(f".{path.name}.tmp") for path in paths]
+    rows, pcm = [], []
+    for index, (temporary, waveform) in enumerate(zip(temporary_paths, prediction)):
+        sf.write(temporary, waveform, sample["sample_rate"], subtype="PCM_16", format="WAV")
+        decoded, rate = sf.read(temporary, dtype="float32", always_2d=True)
+        if (decoded.shape != (sample["num_samples"], 1) or rate != sample["sample_rate"]
+                or not np.isfinite(decoded).all()):
+            raise ValueError("PCM16 输出回读失败")
+        if targets is not None:
+            pcm.append(decoded[:, 0])
+        rows.append({"sample_id": sample["sample_id"], "prediction_index": index,
+                     "prediction_count": count, "mixture_path": sample["mixture_path"],
+                     "sample_rate": rate, "num_samples": sample["num_samples"],
+                     "waveform_sha256": waveform_sha256(decoded[:, 0]), "output_peak": float(np.max(np.abs(waveform))),
+                     "clipped_samples": int(np.count_nonzero((waveform > 32767 / 32768) | (waveform < -1.0)))})
+    permutation = range(count)
+    if targets is not None:
+        from utils.evaluation.validation_metrics import match_predictions
+
+        # 评估比较的是落盘后的 PCM16 波形，因此用同样的回读数据确定文件编号。
+        _, permutation = match_predictions(np.stack(pcm), targets)
+    for path, index in zip(paths, permutation):
+        _replace(temporary_paths[index], path)
+        rows[index]["prediction_path"] = str(path.resolve())
+    return rows
 
 
 def write_json(path, payload):

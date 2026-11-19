@@ -87,6 +87,8 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 `audio/` 中的音频按完整测试 CSV 的样本顺序从 1 编号，位数由该测试集的样本总数决定：1000 条使用 `0001_enhanced.wav` 至 `1000_enhanced.wav`，多目标输出对应 `0001_target_01.wav` 等。多 GPU 和各输出分支共用相同的样本编号，清单中的原始 `sample_id` 保持不变。
 
+盲分离有参考时，按整段 SI-SDR 最优配对保存音频，`target_01`、`target_02` 等对应 CSV 中的参考说话人顺序，与逐 DOA 分离一致。无参考时按模型输出槽位保存。`outputs.csv` 保留模型的原始 `prediction_index`，文件路径指向实际保存的编号。单独评估可按当前参考重新计算配对，已有文件的编号由保存时的参考顺序决定。
+
 测试集目录中的 `summary.csv` 和 `summary.txt` 按 PESQ、ESTOI、SDR 系列、SAR、SIR、DNSMOS 系列、NISQA 系列、SRMR 排列；文本指标保留四位小数。`overall.txt` 仅展示主模型的总体结果，ESTOI 转为百分数，带单位的信号指标标注 dB，数值保留两位小数。
 
 ### 定向模型与旧版本参数

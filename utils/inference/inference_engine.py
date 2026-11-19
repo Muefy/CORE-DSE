@@ -1,4 +1,4 @@
-"""按完整测试集自适应编号发布各输出分支，隔离推理和评估并汇总运行进度。"""
+"""按测试集编号和参考顺序发布音频，隔离推理和评估并汇总运行进度。"""
 
 import inspect
 import copy
@@ -19,18 +19,16 @@ from pathlib import Path
 
 import numpy as np
 import psutil
-import soundfile as sf
 import torch
 
 from utils.inference.inference_config import absolute_path, load_inference_config, read_json, write_yaml
-from utils.inference.inference_data import (audio_identity, build_samples, file_sha256, input_identity,
-                                             read_sample, waveform_sha256)
+from utils.inference.inference_data import audio_identity, build_samples, file_sha256, input_identity, read_sample
 from utils.inference.inference_launcher import map_device_tokens
 from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_output, prepare_evaluation
 from utils.evaluation.evaluation_output import rebuild_summary
 from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
-from utils.inference.inference_output import audio_sample_stems, output_directory, publish_output, write_json
+from utils.inference.inference_output import audio_sample_stems, output_directory, publish_output, save_prediction_audio, write_json
 from utils.inference.inference_progress import InferenceProgress
 from utils.runtime.processes import collect_processes, process_identity, terminate_processes
 
@@ -161,7 +159,8 @@ def _run_worker(entry, model_class, probe_class, expected_task, spec):
         for dataset, samples in spec["datasets"]:
             records[dataset["name"]] = {name: [] for name in config["output_names"]}
             for sample in samples:
-                mixture, _ = read_sample(sample, dataset, load_targets=False)
+                order_by_reference = expected_task == "separation" and len(sample["target_paths"]) > 1
+                mixture, targets = read_sample(sample, dataset, load_targets=order_by_reference)
                 if adapter is None:
                     outputs = {"model": _forward(model, mixture, sample, expected_task, device)}
                 else:
@@ -172,23 +171,10 @@ def _run_worker(entry, model_class, probe_class, expected_task, spec):
                     with torch.inference_mode():
                         values = adapter.forward_outputs(torch.from_numpy(mixture).unsqueeze(0).to(device), query, config["output_names"])
                     outputs = {name: value.detach().cpu().float().numpy() for name, value in values.items()}
+                stem = spec["audio_stems"][dataset["name"]][sample["sample_id"]]
                 for name, prediction in outputs.items():
-                    for index, waveform in enumerate(prediction):
-                        suffix = "_enhanced.wav" if len(prediction) == 1 else f"_target_{index+1:02d}.wav"
-                        stem = spec["audio_stems"][dataset["name"]][sample["sample_id"]]
-                        path = Path(spec["run_dir"]) / dataset["name"] / output_directory(name) / "audio" / (stem + suffix)
-                        path.parent.mkdir(parents=True, exist_ok=True)
-                        temporary = path.with_name("." + path.name + ".tmp")
-                        sf.write(temporary, waveform, sample["sample_rate"], subtype="PCM_16", format="WAV")
-                        decoded, rate = sf.read(temporary, dtype="float32", always_2d=True)
-                        if decoded.shape != (sample["num_samples"], 1) or rate != sample["sample_rate"] or not np.isfinite(decoded).all():
-                            raise ValueError("PCM16 输出回读失败")
-                        os.replace(temporary, path)
-                        records[dataset["name"]][name].append({"sample_id": sample["sample_id"], "prediction_index": index,
-                            "prediction_count": len(prediction), "mixture_path": sample["mixture_path"], "prediction_path": str(path.resolve()),
-                            "sample_rate": sample["sample_rate"], "num_samples": sample["num_samples"],
-                            "waveform_sha256": waveform_sha256(decoded[:, 0]), "output_peak": float(np.max(np.abs(waveform))),
-                            "clipped_samples": int(np.count_nonzero((waveform > 32767/32768) | (waveform < -1.0)))})
+                    folder = Path(spec["run_dir"]) / dataset["name"] / output_directory(name) / "audio"
+                    records[dataset["name"]][name].extend(save_prediction_audio(folder, stem, sample, prediction, targets))
                 # 每条 mixture 的所有输出回读校验通过后，才记一个完成项。
                 counter.write(b"\x01")
                 print(f"worker={spec['rank']} dataset={dataset['name']} sample_id={sample['sample_id']} outputs={list(outputs)}", flush=True)
@@ -313,7 +299,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
     if config["mode"] == "evaluate":
         prior = read_json(run / config["datasets"][0]["name"] / "run.json")
         conditioned = prior["outputs"][config["output_names"][0]]["prediction_definition"]["count_conditioned"]
-    target_type = config.get("target_type") if config["mode"] != "infer" else None
+    target_type = config.get("target_type") if config["mode"] != "infer" or task == "separation" else None
     datasets = [(dataset, build_samples(dataset, task, target_type=target_type)) for dataset in config["datasets"]]
     if parameter is not None and parameter.default is inspect.Parameter.empty and any(sample["target_count"] is None for _, samples in datasets for sample in samples):
         raise ValueError("当前模型要求 target_count，无标签数据必须显式提供")
