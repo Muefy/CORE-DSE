@@ -49,11 +49,11 @@ metrics:
 
   text:
     wer: true  # Whisper Large-v3 英文转写与片段真值的词错误率
-    cer: false  # 复用同一转写，计算去除空格后的字符错误率
+    cer: true  # 复用同一转写，计算去除空格后的字符错误率
 
   separation:
-    sir: false  # SIR，仅真实多源分离参考适用
-    sar: false  # SAR，仅真实多源分离参考适用
+    sir: true  # SIR，仅真实多源分离参考适用
+    sar: true  # SAR，仅真实多源分离参考适用
 
   non_intrusive:
     dnsmos: true  # DNSMOS 的 OVRL、SIG、BAK、P808 四项
