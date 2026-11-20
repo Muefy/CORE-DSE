@@ -28,7 +28,7 @@ from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_out
 from utils.evaluation.evaluation_output import rebuild_summary
 from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
-from utils.inference.inference_output import audio_sample_stems, output_directory, publish_output, save_prediction_audio, write_json
+from utils.inference.inference_output import audio_sample_stems, output_directory, prediction_filenames, publish_output, save_prediction_audio, write_json
 from utils.inference.inference_progress import InferenceProgress
 from utils.runtime.processes import collect_processes, process_identity, terminate_processes
 
@@ -288,14 +288,15 @@ def _staged_dse_output(directory, worker_output, rows, samples):
     """统一历史 DSE worker 的暂存目录和音频编号。"""
     staged = directory / worker_output
     stems = audio_sample_stems(samples)
+    samples_by_id = {sample["sample_id"]: sample for sample in samples}
     names = []
     for row in rows:
         source = Path(row["prediction_path"])
         if source.parent != staged / "audio":
             raise ValueError("冻结 DSE worker 的音频越过暂存目录")
-        stem = stems[row["sample_id"]]
-        filename = (f"{stem}_target_{row['prediction_index'] + 1:02d}.wav"
-                    if row["prediction_count"] > 1 else f"{stem}_enhanced.wav")
+        sample_id = row["sample_id"]
+        filenames = prediction_filenames(stems[sample_id], samples_by_id[sample_id], row["prediction_count"])
+        filename = filenames[row["prediction_index"]]
         names.append((source, filename))
     if all(source.name == name for source, name in names):
         return staged

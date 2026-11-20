@@ -8,7 +8,7 @@ checkpoint:
 input:
   csv_path: null  # CORE_DSE 标准 test.csv
   sample_id: null  # 标准索引中的样本编号，保留字符串前导零
-  target_type: null  # null 读取 CSV，或从 annotations.jsonl 选择 dry、early_reb
+  target_type: null  # null 读取 CSV，或从 annotations.jsonl 选择 early_reb、direct、dry
 
 scan:
   azimuth: [0.0, 359.0, 1.0]  # 起点、终点、步长，或一个固定角

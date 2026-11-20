@@ -43,6 +43,12 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 
 核对 YAML 中的素材路径，在 [generate_dataset.py](data/generate_dataset.py) 顶部用 `config_path` 选择场景后运行。合成结果保存到 `/data/ssd1/yifei.yang/Datasets/SimMC/` 下对应的输出目录。各划分的 CSV 通过相对路径指向混合和目标音频，注册语音与词级标注另有索引。
 
+合成的 `acoustics.target_type` 是有序列表，默认 `[early_reb, direct]`，也可显式加入 `dry`。主 CSV 使用首种参考，`annotations.jsonl` 保存每种参考的路径。直达声和混合共享 Mic 0 的传播时基，保留距离衰减及所用声学后端的频率响应。
+
+音频按划分总数补齐样本编号。例如 1,000 条测试样本使用 `0001` 至 `1000`。混合放在 `test/mixture/0001_mix.wav`，参考放在 `test/reference/direct/speaker_00/0001_ref_01.wav` 等位置。注册语音和对应清单位于同一划分，合成参数、场景明细和复现入口分别保存在根目录的 `generation_info.json`、`synthesis_metadata.jsonl` 和 `codes/`。
+
+含 `test` 的合成完成后自动评估 Mic 0 混合。各参考的波形指标、共享指标和运行记录写入 `test/evaluation/`，摘要写入 `test/summary.txt` 和 `test/overall.txt`。评估最多使用四张可见 GPU，以 `evaluation.min_free_vram_gib` 筛选剩余显存。缺少符合条件的设备时记录待运行状态，可用 [evaluate_test_mixture.py](scripts/inference/evaluate_test_mixture.py) 补跑。
+
 素材选择会检查实际读取窗口。噪声窗口静音时由 `annotation.noise_max_retries` 限制重选次数；混合语音在同一说话人内用 `speech_max_retries` 重选完整词窗口；注册窗口用 `enrollment_max_retries` 检查真实内容及所选 WAV 编码后的能量，仍保持注册录音与混合录音互斥。`runtime.sample_max_retries` 只处理既定场景的 RIR 渲染，`diffuse_max_retries` 独立处理扩散噪声渲染；`output_max_retries` 处理目标量化静音或末词到达越界，只重选对应说话人的片段。重试耗尽会明确失败，文件身份变化、解码错误、配置错误及写盘错误不会作为静音候选跳过。
 
 卷积前还会检查源在当前响应及输出截窗下的实际可达区间，防止仅位于被截掉尾部的声音通过 FFT 舍入残差伪装成有效能量；此类问题在输出重试上限内只重选对应语音或点噪声素材。
@@ -61,7 +67,7 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 
 需要实时表格时，应在 tmux 中直接运行队列命令，不在外层套 `tee`；`tee` 会使输出成为管道，从而采用周期文本。每次尝试仍独立保存调度目录下的 `attempts/<任务标识>/<尝试编号>/worker.log`，日志去除终端控制序列，便于直接阅读。训练结束后的自动推理评估沿用原流程，评估结束后执行下一项；评估失败会记录原因，训练失败会停止队列。
 
-训练 YAML 的 `target_type` 同时控制训练、验证和 Probe 两阶段的监督目标。`dry` 读取对齐干声，`early_reb` 读取早期混响，两者都通过原 CSV 所在目录的 `annotations.jsonl` 定位 WAV。`null` 或省略时按主 CSV 的 `target_paths` 读取，适用于只有主索引的数据。更换监督类型时启动新实验。训练结束后的自动测试使用实验记录的同一目标类型。
+训练 YAML 的 `target_type` 同时控制训练、验证和 Probe 两阶段的监督目标。`early_reb` 为早期混响，`direct` 为参考麦处的直达声，`dry` 为对齐干声。三种类型都通过 CSV 所在目录的 `annotations.jsonl` 定位 WAV。`null` 或省略时按主 CSV 的 `target_paths` 读取，适用于只有主索引的数据。更换监督类型时启动新实验。训练结束后的自动测试使用实验记录的同一目标类型。
 
 训练 YAML 的 `trainer.checkpoint_interval_ratio` 控制周期权重的保留比例，范围为 `(0,1]`，默认或省略时为 `0.1`（每 10%）；`0.05` 表示每 5%，`0.2` 表示每 20%。各比例位置对应的 epoch 向上取整，并始终保留最后一轮。完整续训断点 `progress.tar` 仍每轮更新，验证榜单的 `keep_top_k` 独立生效。Probe 配置中的该参数仅控制底座阶段 stage1；阶段二仍为每个 head 保留唯一 MSE-best。旧冻结实验续训仍使用原有的 10% 策略，调整比例需新建实验。
 
@@ -81,19 +87,19 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 ### 推理与评估
 
-在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。DNSMOS 和 NISQA 权重随项目提供，来源和校验值见 [评估权重说明](utils/evaluation/pretrained/README.md)。手动评估通过顶层 `target_type` 选择 `dry`、`early_reb` 或 `null`。`dry` 和 `early_reb` 从测试 CSV 同目录的 `annotations.jsonl` 读取参考，`null` 使用 CSV 的目标路径。自动测试使用同一份推理配置确定测试集，并以训练实验记录的 `target_type` 为参考选择。显式选择参考类型需要支持该功能的冻结推理入口。
+在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。DNSMOS 和 NISQA 权重随项目提供，来源和校验值见 [评估权重说明](utils/evaluation/pretrained/README.md)。手动评估通过顶层 `target_type` 选择 `early_reb`、`direct`、`dry` 或 `null`。指定参考类型时从测试 CSV 同目录的 `annotations.jsonl` 读取参考，`null` 使用 CSV 的目标路径。自动测试使用同一份推理配置确定测试集，并以训练实验记录的 `target_type` 为参考选择。显式选择参考类型需要支持该功能的冻结推理入口。
 
 推理结果按 `<权重名>_outputs/<测试集名称>/<输出名>_output/` 保存，例如 `Easy_2D_ArrayA/model_output/` 和 `Easy_2D_ArrayA/probe_ce_output/`。`datasets[].name: auto` 从 CSV 所属数据集目录取名，跳过 `test` 等划分目录；也可显式指定唯一名称。配置中的 `output_names` 仍填写 `model`、`probe_ce` 等逻辑名称。
 
-`audio/` 中的音频按完整测试 CSV 的样本顺序从 1 编号，位数由该测试集的样本总数决定：1000 条使用 `0001_enhanced.wav` 至 `1000_enhanced.wav`，多目标输出对应 `0001_target_01.wav` 等。多 GPU 和各输出分支共用相同的样本编号，清单中的原始 `sample_id` 保持不变。
+`audio/` 中的音频按完整测试 CSV 的样本顺序从 1 编号，位数由该测试集的样本总数决定。1000 条的单路输出使用 `0001_est_01.wav` 至 `1000_est_01.wav`，提取原场景第 03 位说话人使用 `0001_est_03.wav`。多 GPU 和各输出分支共用相同的样本编号，清单中的原始 `sample_id` 保持不变。
 
-盲分离有参考时，按整段 SI-SDR 最优配对保存音频，`target_01`、`target_02` 等对应 CSV 中的参考说话人顺序，与逐 DOA 分离一致。无参考时按模型输出槽位保存。`outputs.csv` 保留模型的原始 `prediction_index`，文件路径指向实际保存的编号。单独评估可按当前参考重新计算配对，已有文件的编号由保存时的参考顺序决定。
+盲分离有参考时，按整段 SI-SDR 最优配对保存音频，`est_01`、`est_02` 等对应 CSV 中的参考说话人顺序，与逐 DOA 分离一致。无参考时按模型输出槽位保存。`outputs.csv` 保留模型的原始 `prediction_index`，文件路径指向实际保存的编号。单独评估可按当前参考重新计算配对，已有文件的编号由保存时的参考顺序决定。
 
 默认评估包括 SpkSim、WER 和 UTMOS。SpkSim 对比每路输出与标注指定的独立注册语音，WER 将 Whisper Large-v3 的英文转写与片段标注比较，UTMOS22 Strong 预测输出语音自然度。运行前按 [评估权重说明](utils/evaluation/pretrained/README.md) 准备权重。已完成的盲分离和逐 DOA 分离实验可用 [补评入口](scripts/inference/supplement_evaluation.py) 的 `args` 指定测试结果目录，复用保存的音频和配对，补算这三项及 SAR、SIR。
 
 已保存 `model_output/audio` 和 `outputs.csv` 的 DSE 测试结果可用 [PASE 后处理入口](scripts/inference/infer_postfilter.py) 增强。通过 `args["audio_dirs"]` 指定一个或多个源音频目录，`models` 默认为 `unipase_ft`，还可选 `unipase_official`、`stupase_ft`、`stupase_official`。在 g12 上默认从 `/data/ssd1/yifei.yang/EXP_Results/SimMC/DSE_Postfilters` 加载推理包。使用 StuPASE 时，按包内说明补装 `torchdiffeq==0.2.5`、`x-transformers==2.14.2` 和 `einx==0.3.0`。CUDA 多卡按混合样本分片，每个设备加载一个实例。
 
-各模型在源测试集目录的 `postfilter_output/<模型>/` 下保存一份 `model_output/{audio/,outputs.csv}`，保留文件名和预测槽位。`evaluations/{early_reb,dry}/` 根据源配置分别评分，共用同一份增强 WAV。总体结果见 `overall.txt`，来源、权重和阶段状态见 `run.json`，运行进度见 `run.log`。同配置重跑会先校验增强音频，再补跑缺失的评估。设置 `limit` 可试跑前若干条混合样本，结果存入 `postfilter_output/smoke_<限额>/`。
+各模型在源测试集目录的 `postfilter_output/<模型>/` 下保存一份 `model_output/{audio/,outputs.csv}`，保留文件名和预测槽位。`evaluations/<参考类型>/` 按数据集已生成的参考分别评分，共用同一份增强 WAV。总体结果见 `overall.txt`，来源、权重和阶段状态见 `run.json`，运行进度见 `run.log`。同配置重跑会先校验增强音频，再补跑缺失的评估。设置 `limit` 可试跑前若干条混合样本，结果存入 `postfilter_output/smoke_<限额>/`。
 
 `model_output/transcripts.csv` 保存 WER 或 CER 成功计算时的参考文本和 ASR 转录，每条样本和目标占一行。配对字段沿用 `target_mapping.csv`，`speaker_index` 对应数据集中原始的说话人序号。CER 默认关闭，开启后复用同一 ASR 转写，以归一化后去掉空格的字符计数。
 

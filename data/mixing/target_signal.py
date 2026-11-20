@@ -1,7 +1,9 @@
-"""卷积各源波形，生成保留相对时延的早期混响参考和干声参考。"""
+"""在参考麦克风的混合时基生成早期混响、直达声和干声参考。"""
 
 import numpy as np
 from scipy import signal
+
+from data.output.audio_paths import REFERENCE_TYPES
 
 
 def finite_array(value, name, ndim):
@@ -36,17 +38,17 @@ def convolve_audio(audio, rir):
     return finite_array(result[:, : waveform.shape[0]], "卷积波形", 2)
 
 
-def selected_target_types(mode):
-    """返回需保存的参考类型，首项供六列主清单使用。"""
-    if mode == "both":
-        return ("early_reb", "dry")
-    if mode in ("early_reb", "dry"):
-        return (mode,)
-    raise ValueError(f"未知目标输出模式：{mode!r}")
+def selected_target_types(types):
+    """校验有序参考列表，返回目标类型及主清单使用的首项。"""
+    if (not isinstance(types, list) or not types
+            or any(not isinstance(kind, str) or kind not in REFERENCE_TYPES for kind in types)
+            or len(set(types)) != len(types)):
+        raise ValueError("target_type 必须是由 early_reb、direct、dry 组成的非空无重复列表")
+    return tuple(types)
 
 
-def make_targets(audio, rir, config):
-    """根据输出模式生成 Mic_0 参考，返回各类波形和共同相对时延。"""
+def make_targets(audio, rir, config, *, direct_rir=None):
+    """生成所选 Mic 0 参考和早期混响、干声使用的首个显著到达点。"""
     waveform = finite_array(audio, "源波形", 1)
     impulse = finite_array(rir, "参考麦 RIR", 1)
     delay = first_significant_index(impulse, config.get("significant_threshold", 1e-4))
@@ -55,6 +57,9 @@ def make_targets(audio, rir, config):
         raise ValueError("参考麦首个显著到达点超出输出长度")
     kinds = selected_target_types(config["target_type"])
     targets = {}
+    if "direct" in kinds:
+        direct = finite_array(direct_rir, "参考麦直达 RIR", 1)
+        targets["direct"] = convolve_audio(waveform, direct[None, :])[0]
     if "dry" in kinds:
         target = np.zeros_like(waveform)
         target[delay:] = waveform[:length]

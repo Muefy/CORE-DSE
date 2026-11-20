@@ -1,4 +1,4 @@
-"""组装全源混响、SIR/SNR、early/dry 标签及共同 RMS 与峰值电平控制。"""
+"""组装全源混响和各类参考，应用共同的 SIR、SNR、RMS 与峰值电平控制。"""
 
 import math
 
@@ -52,7 +52,8 @@ def _require_reachable_audio(audio, impulse, name, source_kind, speaker_index=No
     _source_energy(audio[:reachable], f"{name} 的因果可达来源区间", source_kind, speaker_index)
 
 
-def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions, noise_type="point", *, diffuse_rng=None):
+def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions,
+                  noise_type="point", *, diffuse_rng=None, direct_rirs=None):
     """按固定源顺序返回 float32 混合、全源参考和可序列化电平诊断。"""
     speaker_audio = finite_array(speaker_audio, "全部源波形", 2)
     noise = finite_array(noise, "外部噪声", 1)
@@ -84,6 +85,11 @@ def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions
         energy(noise, "原始外部噪声")
     speech = []
     kinds = selected_target_types(config["target_type"])
+    has_direct = "direct" in kinds
+    if has_direct:
+        direct_rirs = finite_array(direct_rirs, "各说话人的参考麦直达 RIR", 2)
+        if direct_rirs.shape != (speaker_count, rir.shape[-1]):
+            raise ValueError("直达 RIR 的说话人数量与长度必须与完整 RIR 一致")
     target_signals = {kind: [] for kind in kinds}
     delays = []
     for index, audio in enumerate(speaker_audio):
@@ -95,7 +101,10 @@ def build_mixture(speaker_audio, noise, rir, scene, config, rng, array_positions
                                  delay=target_delay)
         full = convolve_audio(audio, rir[:, index])
         _source_energy(full[0], f"第 {index} 个完整混响 Mic_0", "speech", index)
-        speaker_targets, delay = make_targets(audio, rir[0, index], config)
+        direct_rir = direct_rirs[index] if has_direct else None
+        if has_direct:
+            _require_reachable_audio(audio, direct_rir, f"第 {index} 个直达声参考", "speech", index)
+        speaker_targets, delay = make_targets(audio, reference_rir, config, direct_rir=direct_rir)
         for kind in kinds:
             target = speaker_targets[kind]
             _source_energy(target, f"第 {index} 个 {kind} 参考", "speech", index)

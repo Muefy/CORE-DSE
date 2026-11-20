@@ -6,6 +6,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from data.audio.audio_quality import UnusableAudioError, require_audio_energy
 from data.audio.waveform_preparation import read_enrollment_waveform, read_speech_waveform
 from data.audio.word_timestamps import read_word_timestamps
+from data.output.audio_paths import sample_number
 from data.runtime.random_seed import make_rng, stage_seed
 
 
@@ -231,6 +232,6 @@ def plan_aligned_speech(records, word_timestamps, speaker_id, slot, ids, config,
             segments.append(segment_record(record, start, end - start))
             _attach_words(words, original_words, first, stop, start, offset)
             offset += end - start
-    raise UnusableAudioError(f"{split}/{index + 1:06d} 说话人 {speaker_id!r} 在 "
+    raise UnusableAudioError(f"{split}/{sample_number(index + 1, config['num_samples'])} 说话人 {speaker_id!r} 在 "
                              f"{config['speech_max_retries']} 次内无法拼接 {frames} 个采样点的非静音完整词语音；"
                              f"最后拒绝候选：{failures[-3:]}")

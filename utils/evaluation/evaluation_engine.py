@@ -178,6 +178,31 @@ def evaluate_sample(task, dataset, sample, rows, suite):
     return mapping, metrics
 
 
+def evaluate_mixture_sample(dataset, sample, suite):
+    """一次读取 Mic 0，再按实际参考类型逐路评分并共用场景结果。"""
+    mixture, _ = read_sample(sample, dataset, load_targets=False)
+    targets_by_type = {}
+    for kind, paths in sample["target_paths_by_type"].items():
+        targets = []
+        for path in paths:
+            audio, rate = sf.read(path, dtype="float32", always_2d=True)
+            if (rate != sample["sample_rate"] or audio.shape != (sample["num_samples"], 1)
+                    or not np.isfinite(audio).all() or not np.any(audio)):
+                raise ValueError(f"{kind} 参考采样率、形状或波形无效：{path}")
+            targets.append(audio[:, 0])
+        targets_by_type[kind] = np.stack(targets)
+    paired, scene, speaker = suite.evaluate_mixture(
+        mixture[dataset["target_channel"]], targets_by_type, sample["sample_rate"], sample["speaker_references"],
+    )
+
+    def annotate(rows):
+        """为同一条混合的各项结果增加样本身份。"""
+        return [{"sample_id": sample["sample_id"], "prediction_index": 0, **row} for row in rows]
+
+    return {"paired": {kind: annotate(rows) for kind, rows in paired.items()},
+            "scene": annotate(scene), "speaker": annotate(speaker)}
+
+
 def write_evaluation(dataset_dir, output_name, mapping, metrics):
     """由评估主进程发布配对、指标、转录和失败诊断。"""
     directory = Path(dataset_dir)

@@ -46,7 +46,7 @@ scene:
 
 acoustics:
   rir_mode: null  # 使用房型指定的后端，hybrid 包含射线追踪
-  target_type: both  # dry 对齐干声、early_reb 早期混响，both 保存两套
+  target_type: [early_reb, direct]  # 按列表生成早混、直达声或对齐干声 dry，首项用于主 CSV
   early_ms: 50.0
   significant_threshold: 0.0001  # 首个显著 RIR 采样点的相对阈值
   sound_speed: 343.0
@@ -76,6 +76,11 @@ runtime:
   sample_max_retries: 10
   diffuse_max_retries: 10  # 保留素材与场景，仅重试扩散噪声渲染
   output_max_retries: 10  # 量化或到达保护失败时重选对应说话人片段
+
+evaluation:
+  enabled: true  # 合成包含 test 时，发布清单后评估 Mic 0 混合
+  min_free_vram_gib: 8.0  # 每张评估 GPU 的最低剩余显存，最多使用四张
+  resource_root: null  # null 使用项目的 utils/evaluation/pretrained
 
 train:
   paths:

@@ -45,7 +45,7 @@ data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Easy_2D_ArrayA
 exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Easy_2D_ArrayA
 # exp_root: /data/ssd1/yifei.yang/from_g12_ssd1/EXP_Results/SimMC/Easy_2D_ArrayA
 
-target_type: early_reb  # 训练和验证共用：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
+target_type: early_reb  # 训练和验证共用：early_reb 早期混响、direct 直达声、dry 对齐干声，null 读取 CSV 的目标
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径

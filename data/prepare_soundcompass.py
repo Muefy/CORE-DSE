@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 from contextlib import ExitStack
-from copy import copy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,7 +18,7 @@ args = {
     "output_root": "/data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA_SoundCompass",  # 待创建的 SoundCompass 数据根目录。
     "splits": ("train", "valid", "test"),  # 重新生成参考的划分。
     "sample_limit": None,  # 每个划分的样本上限，None 使用该划分全部样本。
-    "qa_samples": 3,  # 每个划分对原早期混响参考执行重放核对的样本数。
+    "qa_samples": 3,  # 每个划分对原主参考执行重放核对的样本数。
 }
 
 CSV_FIELDS = ("sample_id", "mixture_path", "target_paths", "speaker_doas_deg", "num_speakers", "target_index")
@@ -44,66 +43,30 @@ def _check_wave(path, sample_rate, frames, channels):
     return info
 
 
-def _direct_rir(scene, acoustics, sample_rate, speaker_index):
-    """使用镜像源模型的零阶响应，沿用原始响应的空气吸收、分数延时及全局裁剪。"""
-    import pyroomacoustics as pra
-    from pyroomacoustics.simulation import compute_ism_rir
-
-    sound_speed = acoustics["sound_speed"]
-    room = pra.ShoeBox(
-        scene["room_dimensions"],
-        fs=sample_rate,
-        materials=pra.Material(acoustics["energy_absorption"]),
-        max_order=acoustics["rir_max_order"],
-        ray_tracing=False,
-        air_absorption=acoustics["air_absorption_enabled"],
-        temperature=(sound_speed - 331.4) / 0.6,
-        humidity=0.0,
-    )
-    room.set_sound_speed(sound_speed)
-    microphone = np.asarray(scene["microphone_positions_m"][0], dtype=np.float64)
-    room.add_microphone_array(pra.MicrophoneArray(microphone[:, None].copy(), sample_rate))
-    room.add_source(scene["speaker_positions_m"][speaker_index])
-    room.image_source_model()
-    source = copy(room.sources[0])
-    visibility = room.visibility[0][0]
-    direct = source.orders == 0
-    if np.count_nonzero(visibility & direct) != 1:
-        raise ValueError("Mic 0 的直达镜像源必须唯一且可见")
-    # 保留镜像源的时间范围，避免空气吸收滤波后的零阶尾部被提前截断。
-    source.damping = source.damping * direct[None, :]
-    response = compute_ism_rir(
-        source, microphone, room.mic_array.directivity[0], visibility,
-        acoustics["fractional_delay_length"], sound_speed, sample_rate, room.octave_bands,
-        min_phase=room.min_phase, air_abs_coeffs=room.air_absorption,
-    )
-    return np.asarray(response, dtype=np.float32)[acoustics["rir_trim_start_samples"]:]
-
-
-def _verify_early_reference(detail, split_root, speaker_index, waveform, rir, gain, config):
-    """用原早期混响 WAV 核对重放的源片段、RIR 对齐和音量。"""
+def _verify_primary_reference(detail, split_root, speaker_index, waveform, rir, direct_rir, gain, config):
+    """用原主参考 WAV 核对重放的源片段、RIR 对齐和音量。"""
     from data.mixing.target_signal import make_targets
 
-    paths = detail["target_paths_by_type"].get("early_reb")
-    if paths is None:
-        raise ValueError("原数据缺少 early_reb，无法执行重放核对")
+    kind = detail["target_type"]
+    paths = detail["target_paths_by_type"][kind]
     path = _source_path(split_root, paths[speaker_index])
     info = _check_wave(path, config["sample_rate"], waveform.size, 1)
-    target, _ = make_targets(waveform, rir, {**config, "target_type": "early_reb"})
+    target, _ = make_targets(waveform, rir, {**config, "target_type": [kind]}, direct_rir=direct_rir)
     original, _ = sf.read(path, dtype="float32")
     quantization_step = {"PCM_16": 2.0 ** -15, "PCM_24": 2.0 ** -23, "PCM_32": 2.0 ** -31}
     tolerance = max(quantization_step.get(info.subtype, 0.0), 4 * np.finfo(np.float32).eps)
-    error = float(np.max(np.abs(original - (target["early_reb"] * gain).astype(np.float32))))
+    error = float(np.max(np.abs(original - (target[kind] * gain).astype(np.float32))))
     if not np.isfinite(error) or error > tolerance:
-        raise ValueError(f"原早期混响重放误差 {error:.6g} 超过容差 {tolerance:.6g}：{path}")
+        raise ValueError(f"原 {kind} 参考重放误差 {error:.6g} 超过容差 {tolerance:.6g}：{path}")
 
 
-def _write_references(row, detail, config, source_split, staging_split, final_split, *, verify_early):
+def _write_references(row, detail, config, source_split, staging_split, final_split, *, verify_reference):
     """重放选中说话人的两类参考并构建训练 CSV 与对应参考索引。"""
     import pyroomacoustics as pra
     from data.acoustics.rir_rendering import render_rir
     from data.audio.waveform_preparation import read_speech_waveform
     from data.mixing.target_signal import convolve_audio, first_significant_index
+    from data.output.audio_paths import reference_relative_path
 
     sample_id = row["sample_id"]
     if (sample_id != detail["sample_id"] or not sample_id
@@ -135,7 +98,7 @@ def _write_references(row, detail, config, source_split, staging_split, final_sp
     pra.constants.set("num_threads", acoustics["backend_num_threads"])
     pra.constants.set("frac_delay_length", acoustics["fractional_delay_length"])
     rng = np.random.RandomState(detail["random_seeds"]["room_response"])
-    rir, replay = render_rir(scene, config, rng)
+    rir, replay, direct_rirs = render_rir(scene, config, rng, include_direct=True)
     for key in (
         "rir_length_samples", "rir_max_order", "rir_trim_start_samples",
         "backend_seed", "direct_arrival_samples_after_trim", "ray_tracing_parameters",
@@ -146,19 +109,20 @@ def _write_references(row, detail, config, source_split, staging_split, final_sp
     full_rir = rir[0, speaker_index]
     if first_significant_index(full_rir, config["significant_threshold"]) != detail["mixing"]["target_delays_samples"][speaker_index]:
         raise ValueError(f"RIR 重放的目标延时与原数据不一致：{sample_id}")
-    if verify_early:
-        _verify_early_reference(detail, source_split, speaker_index, waveform, full_rir, gain, config)
-    direct_rir = _direct_rir(scene, acoustics, sample_rate, speaker_index)
+    direct_rir = direct_rirs[speaker_index]
+    if verify_reference:
+        _verify_primary_reference(detail, source_split, speaker_index, waveform, full_rir, direct_rir, gain, config)
 
     target_paths = {}
     for kind, response in (("direct", direct_rir), ("full_reb", full_rir)):
         target = (convolve_audio(waveform, response[None, :])[0] * gain).astype(np.float32)
         if not np.isfinite(target).all() or not np.any(target):
             raise ValueError(f"{kind} 参考包含非有限值或全静音：{sample_id}")
-        relative = Path("targets") / kind / f"{sample_id}.wav"
+        relative = reference_relative_path(sample_id, kind, 0)
         destination = staging_split / relative
         if destination.exists():
             raise ValueError(f"来源清单重复引用同一样本：{sample_id}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
         sf.write(destination, target, sample_rate, format="WAV", subtype="FLOAT")
         target_paths[kind] = relative.as_posix()
 
@@ -181,8 +145,7 @@ def _write_dataset(source_root, output_root, stage, splits, sample_limit, qa_sam
     with ExitStack() as stack:
         for split in splits:
             source_split, staging_split = source_root / split, stage / split
-            for kind in ("direct", "full_reb"):
-                (staging_split / "targets" / kind).mkdir(parents=True)
+            staging_split.mkdir(parents=True)
             source_csv = stack.enter_context((source_split / f"{split}.csv").open(encoding="utf-8-sig", newline=""))
             output_csv = stack.enter_context((staging_split / f"{split}.csv").open("x", encoding="utf-8", newline=""))
             references = stack.enter_context((staging_split / "references.jsonl").open("x", encoding="utf-8", newline="\n"))
@@ -214,7 +177,7 @@ def _write_dataset(source_root, output_root, stage, splits, sample_limit, qa_sam
             try:
                 csv_row, reference = _write_references(
                     row, detail, effective, source_root / split, stage / split, output_root / split,
-                    verify_early=counts[split] < qa_samples,
+                    verify_reference=counts[split] < qa_samples,
                 )
             except (KeyError, ValueError, IndexError, TypeError, OSError, RuntimeError) as error:
                 raise RuntimeError(f"{split}/{row.get('sample_id')} 生成参考失败：{error}") from error

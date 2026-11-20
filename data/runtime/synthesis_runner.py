@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import secrets
@@ -24,6 +25,7 @@ from data.audio.corpus_index import prepare_indexes
 from data.audio.waveform_preparation import prepare_waveforms, read_enrollment_waveform, read_speech_waveform
 from data.mixing.mixture_builder import UnusableRenderedAudioError, build_mixture
 from data.mixing.target_signal import first_significant_index
+from data.output.audio_paths import sample_number
 from data.output.dataset_writer import (
     QuantizedSilenceError, append_metadata, atomic_json, json_value, validate_words,
     write_audio_sample, write_enrollment_sample, write_jsonl_manifest, write_split_manifest,
@@ -58,7 +60,8 @@ class _StateWriter:
                 "phase": information.get("active_phase", progress.label), "split": information.get("current_split"),
                 "status": information["status"], "total": progress.total,
                 "completed": progress.completed, "written": progress.written if progress.ordered else None,
-                "last_written_sample_id": f"{progress.written:06d}" if progress.ordered and progress.written else None,
+                "last_written_sample_id": sample_number(progress.written, progress.total)
+                if progress.ordered and progress.written else None,
                 "elapsed_seconds": elapsed, "samples_per_second": rate,
                 "eta_seconds": max(0, progress.total - progress.completed) / rate
                 if progress.total is not None and rate > 0 else None,
@@ -143,8 +146,8 @@ class _SpeechArrivalError(AcousticSamplingError):
         self.speaker_index, self.delay = speaker_index, delay
 
 
-def _sample_annotation(audio_plan, rir, config):
-    """核验各麦到达的完整词区间，并生成参考麦坐标下的标注。"""
+def _sample_annotation(audio_plan, rir, config, *, direct_arrivals=None):
+    """核验各麦上的完整词区间，并记录直达声与原有标签的词时间差。"""
     speakers, frames = [], audio_plan["frames"]
     for slot, record in enumerate(audio_plan["speaker_audio"]):
         words, transcript = record["words"], record["transcript"]
@@ -152,20 +155,29 @@ def _sample_annotation(audio_plan, rir, config):
         validate_words(words, transcript, frames, label)
         delays = [first_significant_index(response, config["significant_threshold"]) for response in rir[:, slot]]
         mic0 = delays[0]
-        if words[-1]["end_sample"] + max(delays) > frames:
-            raise _SpeechArrivalError(f"{label} 的末词到达区间超出混合长度", slot, max(delays))
-        speakers.append({
+        last_arrival = max(delays)
+        if direct_arrivals is not None:
+            direct_mic0 = round(direct_arrivals[0][slot])
+            last_arrival = max(last_arrival, math.ceil(max(row[slot] for row in direct_arrivals)))
+            if words[0]["start_sample"] + direct_mic0 < 0:
+                raise ValueError(f"{label} 的直达声首词早于共同裁剪起点")
+        if words[-1]["end_sample"] + last_arrival > frames:
+            raise _SpeechArrivalError(f"{label} 的末词到达区间超出混合长度", slot, last_arrival)
+        speaker = {
             "speaker_index": slot, "speaker_id": record["speaker_id"], "enrollment_id": record["enrollment_id"],
             "transcript": transcript, "words": [
                 {"word": word["word"], "start_sample": word["start_sample"] + mic0,
                  "end_sample": word["end_sample"] + mic0}
                 for word in words
             ],
-        })
+        }
+        if direct_arrivals is not None:
+            speaker["direct_word_offset_samples"] = direct_mic0 - mic0
+        speakers.append(speaker)
     return {"sample_id": audio_plan["sample_id"], "speakers": speakers}
 
 
-def _mix_with_retries(speaker_audio, noise, rir, scene, config, index, array_positions, noise_type):
+def _mix_with_retries(speaker_audio, noise, rir, scene, config, index, array_positions, noise_type, *, direct_rirs=None):
     """扩散失败仅重试其专用随机流，每次从相同的电平随机流开始。"""
     failures = []
     attempts = config.get("diffuse_max_retries", 10) if noise_type == "diffuse" else 1
@@ -174,7 +186,7 @@ def _mix_with_retries(speaker_audio, noise, rir, scene, config, index, array_pos
             result = build_mixture(
                 speaker_audio, noise, rir, scene, config,
                 make_rng(config["seed"], config["split"], index, "mixture_levels"), array_positions,
-                noise_type=noise_type,
+                noise_type=noise_type, direct_rirs=direct_rirs,
                 diffuse_rng=make_rng(config["seed"], config["split"], index, "diffuse_noise", retry=retry)
                 if noise_type == "diffuse" else None,
             )
@@ -233,25 +245,33 @@ def _process_sample(index):
         )
     except SceneSamplingError as error:
         raise RuntimeError(f"场景采样失败：{error}") from error
+    include_direct = "direct" in config["target_type"]
     failures = []
     for retry in range(config["sample_max_retries"]):
         try:
-            rir, acoustic_metadata = render_rir(scene, config, make_rng(seed, split, index, "room_response", retry=retry))
+            rendered = render_rir(
+                scene, config, make_rng(seed, split, index, "room_response", retry=retry),
+                include_direct=include_direct,
+            )
         except AcousticSamplingError as error:
             failures.append({"retry": retry, "type": type(error).__name__, "reason": str(error)})
             continue
         break
     else:
         raise RuntimeError(f"同一场景的声学重试耗尽：{failures}")
+    rir, acoustic_metadata = rendered[:2]
+    direct_rirs = rendered[2] if include_direct else None
+    direct_arrivals = acoustic_metadata["direct_arrival_samples_after_trim"] if include_direct else None
     timings["scene_and_rir"] = time.perf_counter() - started
     output_failures, diffuse_failures = [], []
     for output_retry in range(config.get("output_max_retries", 10)):
         try:
-            annotation = _sample_annotation(audio_plan, rir, config)
+            annotation = _sample_annotation(audio_plan, rir, config, direct_arrivals=direct_arrivals)
             started = time.perf_counter()
             try:
                 result, diffuse_retry, current_failures = _mix_with_retries(
                     speaker_audio, noise, rir, scene, config, index, context["array_positions"], noise_type,
+                    direct_rirs=direct_rirs,
                 )
                 diffuse_failures.extend({**failure, "output_retry": output_retry} for failure in current_failures)
             finally:
@@ -316,7 +336,7 @@ def _iter_results(context, on_completed, heartbeat):
                 try:
                     result = _process_sample(index)
                 except Exception as error:
-                    raise RuntimeError(f"{split}/{index + 1:06d} 合成失败：{error}") from error
+                    raise RuntimeError(f"{split}/{sample_number(index + 1, count)} 合成失败：{error}") from error
                 on_completed(result)
                 yield result
         finally:
@@ -358,7 +378,7 @@ def _iter_results(context, on_completed, heartbeat):
                     on_completed(result)
             if failure is not None:
                 index, error = failure
-                raise RuntimeError(f"{split}/{index + 1:06d} 合成失败：{error}") from error
+                raise RuntimeError(f"{split}/{sample_number(index + 1, count)} 合成失败：{error}") from error
             heartbeat()
     except BaseException:
         for future in pending:
@@ -515,6 +535,29 @@ def _generate_split(config, scene_sampler, root, indexes, split, details, inform
     print(f"[{split}] 已校验并发布清单，共 {progress.written} 条", flush=True)
 
 
+def _evaluate_completed_test(root, config, information):
+    """合成发布后独立评估测试集，保留生成结果供失败时补评。"""
+    try:
+        from utils.evaluation.mixture_evaluation import evaluate_test_mixture
+
+        result = evaluate_test_mixture(
+            root, sample_rate=config["sample_rate"],
+            num_channels=len(information["arrays"]["test"]["microphone_positions_m"]),
+            min_free_vram_gib=config["mixture_eval_min_free_vram_gib"],
+            resource_root=config["mixture_eval_resource_root"],
+        )
+    except Exception as error:
+        directory = root / "test" / "evaluation"
+        directory.mkdir(exist_ok=True)
+        state_path = directory / "run.json"
+        result = {"status": "failed", "error": f"{type(error).__name__}: {error}"}
+        if not state_path.is_file():
+            atomic_json(state_path, result)
+    if result["status"] == "failed":
+        print(f"[test] 混合评估失败：{result.get('error')}，记录见 {root / 'test' / 'evaluation' / 'run.json'}",
+              flush=True)
+
+
 def run_prepared(entry_path, scene_sampler):
     """接收启动器持有的内部上下文；普通main调用返回None且不复用输出目录。"""
     supplied_root = os.environ.get("CORE_DSE_PREPARED_ROOT")
@@ -557,7 +600,10 @@ def run_prepared(entry_path, scene_sampler):
     context_path.unlink()
     if hasattr(signal, "SIGBREAK"):
         signal.signal(signal.SIGBREAK, _interrupt_handler)
-    return _run_prepared_generation(config, scene_sampler, root, information, context["expected_identity"])
+    generated = _run_prepared_generation(config, scene_sampler, root, information, context["expected_identity"])
+    if "test" in config["splits"] and config["mixture_eval_enabled"]:
+        _evaluate_completed_test(root, config, information)
+    return generated
 
 
 def _interrupt_handler(signum, frame):
@@ -604,7 +650,7 @@ def run_generation(config, *, entry_path):
         raise ValueError("输出目录不能位于递归扫描的原始噪声库内")
     root.mkdir(parents=True, exist_ok=False)
     information = {
-        "schema_version": 6, "random_rule_version": RANDOM_RULE_VERSION,
+        "schema_version": 7, "random_rule_version": RANDOM_RULE_VERSION,
         "status": "preparing", "started_utc": datetime.now(timezone.utc).isoformat(),
         "args": copy.deepcopy(config), "dimension": config["dimension"], "arrays": arrays,
         "audio_rule": "word_safe_content_checked_v2",
@@ -614,6 +660,7 @@ def run_generation(config, *, entry_path):
         "annotation_timebase": {
             "unit": "sample", "interval": "[start_sample,end_sample)", "enrollment": "enrollment_wav",
             "dry": "exact_mic0_delay", "early_reb": "nominal_mic0_first_significant_arrival",
+            "direct": "rounded_mic0_direct_arrival_with_direct_word_offset_samples",
         },
     }
     info_path = root / "generation_info.json"
@@ -647,7 +694,7 @@ def run_generation(config, *, entry_path):
         if info_path.is_file():
             with info_path.open("r", encoding="utf-8") as stream:
                 information = json.load(stream)
-        if information.get("status") not in ("failed", "interrupted"):
+        if information.get("status") not in ("failed", "interrupted", "completed"):
             information["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
             information["error"] = {"type": type(error).__name__, "message": str(error)}
             information["finished_utc"] = datetime.now(timezone.utc).isoformat()

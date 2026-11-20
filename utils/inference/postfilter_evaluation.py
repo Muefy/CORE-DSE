@@ -1,4 +1,4 @@
-"""预检后处理双参考，复用 CORE_DSE 逐卡评分并分别发布完整报告。"""
+"""预检后处理所用参考，复用 CORE_DSE 逐卡评分并分别发布完整报告。"""
 
 import csv
 import os
@@ -9,6 +9,7 @@ from pathlib import Path
 
 import yaml
 
+from utils.data.data_contract import read_metadata, read_reference_types
 from utils.evaluation.evaluation_engine import prepare_speaker_references
 from utils.evaluation.evaluation_output import read_metric_rows, rebuild_summary, write_transcripts
 from utils.evaluation.evaluation_workers import evaluation_workers
@@ -19,7 +20,6 @@ from utils.inference.inference_launcher import map_device_tokens
 from utils.inference.inference_output import write_json
 
 
-REFERENCE_TYPES = ("early_reb", "dry")
 _CODE_ROOT = Path(__file__).resolve().parents[2]
 _REPORTS = ("target_mapping.csv", "metrics.csv", "summary.csv", "summary.txt", "overall.txt")
 _OPTIONAL_REPORTS = ("transcripts.csv", "run.log")
@@ -88,22 +88,32 @@ def prepare_postfilter_evaluation(source_dir, sample_ids=None):
     saved = yaml.safe_load(config_path.read_text(encoding="utf-8"))["outputs"]["model"]
     dataset, = (item for item in saved["datasets"] if item["name"] == source.name)
     source_target_type = state.get("evaluation_target_type", saved.get("target_type"))
-    if source_target_type not in (*REFERENCE_TYPES, None):
-        raise ValueError(f"未知的源参考类型：{source_target_type}")
     if dataset["sample_rate"] != 16000:
         raise ValueError("后处理评分需要 16 kHz 的源结果")
     sample_ids = None if sample_ids is None else tuple(sample_ids)
+    reference_types = read_reference_types(dataset["csv_path"], sample_ids)
+    if source_target_type is not None and source_target_type not in reference_types:
+        raise ValueError(f"测试集缺少源参考类型：{source_target_type}")
     metrics = _source_metrics(saved, state)
     samples_by_reference = {}
-    for target_type in REFERENCE_TYPES:
+    for target_type in reference_types:
         samples = build_samples(dataset, task, for_evaluation=True, sample_ids=sample_ids, target_type=target_type)
         if not samples or any(len(sample["target_paths"]) != sample["target_count"] for sample in samples):
             raise ValueError(f"{target_type} 参考为空或未覆盖所有目标")
         _verify_source_inputs(dataset, samples, state, task, full=sample_ids is None)
-        if target_type == source_target_type and state.get("evaluation_status") == "completed":
-            _verify_source_targets(samples, state)
         prepare_speaker_references(dataset, samples, metrics)
         samples_by_reference[target_type] = samples
+    if source_target_type is None:
+        primary = read_metadata(dataset["csv_path"], task, target_count=dataset.get("target_count"))
+        primary_paths = {sample["sample_id"]: [str(path) for path in sample["target_paths"]] for sample in primary}
+        source_target_type = next((
+            kind for kind, samples in samples_by_reference.items()
+            if all(sample["target_paths"] == primary_paths[sample["sample_id"]] for sample in samples)
+        ), None)
+        if source_target_type is None:
+            raise ValueError("主 CSV 的参考路径与各参考标注均不一致")
+    if state.get("evaluation_status") == "completed":
+        _verify_source_targets(samples_by_reference[source_target_type], state)
     resource_root = saved["resources"]["root"] or (_CODE_ROOT / "utils" / "evaluation" / "pretrained")
     config = {"metrics": metrics, "resources": {"root": str(Path(resource_root).expanduser().resolve())},
               "runtime": {"metric_workers": saved["runtime"].get("metric_workers", 4),
@@ -209,10 +219,10 @@ def _read_published(folder, identity):
     return state
 
 
-def _write_overall(directory, states, source_target_type):
+def _write_overall(directory, states, source_target_type, reference_types):
     """按参考顺序原子汇总已发布的报告，标明与源结果对应的参考。"""
     sections = []
-    for reference in REFERENCE_TYPES:
+    for reference in reference_types:
         if reference in states:
             heading = f"[{reference}]" + (" 与源评估同参考" if reference == source_target_type else "")
             overall = (directory / "evaluations" / reference / "overall.txt").read_text(encoding="utf-8").rstrip()
@@ -232,6 +242,7 @@ def evaluate_postfilter(plan, indexed, output_dir, *, devices, cpu_threads, on_p
         raise ValueError(f"增强预测清单不能使用符号链接：{manifest}")
     manifest_sha256 = file_sha256(manifest)
     dataset, task = plan["dataset"], plan["task"]
+    reference_types = tuple(plan["samples_by_reference"])
     datasets = [(dataset, samples) for samples in plan["samples_by_reference"].values()]
     for _, samples in datasets:
         if {sample["sample_id"] for sample in samples} != set(indexed) or any(
@@ -241,20 +252,20 @@ def evaluate_postfilter(plan, indexed, output_dir, *, devices, cpu_threads, on_p
            for rows in indexed.values() for row in rows):
         raise ValueError("增强预测必须全部来自当前模型的 audio 目录")
     root = output / "evaluations"
-    if root.is_symlink() or any((root / reference).is_symlink() for reference in REFERENCE_TYPES):
+    if root.is_symlink() or any((root / reference).is_symlink() for reference in reference_types):
         raise ValueError(f"后处理评估目录不能使用符号链接：{root}")
     root.mkdir(exist_ok=True)
     runtime, tokens = _runtime(plan["config"], devices, cpu_threads)
     config = {**plan["config"], "runtime": runtime}
     identities = {reference: {"schema": 1, "reference_type": reference, "plan_fingerprint": plan["fingerprint"],
-                              "manifest_sha256": manifest_sha256} for reference in REFERENCE_TYPES}
+                              "manifest_sha256": manifest_sha256} for reference in reference_types}
     states = {reference: _read_published(root / reference, identities[reference])
-              for reference in REFERENCE_TYPES if (root / reference).exists()}
-    _write_overall(output, states, plan["source_target_type"])
+              for reference in reference_types if (root / reference).exists()}
+    _write_overall(output, states, plan["source_target_type"], reference_types)
     for reference, state in states.items():
         if on_published is not None:
             on_published(reference, state)
-    pending = [reference for reference in REFERENCE_TYPES if reference not in states]
+    pending = [reference for reference in reference_types if reference not in states]
     if not pending:
         return states
     with evaluation_workers(_CODE_ROOT, config, datasets, device_tokens=tokens) as workers:
@@ -291,7 +302,7 @@ def evaluate_postfilter(plan, indexed, output_dir, *, devices, cpu_threads, on_p
                 staged.rename(root / reference)
             workers.release_branch()
             states[reference] = state
-            _write_overall(output, states, plan["source_target_type"])
+            _write_overall(output, states, plan["source_target_type"], reference_types)
             if on_published is not None:
                 on_published(reference, state)
     return states

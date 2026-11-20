@@ -8,6 +8,7 @@ from pathlib import Path
 import soundfile as sf
 import yaml
 
+from data.mixing.target_signal import selected_target_types
 from data.scene.array_geometry import ARRAY_IDS, get_array_positions, validate_scene_feasibility
 
 
@@ -18,6 +19,7 @@ GLOBAL_FIELDS = {
     "noise_split_ratios", "sample_rate", "seed", "save_root", "splits",
     "sample_counts", "split_overrides", "dimension", "word_timestamp_paths",
     "array_id", "microphone_positions_m",
+    "mixture_eval_enabled", "mixture_eval_min_free_vram_gib", "mixture_eval_resource_root",
 }
 CONFIG_SECTIONS = {
     "paths": {"librispeech_root", "noise_root", "save_root"},
@@ -33,8 +35,10 @@ CONFIG_SECTIONS = {
                    "noise_max_retries", "enrollment_max_retries"},
     "runtime": {"seed", "num_workers", "threads_per_worker", "scene_max_trials",
                 "direction_max_trials", "sample_max_retries", "diffuse_max_retries", "output_max_retries"},
+    "evaluation": {"enabled", "min_free_vram_gib", "resource_root"},
 }
 SPLIT_SECTIONS = {name: fields - GLOBAL_FIELDS for name, fields in CONFIG_SECTIONS.items()}
+SPLIT_SECTIONS.pop("evaluation")
 SPLIT_SECTIONS["paths"] = {"speech_csvs", "word_timestamps"}
 SPLIT_SECTIONS["dataset"].update({"sample_count", "duration"})
 SPLIT_SECTIONS["scene"].remove("name")
@@ -77,7 +81,7 @@ def _defaults():
         "dimension": "3D", "array_id": "B",
         "microphone_positions_m": None,
         "speaker_count": [1, 5], "speaker_probabilities": None,
-        "target_type": "both", "early_ms": 50.0, "significant_threshold": 1e-4,
+        "target_type": ["early_reb", "direct"], "early_ms": 50.0, "significant_threshold": 1e-4,
         "noise_split_ratios": [0.8, 0.1, 0.1],
         "snr_db": [-15.0, 5.0], "sir_db": [-10.0, 10.0],
         "rms_dbfs": [-35.0, -15.0], "peak_limit": 0.9, "wav_subtype": "PCM_16",
@@ -90,6 +94,8 @@ def _defaults():
         "scene_max_trials": 25, "direction_max_trials": 2000, "sample_max_retries": 10,
         "diffuse_max_retries": 10, "output_max_retries": 10,
         "split_overrides": {}, "word_timestamp_paths": {},
+        "mixture_eval_enabled": True, "mixture_eval_min_free_vram_gib": 8.0,
+        "mixture_eval_resource_root": None,
         "enrollment_count": 3, "enrollment_duration": 5.0, "word_guard_ms": 10.0,
         "target_tail_guard_ms": 50.0, "max_tail_padding_ms": 250.0, "speech_max_retries": 32,
         "noise_max_retries": 32, "enrollment_max_retries": 32,
@@ -264,8 +270,7 @@ def _validate_effective(config):
             config["speaker_probabilities"], upper - lower + 1, "speaker_probabilities",
         )
     max_sampled_count = max_sampled_speaker_count(config)
-    if config["target_type"] not in ("dry", "early_reb", "both"):
-        raise ValueError("target_type 必须为 dry、early_reb 或 both")
+    selected_target_types(config["target_type"])
     config["early_ms"] = _number(config["early_ms"], "early_ms", minimum=0.0, strict_minimum=True)
     if round(config["early_ms"] * config["sample_rate"] / 1000) < 1:
         raise ValueError("early_ms对应的采样点数必须至少为1")
@@ -379,6 +384,16 @@ def _validate_config(document, path_base):
     path_base = Path(path_base)
     for key in ("librispeech_root", "noise_root", "valid_csv", "test_csv"):
         config[key] = _path(config[key], key, path_base)
+    if type(config["mixture_eval_enabled"]) is not bool:
+        raise ValueError("evaluation.enabled 必须为布尔值")
+    config["mixture_eval_min_free_vram_gib"] = _number(
+        config["mixture_eval_min_free_vram_gib"], "evaluation.min_free_vram_gib",
+        minimum=0.0, strict_minimum=True,
+    )
+    resource_root = config["mixture_eval_resource_root"]
+    if resource_root is None:
+        resource_root = str(Path(__file__).resolve().parents[2] / "utils" / "evaluation" / "pretrained")
+    config["mixture_eval_resource_root"] = _path(resource_root, "evaluation.resource_root", path_base)
     if not isinstance(config["train_csvs"], list) or ("train" in config["splits"] and not config["train_csvs"]):
         raise ValueError("train_csvs 必须为 CSV 路径列表，生成训练集时不能为空")
     config["train_csvs"] = [_path(value, "train_csvs", path_base) for value in config["train_csvs"]]
@@ -451,6 +466,9 @@ def _flatten_grouped_config(document):
     """将公共配置和独立划分展开为运行器使用的扁平配置。"""
     common = {name: value for name, value in document.items() if name not in SPLITS}
     supplied = _flatten_sections(common, "合成配置", CONFIG_SECTIONS)
+    for key in CONFIG_SECTIONS["evaluation"]:
+        if key in supplied:
+            supplied[f"mixture_eval_{key}"] = supplied.pop(key)
     scene_name = supplied.pop("name", None)
     if "save_root" in supplied:
         supplied["save_root"] = _expand_save_root(supplied["save_root"], scene_name)

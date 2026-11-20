@@ -138,7 +138,7 @@ def _run_model(output, model, model_root, signature, source, manifest, indexed, 
     output.mkdir(parents=True, exist_ok=True)
     state_path = output / "run.json"
     audio_output = output / "model_output"
-    sample_list = plan["samples_by_reference"][plan["source_target_type"] or "early_reb"]
+    sample_list = plan["samples_by_reference"][plan["source_target_type"]]
     seed = int(plan["config"].get("runtime", {}).get("seed", 10))
     identity = {
         "version": 1, "model": model, **signature, "seed": seed, "limit": limit,
@@ -260,7 +260,7 @@ def run_postfilters(audio_dirs, models, model_root, devices, cpu_threads=4, limi
         manifest, rows, sample_ids = _read_source(audio_dir, limit)
         source = audio_dir.parents[1]
         plan = prepare_postfilter_evaluation(source, sample_ids=sample_ids if limit is not None else None)
-        sample_list = plan["samples_by_reference"][plan["source_target_type"] or "early_reb"]
+        sample_list = plan["samples_by_reference"][plan["source_target_type"]]
         indexed = validate_predictions(rows, sample_list)
         output_root = source / "postfilter_output"
         if output_root.is_symlink():
