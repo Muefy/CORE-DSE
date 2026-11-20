@@ -176,9 +176,15 @@ def _source_renderer(config, writer_config, positions, speed, seed):
         else:
             rir, info = render_rir(scene, settings, rng, **kwargs)
         observation = convolve_audio(waveform, rir[:, 0])
-        targets, reference_delay = make_targets(waveform, rir[0, 0], settings, direct_rir=direct_rir)
+        mic0_arrival = info["direct_arrival_samples_after_trim"][0][0]
+        dry_delay = round(mic0_arrival) if reference_type == "dry" else None
+        targets, reference_delay = make_targets(
+            waveform, rir[0, 0], settings, direct_rir=direct_rir, dry_delay_samples=dry_delay,
+        )
         if reference_type == "direct":
-            reference_delay = info["direct_arrival_samples_after_trim"][0][0]
+            reference_delay = mic0_arrival
+        elif reference_type == "dry":
+            reference_delay = dry_delay
         return observation, targets[reference_type], {
             "source_position_m": source,
             "reference_delay_samples": reference_delay,

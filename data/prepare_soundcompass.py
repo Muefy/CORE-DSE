@@ -51,7 +51,11 @@ def _verify_primary_reference(detail, split_root, speaker_index, waveform, rir, 
     paths = detail["target_paths_by_type"][kind]
     path = _source_path(split_root, paths[speaker_index])
     info = _check_wave(path, config["sample_rate"], waveform.size, 1)
-    target, _ = make_targets(waveform, rir, {**config, "target_type": [kind]}, direct_rir=direct_rir)
+    options = {"direct_rir": direct_rir}
+    if kind == "dry" and "dry_delays_samples" in detail["mixing"]:
+        # 重放采用原数据记录的干声时延，早期快照的默认规则由其自身代码处理。
+        options["dry_delay_samples"] = detail["mixing"]["dry_delays_samples"][speaker_index]
+    target, _ = make_targets(waveform, rir, {**config, "target_type": [kind]}, **options)
     original, _ = sf.read(path, dtype="float32")
     quantization_step = {"PCM_16": 2.0 ** -15, "PCM_24": 2.0 ** -23, "PCM_32": 2.0 ** -31}
     tolerance = max(quantization_step.get(info.subtype, 0.0), 4 * np.finfo(np.float32).eps)

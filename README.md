@@ -43,7 +43,7 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 
 核对 YAML 中的素材路径，在 [generate_dataset.py](data/generate_dataset.py) 顶部用 `config_path` 选择场景后运行。合成结果保存到 `/data/ssd1/yifei.yang/Datasets/SimMC/` 下对应的输出目录。各划分的 CSV 通过相对路径指向混合和目标音频，注册语音与词级标注另有索引。
 
-合成的 `acoustics.target_type` 是有序列表，默认 `[early_reb, direct]`，也可显式加入 `dry`。主 CSV 使用首种参考，`annotations.jsonl` 保存每种参考的路径。直达声和混合共享 Mic 0 的传播时基，保留距离衰减及所用声学后端的频率响应。
+合成的 `acoustics.target_type` 是有序列表，默认 `[early_reb, direct]`，也可显式加入 `dry`。主 CSV 使用首种参考，`annotations.jsonl` 保存每种参考的路径。直达声和混合共享 Mic 0 的传播时基，保留距离衰减及所用声学后端的频率响应。干声将 Mic 0 的直达时延取为最近整数采样点，仅平移原始语音，随后沿用共同电平控制。
 
 音频按划分总数补齐样本编号。例如 1,000 条测试样本使用 `0001` 至 `1000`。混合放在 `test/mixture/0001_mix.wav`，参考放在 `test/reference/direct/speaker_00/0001_ref_01.wav` 等位置。注册语音和对应清单位于同一划分，合成参数、场景明细和复现入口分别保存在根目录的 `generation_info.json`、`synthesis_metadata.jsonl` 和 `codes/`。
 

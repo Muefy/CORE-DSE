@@ -147,8 +147,9 @@ class _SpeechArrivalError(AcousticSamplingError):
 
 
 def _sample_annotation(audio_plan, rir, config, *, direct_arrivals=None):
-    """核验各麦上的完整词区间，并记录直达声与原有标签的词时间差。"""
+    """核验各麦上的完整词区间，并记录干声与直达声的词时间修正。"""
     speakers, frames = [], audio_plan["frames"]
+    kinds = config["target_type"]
     for slot, record in enumerate(audio_plan["speaker_audio"]):
         words, transcript = record["words"], record["transcript"]
         label = f"{config['split']}/{audio_plan['sample_id']} 说话人 {record['speaker_id']}"
@@ -158,9 +159,12 @@ def _sample_annotation(audio_plan, rir, config, *, direct_arrivals=None):
         last_arrival = max(delays)
         if direct_arrivals is not None:
             direct_mic0 = round(direct_arrivals[0][slot])
-            last_arrival = max(last_arrival, math.ceil(max(row[slot] for row in direct_arrivals)))
+            if "direct" in kinds:
+                last_arrival = max(last_arrival, math.ceil(max(row[slot] for row in direct_arrivals)))
+            if "dry" in kinds:
+                last_arrival = max(last_arrival, direct_mic0)
             if words[0]["start_sample"] + direct_mic0 < 0:
-                raise ValueError(f"{label} 的直达声首词早于共同裁剪起点")
+                raise ValueError(f"{label} 的物理到达时基首词早于共同裁剪起点")
         if words[-1]["end_sample"] + last_arrival > frames:
             raise _SpeechArrivalError(f"{label} 的末词到达区间超出混合长度", slot, last_arrival)
         speaker = {
@@ -172,12 +176,15 @@ def _sample_annotation(audio_plan, rir, config, *, direct_arrivals=None):
             ],
         }
         if direct_arrivals is not None:
-            speaker["direct_word_offset_samples"] = direct_mic0 - mic0
+            for kind in ("direct", "dry"):
+                if kind in kinds:
+                    speaker[f"{kind}_word_offset_samples"] = direct_mic0 - mic0
         speakers.append(speaker)
     return {"sample_id": audio_plan["sample_id"], "speakers": speakers}
 
 
-def _mix_with_retries(speaker_audio, noise, rir, scene, config, index, array_positions, noise_type, *, direct_rirs=None):
+def _mix_with_retries(speaker_audio, noise, rir, scene, config, index, array_positions, noise_type, *,
+                      direct_rirs=None, dry_arrivals=None):
     """扩散失败仅重试其专用随机流，每次从相同的电平随机流开始。"""
     failures = []
     attempts = config.get("diffuse_max_retries", 10) if noise_type == "diffuse" else 1
@@ -186,7 +193,7 @@ def _mix_with_retries(speaker_audio, noise, rir, scene, config, index, array_pos
             result = build_mixture(
                 speaker_audio, noise, rir, scene, config,
                 make_rng(config["seed"], config["split"], index, "mixture_levels"), array_positions,
-                noise_type=noise_type, direct_rirs=direct_rirs,
+                noise_type=noise_type, direct_rirs=direct_rirs, dry_arrivals=dry_arrivals,
                 diffuse_rng=make_rng(config["seed"], config["split"], index, "diffuse_noise", retry=retry)
                 if noise_type == "diffuse" else None,
             )
@@ -246,6 +253,7 @@ def _process_sample(index):
     except SceneSamplingError as error:
         raise RuntimeError(f"场景采样失败：{error}") from error
     include_direct = "direct" in config["target_type"]
+    include_dry = "dry" in config["target_type"]
     failures = []
     for retry in range(config["sample_max_retries"]):
         try:
@@ -261,7 +269,8 @@ def _process_sample(index):
         raise RuntimeError(f"同一场景的声学重试耗尽：{failures}")
     rir, acoustic_metadata = rendered[:2]
     direct_rirs = rendered[2] if include_direct else None
-    direct_arrivals = acoustic_metadata["direct_arrival_samples_after_trim"] if include_direct else None
+    direct_arrivals = acoustic_metadata["direct_arrival_samples_after_trim"] if include_direct or include_dry else None
+    dry_arrivals = direct_arrivals[0][:speaker_count] if include_dry else None
     timings["scene_and_rir"] = time.perf_counter() - started
     output_failures, diffuse_failures = [], []
     for output_retry in range(config.get("output_max_retries", 10)):
@@ -271,7 +280,7 @@ def _process_sample(index):
             try:
                 result, diffuse_retry, current_failures = _mix_with_retries(
                     speaker_audio, noise, rir, scene, config, index, context["array_positions"], noise_type,
-                    direct_rirs=direct_rirs,
+                    direct_rirs=direct_rirs, dry_arrivals=dry_arrivals,
                 )
                 diffuse_failures.extend({**failure, "output_retry": output_retry} for failure in current_failures)
             finally:
@@ -650,7 +659,7 @@ def run_generation(config, *, entry_path):
         raise ValueError("输出目录不能位于递归扫描的原始噪声库内")
     root.mkdir(parents=True, exist_ok=False)
     information = {
-        "schema_version": 7, "random_rule_version": RANDOM_RULE_VERSION,
+        "schema_version": 8, "random_rule_version": RANDOM_RULE_VERSION,
         "status": "preparing", "started_utc": datetime.now(timezone.utc).isoformat(),
         "args": copy.deepcopy(config), "dimension": config["dimension"], "arrays": arrays,
         "audio_rule": "word_safe_content_checked_v2",
@@ -659,7 +668,8 @@ def run_generation(config, *, entry_path):
         "level_rule": "mixture_mic0_rms_then_joint_peak_limit",
         "annotation_timebase": {
             "unit": "sample", "interval": "[start_sample,end_sample)", "enrollment": "enrollment_wav",
-            "dry": "exact_mic0_delay", "early_reb": "nominal_mic0_first_significant_arrival",
+            "dry": "rounded_mic0_direct_arrival_with_dry_word_offset_samples",
+            "early_reb": "nominal_mic0_first_significant_arrival",
             "direct": "rounded_mic0_direct_arrival_with_direct_word_offset_samples",
         },
     }

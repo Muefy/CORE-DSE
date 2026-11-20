@@ -224,9 +224,13 @@ class AnnotationDataset(Dataset):
                 enrollment = self._enrollments.get(enrollment_id)
                 if enrollment is None or enrollment["speaker_id"] != speaker_id:
                     raise ValueError(f"{field} 的注册记录不存在或说话人不匹配：{enrollment_id!r}")
-                offset = row.get("direct_word_offset_samples") if chosen_type == "direct" else 0
+                offset_key = f"{chosen_type}_word_offset_samples"
+                if chosen_type == "direct":
+                    offset = row.get(offset_key)
+                else:
+                    offset = row.get(offset_key, 0) if chosen_type == "dry" else 0
                 if type(offset) is not int:
-                    raise ValueError(f"{field}.direct_word_offset_samples 必须为整数")
+                    raise ValueError(f"{field}.{offset_key} 必须为整数")
                 speaker_rows.append({
                     "speaker_index": index,
                     "speaker_id": speaker_id,

@@ -47,25 +47,31 @@ def selected_target_types(types):
     return tuple(types)
 
 
-def make_targets(audio, rir, config, *, direct_rir=None):
-    """生成所选 Mic 0 参考和早期混响、干声使用的首个显著到达点。"""
+def make_targets(audio, rir, config, *, direct_rir=None, dry_delay_samples=None):
+    """生成所选 Mic 0 参考，并返回早期混响窗使用的首个显著到达点。"""
     waveform = finite_array(audio, "源波形", 1)
     impulse = finite_array(rir, "参考麦 RIR", 1)
     delay = first_significant_index(impulse, config.get("significant_threshold", 1e-4))
-    length = waveform.size - delay
-    if length <= 0:
-        raise ValueError("参考麦首个显著到达点超出输出长度")
     kinds = selected_target_types(config["target_type"])
     targets = {}
     if "direct" in kinds:
         direct = finite_array(direct_rir, "参考麦直达 RIR", 1)
         targets["direct"] = convolve_audio(waveform, direct[None, :])[0]
     if "dry" in kinds:
+        if type(dry_delay_samples) is not int or abs(dry_delay_samples) >= waveform.size:
+            raise ValueError("干声参考须提供输出长度内的整数直达时延")
+        source_start = max(0, -dry_delay_samples)
+        output_start = max(0, dry_delay_samples)
+        copy_length = waveform.size - abs(dry_delay_samples)
         target = np.zeros_like(waveform)
-        target[delay:] = waveform[:length]
+        # 仅搬移原始采样点，超出共同波形区间的部分截断。
+        target[output_start:output_start + copy_length] = waveform[source_start:source_start + copy_length]
         targets["dry"] = target
     if "early_reb" not in kinds:
         return targets, delay
+    length = waveform.size - delay
+    if length <= 0:
+        raise ValueError("参考麦首个显著到达点超出输出长度")
     sample_rate = float(config["sample_rate"])
     early_ms = float(config.get("early_ms", 50))
     if not np.isfinite(sample_rate) or sample_rate <= 0 or sample_rate != int(sample_rate):
