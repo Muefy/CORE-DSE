@@ -11,6 +11,7 @@ from pathlib import Path
 
 from filelock import FileLock
 
+from data.runtime.synthesis_args import DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB
 from utils.inference.inference_data import file_sha256
 from utils.inference.inference_output import write_json
 
@@ -26,7 +27,7 @@ _METRICS = {
 _CODE_ROOT = Path(__file__).resolve().parents[2]
 
 
-def select_mixture_gpus(min_free_vram_gib=8):
+def select_mixture_gpus(min_free_vram_gib=DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB):
     """按剩余显存选最多四张当前可见的 CUDA 卡。"""
     if (isinstance(min_free_vram_gib, bool) or not isinstance(min_free_vram_gib, (int, float))
             or not math.isfinite(min_free_vram_gib) or min_free_vram_gib <= 0):
@@ -154,7 +155,8 @@ def _publish_reports(test_root, stage):
     return reports
 
 
-def evaluate_test_mixture(dataset_root, *, sample_rate, num_channels, resource_root, min_free_vram_gib=8):
+def evaluate_test_mixture(dataset_root, *, sample_rate, num_channels, resource_root,
+                          min_free_vram_gib=DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB):
     """用当前可见 GPU 评估测试混合，GPU 不足时保留可单独重试的等待状态。"""
     dataset_root = Path(dataset_root).expanduser().resolve()
     test_root = dataset_root / "test"

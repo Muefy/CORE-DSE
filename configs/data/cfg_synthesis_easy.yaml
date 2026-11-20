@@ -63,7 +63,7 @@ runtime:
 
 evaluation:
   enabled: true  # 合成包含 test 时，发布清单后评估 Mic 0 混合
-  min_free_vram_gib: 8.0  # 每张评估 GPU 的最低剩余显存，最多使用四张
+  min_free_vram_gib: 12.0  # 每张评估 GPU 的最低剩余显存，最多使用四张
   resource_root: null  # null 使用项目的 utils/evaluation/pretrained
 
 train:

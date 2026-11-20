@@ -178,7 +178,7 @@ def create_snapshot(root, entry_path, config):
         + '    code_root = _prepare_imports()\n'
         + f'    from {module} import main as generate\n'
         + '    if output_root is None:\n'
-        + f'        base = code_root.parent.name.removesuffix({suffix!r})\n'
+        + f'        base = code_root.parent.name.removesuffix("_tmp").removesuffix({suffix!r})\n'
         + '        output_root = code_root.parent.with_name(base + "_reproduced")\n'
         + '    return generate(config_path=code_root / "config.yaml", output_root=output_root)\n\n\n'
         + 'if __name__ == "__main__":\n    main()\n'

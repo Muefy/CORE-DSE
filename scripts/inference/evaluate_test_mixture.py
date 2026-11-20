@@ -8,6 +8,7 @@ CODE_ROOT = Path(__file__).resolve().parents[2]
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
+from data.runtime.synthesis_args import DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB
 from utils.evaluation.mixture_evaluation import evaluate_test_mixture
 
 
@@ -28,7 +29,9 @@ def main(dataset_root=None, *, min_free_vram_gib=None, resource_root=None):
         raise ValueError(f"数据集尚未完成合成，或缺少 test 划分：{root}")
     settings = record["args"]
     channels = len(record["arrays"]["test"]["microphone_positions_m"])
-    threshold = min_free_vram_gib if min_free_vram_gib is not None else settings.get("mixture_eval_min_free_vram_gib", 8)
+    threshold = min_free_vram_gib
+    if threshold is None:
+        threshold = settings.get("mixture_eval_min_free_vram_gib", DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB)
     resources = resource_root or settings.get("mixture_eval_resource_root") or CODE_ROOT / "utils" / "evaluation" / "pretrained"
     result = evaluate_test_mixture(root, sample_rate=settings["sample_rate"], num_channels=channels,
                                    resource_root=resources, min_free_vram_gib=threshold)

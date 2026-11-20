@@ -14,6 +14,7 @@ from data.scene.array_geometry import ARRAY_IDS, get_array_positions, validate_s
 
 SPLITS = ("train", "valid", "test")
 DIMENSIONS = ("2D", "3D")
+DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB = 12.0
 GLOBAL_FIELDS = {
     "librispeech_root", "train_csvs", "valid_csv", "test_csv", "noise_root",
     "noise_split_ratios", "sample_rate", "seed", "save_root", "splits",
@@ -94,7 +95,7 @@ def _defaults():
         "scene_max_trials": 25, "direction_max_trials": 2000, "sample_max_retries": 10,
         "diffuse_max_retries": 10, "output_max_retries": 10,
         "split_overrides": {}, "word_timestamp_paths": {},
-        "mixture_eval_enabled": True, "mixture_eval_min_free_vram_gib": 8.0,
+        "mixture_eval_enabled": True, "mixture_eval_min_free_vram_gib": DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB,
         "mixture_eval_resource_root": None,
         "enrollment_count": 3, "enrollment_duration": 5.0, "word_guard_ms": 10.0,
         "target_tail_guard_ms": 50.0, "max_tail_padding_ms": 250.0, "speech_max_retries": 32,
@@ -335,7 +336,7 @@ def dataset_suffix(dimension, array_id):
 
 
 def _output_directory(config, base):
-    """把数据集级维度与阵列追加到输出名，避免重复或冲突后缀。"""
+    """规范输出目录的维度和阵列后缀，识别可替换正式数据集的临时目录。"""
     value = config["save_root"]
     if not isinstance(value, str) or not value.strip():
         raise ValueError("save_root 必须为非空路径字符串")
@@ -344,9 +345,10 @@ def _output_directory(config, base):
     if not root.name:
         raise ValueError("save_root 必须包含数据集基名")
     root = root.parent.resolve() / root.name
-    if root.name.endswith(suffix):
+    dataset_name = root.name.removesuffix("_tmp")
+    if dataset_name.endswith(suffix):
         return str(root)
-    if any(root.name.endswith(dataset_suffix(dimension, array)) for dimension in DIMENSIONS for array in ARRAY_IDS):
+    if any(dataset_name.endswith(dataset_suffix(dimension, array)) for dimension in DIMENSIONS for array in ARRAY_IDS):
         raise ValueError(f"save_root 后缀与生效的维度或阵列冲突：{root.name}，应使用基名或 {suffix}")
     return str(root.with_name(root.name + suffix))
 
