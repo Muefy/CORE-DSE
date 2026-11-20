@@ -3,10 +3,13 @@
 模型默认使用完整方向注入，且支持消融模式用于可视化和对照。
 
 CORE 的音频参数保留位置接口，其余配置按 CE、方向条件、LGM 和 FE 分组并使用关键字传入。
+波形入口按参考麦的时频幅度归一化，重建前恢复原幅度尺度。
 """
 
 import copy
 import math
+import sys
+from pathlib import Path
 from typing import Optional, Tuple
 
 import torch
@@ -14,6 +17,11 @@ import torch.nn.init as init
 from torch import Tensor, nn
 from torch.nn import MultiheadAttention
 from torch.nn.parameter import Parameter
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from models.input_scaling import normalize_spatialnet_spectrum
 
 
 CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
@@ -2014,6 +2022,8 @@ class CORE(nn.Module):
         sample_rate: int = 16000,
         n_channels: int = 6,
         *,
+        use_input_normalization: bool = True,
+
 
         # 粗提取器（CE）分支
         use_spectral_branch: bool = True,
@@ -2069,6 +2079,7 @@ class CORE(nn.Module):
             stft_shift: STFT 帧移，单位为采样点。
             sample_rate: 输入波形采样率，单位为 Hz。
             n_channels: 输入麦克风通道数。
+            use_input_normalization: 是否按参考麦时频幅度归一化并在输出恢复尺度。
 
         粗提取器（CE）分支:
             use_spectral_branch: 是否启用频谱分支。
@@ -2123,6 +2134,8 @@ class CORE(nn.Module):
         各条件融合块的模型权重相互独立。
         """
         super().__init__()
+        if not isinstance(use_input_normalization, bool):
+            raise ValueError("use_input_normalization 必须为布尔值")
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
         if stft_shift <= 0:
@@ -2195,6 +2208,7 @@ class CORE(nn.Module):
         self.stft_length = stft_length
         self.stft_shift = stft_shift
         self.n_channels = n_channels
+        self.use_input_normalization = use_input_normalization
         self.sample_rate = sample_rate
         self.spectral_ce_hidden_dim = spectral_ce_hidden_dim
         self.ipd_ce_hidden_dim = ipd_ce_hidden_dim
@@ -2517,8 +2531,8 @@ class CORE(nn.Module):
         noisy_td: torch.Tensor,
         target_dirs: torch.Tensor | None,
         return_features: bool,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """共享完整前向，并按需记录中间特征与门控。"""
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor | None]:
+        """共享完整前向，并返回特征和可选的输入幅度尺度。"""
         if self.capture_gates:
             self.gate_captures = {}
             for module in self.modules():
@@ -2526,6 +2540,9 @@ class CORE(nn.Module):
                     module.last_gates = None
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
+        input_scale = None
+        if self.use_input_normalization:
+            noisy_stft, input_scale = normalize_spatialnet_spectrum(noisy_stft)
         condition_feature = None
         if self.requires_target_dirs:
             if target_dirs is None:
@@ -2549,6 +2566,8 @@ class CORE(nn.Module):
             features.update(layer_features)
         else:
             estimated_stft = self.spatial_net(fused_feature, condition_feature)
+        if input_scale is not None:
+            estimated_stft = estimated_stft * input_scale[:, 0]
         enhanced = self._get_istft(estimated_stft, original_length)
         if self.capture_gates:
             self.gate_captures = {
@@ -2556,7 +2575,7 @@ class CORE(nn.Module):
                 for name, module in self.named_modules()
                 if isinstance(module, TFGCA) and module.last_gates is not None
             }
-        return enhanced, features
+        return enhanced, features, input_scale
 
     def forward(
         self,
@@ -2564,7 +2583,7 @@ class CORE(nn.Module):
         target_dirs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """执行直接复频谱映射，常规前向不保存中间特征。"""
-        enhanced, _ = self._forward_impl(noisy_td, target_dirs, return_features=False)
+        enhanced, _, _ = self._forward_impl(noisy_td, target_dirs, return_features=False)
         return enhanced
 
     def forward_with_features(
@@ -2573,6 +2592,15 @@ class CORE(nn.Module):
         target_dirs: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """一次前向返回完整波形及 CE 和各主干层的 [B, C, F, T] 特征。"""
+        enhanced, features, _ = self._forward_impl(noisy_td, target_dirs, return_features=True)
+        return enhanced, features
+
+    def forward_with_probe_features(
+        self,
+        noisy_td: torch.Tensor,
+        target_dirs: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor | None]:
+        """返回增强波形、特征和用于恢复 Probe 复谱的 [B,1,F,T] 尺度。"""
         return self._forward_impl(noisy_td, target_dirs, return_features=True)
 
     def extra_repr(self) -> str:

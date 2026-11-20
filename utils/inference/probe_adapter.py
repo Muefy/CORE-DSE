@@ -53,13 +53,19 @@ class ProbeWaveformAdapter(nn.Module):
         if self.workflow_kind == "spatial_probe" and selected:
             if not getattr(self.model, "probe_feature_channels", {}):
                 raise ValueError("当前 SpatialNet 配置没有可观测的六层 Probe 特征")
-            waveform, features = self.model.forward_with_features(mixture, directions)
+            input_scale = None
+            if hasattr(self.model, "forward_with_probe_features"):
+                waveform, features, input_scale = self.model.forward_with_probe_features(mixture, directions)
+            else:
+                waveform, features = self.model.forward_with_features(mixture, directions)
             if "model" in output_names:
                 outputs["model"] = waveform
             raw = self.probe(features)
             for name in output_names:
                 if name != "model":
                     ri = raw[head_name(name)]
+                    if input_scale is not None:
+                        ri = ri * input_scale
                     outputs[name] = self.model._get_istft(torch.complex(ri[:, 0], ri[:, 1]), mixture.shape[-1])
         else:
             if "model" in output_names:

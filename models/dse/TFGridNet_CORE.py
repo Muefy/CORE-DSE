@@ -1,13 +1,23 @@
-"""实现双分支粗提取与可配置 TF-GridNet 精细增强的标准 CORE-DSE 模型。"""
+"""实现球谐条件双分支粗提取与可配置 TF-GridNet 精细增强的标准 CORE-DSE 模型。
+
+默认按每条混合波形的标准差缩放输入，输出恢复原幅度尺度。
+"""
 
 import copy
 import math
+import sys
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.nn import init
 from torch.nn.parameter import Parameter
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from models.input_scaling import normalize_tfgridnet_waveform
 
 
 HALF_PRECISION_DTYPES = (torch.float16, torch.bfloat16)
@@ -1413,6 +1423,7 @@ class CORE(nn.Module):
 
     音频输入与 STFT:
         stft_length, stft_shift, sample_rate, n_channels: 频谱分析和输入配置。
+        use_input_normalization: 是否按混合波形标准差缩放，并在输出时恢复尺度。
 
     粗提取器（CE）分支:
         spectral_num_blocks, spectral_ce_hidden_dim: 频谱分支块数和隐藏维度。
@@ -1450,6 +1461,7 @@ class CORE(nn.Module):
         sample_rate: int = 16000,
         n_channels: int = 6,
         *,
+        use_input_normalization: bool = True,
 
         # 粗提取器（CE）分支
         spectral_num_blocks: int = 1,
@@ -1489,6 +1501,8 @@ class CORE(nn.Module):
             raise ValueError(f"n_channels 必须至少为 2，当前为 {n_channels}")
         if sample_rate <= 0:
             raise ValueError(f"sample_rate 必须为正数，当前为 {sample_rate}")
+        if not isinstance(use_input_normalization, bool):
+            raise TypeError("use_input_normalization 必须是 bool")
         ce_sizes = {
             "spectral_ce_hidden_dim": spectral_ce_hidden_dim,
             "ipd_ce_hidden_dim": ipd_ce_hidden_dim,
@@ -1503,6 +1517,7 @@ class CORE(nn.Module):
         self.stft_shift = stft_shift
         self.n_channels = n_channels
         self.sample_rate = sample_rate
+        self.use_input_normalization = use_input_normalization
         self.spectral_ce_hidden_dim = spectral_ce_hidden_dim
         self.ipd_ce_hidden_dim = ipd_ce_hidden_dim
         self.spectral_num_blocks = spectral_num_blocks
@@ -1656,12 +1671,16 @@ class CORE(nn.Module):
         noisy_td: torch.Tensor,
         target_dirs: torch.Tensor,
     ) -> torch.Tensor:
-        """执行条件融合、复频谱映射和参考通道波形重建。"""
+        """按开关缩放混合波形，提取后恢复参考通道波形的原始尺度。"""
         original_length = noisy_td.shape[-1]
+        amplitude = None
+        if self.use_input_normalization:
+            noisy_td, amplitude = normalize_tfgridnet_waveform(noisy_td)
         noisy_stft = self._get_stft(noisy_td)
         fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
         estimated_stft = self.tf_gridnet(fused_feature)
-        return self._get_istft(estimated_stft, original_length)
+        waveform = self._get_istft(estimated_stft, original_length)
+        return waveform if amplitude is None else waveform * amplitude.squeeze(1)
 
     def extra_repr(self) -> str:
         """返回标准 CE 与 TF-GridNet 精细增强器的主要配置。"""
@@ -1674,7 +1693,8 @@ class CORE(nn.Module):
             f"encoding_type={self.encoding_type!r}, "
             f"tf_gca_mode={self.tf_gca_mode!r}, ce_output_dim={self.ce_output_dim}, "
             f"tfgridnet_activation={self.tfgridnet_activation!r}, "
-            f"tfgridnet_eps={self.tfgridnet_eps}"
+            f"tfgridnet_eps={self.tfgridnet_eps}, "
+            f"use_input_normalization={self.use_input_normalization}"
         )
 
 

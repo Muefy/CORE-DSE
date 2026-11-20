@@ -104,9 +104,12 @@ class ProbeTask(nn.Module):
         waveforms = {name: [None] * len(mixture) for name in self.feature_names} if reconstruct else {}
         for length, indices in self._groups(lengths):
             waves, angles = mixture[indices, :, :length], directions[indices]
+            input_scale = None
             with torch.no_grad():
                 if self.kind == "crm":
                     features = self.base_model.extract_ce_feature(waves, angles)
+                elif hasattr(self.base_model, "forward_with_probe_features"):
+                    _, features, input_scale = self.base_model.forward_with_probe_features(waves, angles)
                 else:
                     _, features = self.base_model.forward_with_features(waves, angles)
             outputs = {"ce": self.probe_model(features)} if self.kind == "crm" else self.probe_model(features)
@@ -114,6 +117,9 @@ class ProbeTask(nn.Module):
                 raise ValueError("Probe 输出头与 feature_names 不一致")
             for name in self.feature_names:
                 output = outputs[name]
+                # 复谱 Probe 的监督目标仍使用原始幅度。
+                if input_scale is not None:
+                    output = output * input_scale
                 rebuilt = self._waveform(output.detach(), waves, length) if reconstruct else None
                 for offset, index in enumerate(indices):
                     spectra[name][index] = output[offset:offset + 1]

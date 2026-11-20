@@ -1,9 +1,12 @@
 """SpatialNet-CORE 标准模型，支持粗提取方向条件和可配置的 SpatialNet 精增强主干。
 CORE 的音频参数保留位置接口，其余配置按 CE、方向条件、LGM 和 FE 分组并使用关键字传入。
+波形入口按参考麦的时频幅度归一化，重建前恢复原幅度尺度。
 """
 
 import copy
 import math
+import sys
+from pathlib import Path
 from typing import Optional, Tuple
 
 import torch
@@ -11,6 +14,11 @@ import torch.nn.init as init
 from torch import Tensor, nn
 from torch.nn import MultiheadAttention
 from torch.nn.parameter import Parameter
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from models.input_scaling import normalize_spatialnet_spectrum
 
 
 CONDITION_ENCODING_TYPES = ("spherical_harmonic",)
@@ -1147,6 +1155,8 @@ class CORE(nn.Module):
         stft_shift: int = 256,
         n_channels: int = 6,
         *,
+        use_input_normalization: bool = True,
+
 
         # 粗提取器（CE）分支
         num_blocks: int = 1,
@@ -1181,6 +1191,7 @@ class CORE(nn.Module):
             stft_length: STFT 窗长及 FFT 点数，单位为采样点。
             stft_shift: STFT 帧移，单位为采样点。
             n_channels: 输入麦克风通道数。
+            use_input_normalization: 是否按参考麦时频幅度归一化并在输出恢复尺度。
 
         粗提取器（CE）分支:
             num_blocks: 每个 CE 分支中的条件融合块数。
@@ -1211,6 +1222,8 @@ class CORE(nn.Module):
             spatialnet_dropout: 主干自注意力、时间前馈和全频模块的三个丢弃概率。
         """
         super().__init__()
+        if not isinstance(use_input_normalization, bool):
+            raise ValueError("use_input_normalization 必须为布尔值")
         encoding_type, conv_mode, frequency_kernel_size = "spherical_harmonic", "T-GConv", 3
         if stft_length <= 0:
             raise ValueError(f"stft_length 必须为正数，当前为 {stft_length}")
@@ -1226,6 +1239,7 @@ class CORE(nn.Module):
         self.stft_length = stft_length
         self.stft_shift = stft_shift
         self.n_channels = n_channels
+        self.use_input_normalization = use_input_normalization
         self.ce_hidden_dim = ce_hidden_dim
         self.num_blocks = num_blocks
         self.spherical_order = spherical_order
@@ -1400,8 +1414,13 @@ class CORE(nn.Module):
         """执行方向融合、复频谱映射和参考通道波形重建。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
+        input_scale = None
+        if self.use_input_normalization:
+            noisy_stft, input_scale = normalize_spatialnet_spectrum(noisy_stft)
         fused_feature = self._extract_ce_feature_from_stft(noisy_stft, target_dirs)
         estimated_stft = self.spatial_net(fused_feature)
+        if input_scale is not None:
+            estimated_stft = estimated_stft * input_scale[:, 0]
         return self._get_istft(estimated_stft, original_length)
 
     def extra_repr(self) -> str:

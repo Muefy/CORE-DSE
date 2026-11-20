@@ -10,7 +10,7 @@ sound_speed: 343.0
 reference_type: null  # null 时 room 使用 early_reb，plane_wave 使用 dry
 
 array:
-  array_id: A  # A 六麦圆阵、B 八麦矩形阵或 custom
+  array_id: A  # 可选 A、B、C、D、E 或 custom
   microphone_positions_m: null  # custom 时填写按通道排序的相对 [x,y,z] 坐标（米）
 
 scan:  # 角度与步长最多保留三位小数

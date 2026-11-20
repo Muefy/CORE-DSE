@@ -36,7 +36,7 @@ def validate_array(positions):
 
 
 def placement_offsets(config, array_positions):
-    """返回定位约束使用的坐标，内置阵列共用 A/B 联合坐标。"""
+    """返回墙距约束使用的坐标，A/B 共用联合边界。"""
     if config["array_id"] in ("A", "B"):
         positions = np.asarray((*ARRAY_GEOMETRIES_MM["A"], *ARRAY_GEOMETRIES_MM["B"])) / 1000.0
     else:

@@ -19,6 +19,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from models.input_scaling import normalize_tfgridnet_waveform
 from utils.bss_complexity import BSSComplexityProfiler
 
 
@@ -285,12 +286,8 @@ class TFGridNetV2Separator(nn.Module):
         if type(target_count) is not int or not 1 <= target_count <= self.max_sources:
             raise ValueError(f"target_count 必须为 1 至 {self.max_sources} 的整数")
 
-        amplitude = mixture.std(dim=(1, 2), keepdim=True)
-        if not torch.isfinite(amplitude).all():
-            raise ValueError("mixture 的标准差包含非有限值")
-        # 零方差输入用 1 作除数，并在输出恢复时保留原幅度 0。
-        divisor = torch.where(amplitude > 0, amplitude, torch.ones_like(amplitude))
-        spectrum = self._get_stft(mixture / divisor)
+        mixture, amplitude = normalize_tfgridnet_waveform(mixture)
+        spectrum = self._get_stft(mixture)
         spectrum = spectrum.transpose(2, 3)
         features = torch.cat((spectrum.real, spectrum.imag), dim=1)
         features = self.conv(features)
