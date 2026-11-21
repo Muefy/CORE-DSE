@@ -12,7 +12,7 @@ from torch import nn
 
 SPECTRAL_INPUT_TYPES = ("multi_ri", "ref_ri", "ref_mag")
 CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
-CONDITION_FUSION_TYPES = ("tf_gca", "film", "concat", "multiply", "scale")
+CONDITION_FUSION_TYPES = ("concat", "multiply", "scale", "film", "tf_gca")
 TF_GCA_MODES = (
     "standard_folded",
     "standard_explicit",
