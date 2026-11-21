@@ -1,6 +1,7 @@
 """评估合成测试集的原始混合，将逐参考及共享结果发布至 metrics。"""
 
 import csv
+import hashlib
 import json
 import math
 import os
@@ -165,8 +166,11 @@ def evaluate_test_mixture(dataset_root, *, sample_rate, num_channels, resource_r
         raise FileNotFoundError(f"测试集尚未发布 CSV 或标注：{test_root}")
     evaluation = test_root / "metrics"
     evaluation.mkdir(exist_ok=True)
-    # 锁独立于 run.json，进程异常退出时由操作系统释放，后续可重试。
-    with FileLock(str(evaluation / ".lock"), timeout=0):
+    lock_root = Path(tempfile.gettempdir()) / "core_dse_metric_locks"
+    lock_root.mkdir(exist_ok=True)
+    lock_name = hashlib.sha256(str(dataset_root).encode("utf-8")).hexdigest() + ".lock"
+    # 临时区锁文件固定保留，避免删除锁 inode 时产生并发竞争。
+    with FileLock(str(lock_root / lock_name), timeout=0):
         return _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels,
                                       resource_root, min_free_vram_gib)
 
