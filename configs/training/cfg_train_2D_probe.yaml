@@ -14,7 +14,7 @@ network_config:
 
   # 粗提取器（CE）分支
   use_spectral_branch: true  # 启用频谱CE分支
-  spectral_input_type: multichannel_real_imag  # 多麦复谱；也可选参考麦 magnitude 或 real_imag
+  spectral_input_type: multi_ri  # 多麦实虚部；也可选参考麦 ref_ri 实虚部或 ref_mag 幅度
   spectral_num_blocks: 1  # 频谱CE条件融合块数
   spectral_ce_hidden_dim: 64  # 频谱CE隐藏通道数
   use_ipd_branch: true  # 启用空间IPD分支

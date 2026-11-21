@@ -1,4 +1,6 @@
-"""JNF Probe 模型，支持 FT-JNF 配置、LGM 卷积与分组重排及 CE 特征、TF-GCA 门控和 CRM 观测。"""
+"""JNF Probe 模型，支持 FT-JNF 配置、LGM 卷积与分组重排及 CE 特征、TF-GCA 门控和 CRM 观测。
+频谱输入支持 multi_ri、ref_ri 和 ref_mag，分别对应多麦实虚部、参考麦实虚部和参考麦幅度。
+"""
 
 import copy
 import math
@@ -7,7 +9,7 @@ import torch
 from torch import nn
 
 
-SPECTRAL_INPUT_TYPES = ("multichannel_real_imag", "magnitude", "real_imag")
+SPECTRAL_INPUT_TYPES = ("multi_ri", "ref_ri", "ref_mag")
 CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
 TF_GCA_MODES = (
     "standard_folded",
@@ -1420,7 +1422,7 @@ class CORE(nn.Module):
 
         # 粗提取器（CE）分支
         use_spectral_branch: bool = True,
-        spectral_input_type: str = "multichannel_real_imag",
+        spectral_input_type: str = "multi_ri",
         spectral_num_blocks: int = 1,
         spectral_ce_hidden_dim: int = 64,
         use_ipd_branch: bool = True,
@@ -1463,8 +1465,8 @@ class CORE(nn.Module):
 
         粗提取器（CE）分支:
             use_spectral_branch: 是否启用频谱分支。
-            spectral_input_type: multichannel_real_imag 使用所有麦克风的实部和虚部。
-                magnitude 和 real_imag 分别使用参考麦克风 Mic_0 的幅度和实虚部。
+            spectral_input_type: multi_ri 使用所有麦克风的实部和虚部。
+                ref_ri 和 ref_mag 分别使用参考麦克风 Mic_0 的实虚部和幅度。
             spectral_num_blocks: 频谱 CE 分支的条件融合块数量，0 表示旁路 CE。
             spectral_ce_hidden_dim: 频谱 CE 分支的特征通道数。
             use_ipd_branch: 是否启用 IPD 分支。
@@ -1575,9 +1577,9 @@ class CORE(nn.Module):
         self.spectral_input_type = spectral_input_type
         self.ipd_input_dim = 2 * n_channels
         self.spectral_input_dim = {
-            "multichannel_real_imag": self.ipd_input_dim,
-            "magnitude": 1,
-            "real_imag": 2,
+            "multi_ri": self.ipd_input_dim,
+            "ref_ri": 2,
+            "ref_mag": 1,
         }[spectral_input_type]
         self.spectral_ce_hidden_dim = spectral_ce_hidden_dim
         self.ipd_ce_hidden_dim = ipd_ce_hidden_dim
@@ -1785,10 +1787,10 @@ class CORE(nn.Module):
 
     def _build_spectral_features(self, noisy_stft: torch.Tensor) -> torch.Tensor:
         """构建各麦克风的复谱特征或 Mic_0 的原始幅度与实虚部特征。"""
-        if self.spectral_input_type == "multichannel_real_imag":
+        if self.spectral_input_type == "multi_ri":
             return torch.cat((noisy_stft.real, noisy_stft.imag), dim=1)
         reference_stft = noisy_stft[:, 0:1, ...]
-        if self.spectral_input_type == "magnitude":
+        if self.spectral_input_type == "ref_mag":
             return reference_stft.abs()
         return torch.cat((reference_stft.real, reference_stft.imag), dim=1)
 

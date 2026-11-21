@@ -107,8 +107,8 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 | --- | --- |
 | JNF 原版 / v1 | `JNF_CORE.py` 可复现原双分支结构。v1 的分支开关、DOA 编码和 FE 投影使用 `JNF_CORE_ablation.py`。旧 `ce_hidden_dim` 和 `num_blocks` 分别映射到两个 CE 分支的宽度和块数。 |
 | JNF v2 / v3 | `JNF_CORE_ablation.py`。v2 默认 `condition_fusion_type: concat`、`use_lgm: false`、`tf_gca_mode: swapped_explicit`；v3 默认 `projection_groups: 4`，其他轻量选项按原配置填写。 |
-| JNF v4 / v5 | v4 使用 `JNF_CORE_ablation_physics.py`，保留 `beam` 和 `phase_distance`。v5 使用 `JNF_CORE_ablation.py`，默认组合为 `spectral_input_type: magnitude` 与 `tf_gca_mode: swapped_explicit`，可选 `real_imag`。 |
-| JNF v1/v5 Probe | `JNF_CORE_probe.py`，v1 使用默认的 `multichannel_real_imag` 和 `standard_folded`，v5 使用上表的参考麦频谱和 TF-GCA 配置。 |
+| JNF v4 / v5 | v4 使用 `JNF_CORE_ablation_physics.py`，保留 `beam` 和 `phase_distance`。v5 使用 `JNF_CORE_ablation.py`，默认组合为 `spectral_input_type: ref_mag` 与 `tf_gca_mode: swapped_explicit`，可选 `ref_ri`。 |
+| JNF v1/v5 Probe | `JNF_CORE_probe.py`，v1 使用默认的 `multi_ri` 和 `standard_folded`，v5 使用上表的参考麦频谱和 TF-GCA 配置。 |
 | SpatialNet 原版 / v1 / v2 | `SpatialNet_CORE.py` 为仅 CE 注入 DOA 的标准版；v1/v2 使用 `SpatialNet_CORE_ablation.py`。v1 路径使用 TF-GCA 与 LGM；v2 的 FiLM 和 LGM 开关按原配置填写。 |
 | SpatialNet v3 / v4 / v5 | `SpatialNet_CORE_layerwise_ablation.py` 默认完整注入。v3 复现设置为 `spherical_order: 5`、`projection_groups: 1`、`tf_gca_mode: swapped_explicit`。v4 标准是 6 层、CE 64/64、主干宽度 128、前馈 256、全频压缩 4、投影分组 2；本地旧 v4 默认五阶球谐，当前标准默认七阶。v5 large 使用 `spectral_ce_hidden_dim: 96`、`ipd_ce_hidden_dim: 96`、`spatialnet_num_layers: 10`、`spatialnet_dim_hidden: 192`、`spatialnet_dim_ffn: 384`、`spatialnet_dim_squeeze: 16`，球谐阶数按原配置。 |
 | SpatialNet v3 Probe | `SpatialNet_CORE_layerwise_probe.py`，复现旧配置时设 `spherical_order: 5`、`projection_groups: 1`、`tf_gca_mode: standard_folded`。新默认与标准逐层融合版一致。 |
