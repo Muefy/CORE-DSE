@@ -1,11 +1,12 @@
 """独立实现 Array C 四麦三维 SDFM、标准 SpatialNet、波形重建及分模块复杂度统计。
-模型按 Mic0 逐时频幅度归一化，在预测目标复谱后恢复尺度，默认仅依赖 PyTorch。
+模型按 Mic0 逐时频幅度归一化，在预测目标复谱后恢复尺度，前端宽度、深度和候选方向可调。
 直接运行使用 args 配置进行前向自检，复杂度统计额外需要可选的 ptflops。
 """
 
 import copy
 import math
 from collections.abc import Sequence
+from numbers import Real
 from typing import Optional, Tuple
 
 import torch
@@ -549,21 +550,22 @@ class _ChannelLayerNorm(nn.LayerNorm):
 class _ResidualFeatureBlock(nn.Module):
     """通过可选的时频深度卷积与通道前馈网络提取残差特征。"""
 
-    def __init__(self, channels: int, local_tf: bool):
-        """初始化局部卷积与两倍隐藏宽度的通道前馈网络。"""
+    def __init__(self, channels: int, local_tf: bool, ffn_multiplier: int = 2, local_kernel_size: int = 3):
+        """初始化局部卷积与指定隐藏宽度的通道前馈网络。"""
         super().__init__()
         self.local_mix = (
             nn.Sequential(
                 _ChannelLayerNorm(channels),
-                nn.Conv2d(channels, channels, 3, padding=1, groups=channels),
+                nn.Conv2d(channels, channels, local_kernel_size,
+                          padding=local_kernel_size // 2, groups=channels),
             )
             if local_tf else None
         )
         self.channel_mix = nn.Sequential(
             _ChannelLayerNorm(channels),
-            nn.Conv2d(channels, 2 * channels, 1),
+            nn.Conv2d(channels, ffn_multiplier * channels, 1),
             nn.GELU(),
-            nn.Conv2d(2 * channels, channels, 1),
+            nn.Conv2d(ffn_multiplier * channels, channels, 1),
         )
 
     def forward(self, feature: torch.Tensor) -> torch.Tensor:
@@ -606,10 +608,23 @@ class _SpatialProjection(nn.Linear):
         return real_feature + imag_feature + direction_feature[:, :, None, None]
 
 
+def _validate_direction_offsets(offsets: Sequence[float], name: str) -> tuple[float, ...]:
+    """校验候选偏移是非空、有限且无重复的实数序列。"""
+    if (not isinstance(offsets, Sequence) or isinstance(offsets, (str, bytes)) or not offsets
+            or any(isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value)
+                   for value in offsets)):
+        raise ValueError(f"{name} 必须是非空的有限实数序列")
+    values = tuple(float(value) for value in offsets)
+    if len(set(values)) != len(values):
+        raise ValueError(f"{name} 不得包含重复偏移")
+    encoded = torch.tensor(values, dtype=torch.float32)
+    if not torch.isfinite(encoded).all() or encoded.unique().numel() != len(values):
+        raise ValueError(f"{name} 转换为 FP32 后必须有限且无重复")
+    return values
+
+
 class _SDFMFrontEnd(nn.Module):
     """提取归一化谱、原始对数幅度和带阵列几何先验的空间特征。"""
-
-    output_dim = 128
 
     def __init__(
         self,
@@ -617,29 +632,51 @@ class _SDFMFrontEnd(nn.Module):
         sample_rate: int,
         mic_positions_m: torch.Tensor,
         *,
+        branch_channels: int = 64,
+        num_tf_blocks: int = 2,
+        num_spatial_blocks: int = 2,
+        ffn_multiplier: int = 2,
+        local_kernel_size: int = 3,
+        azimuth_offsets_deg: Sequence[float] = (-15.0, -10.0, -5.0, 0.0, 5.0, 10.0, 15.0),
         elevation_offsets_deg: Sequence[float] = (-15.0, 0.0, 15.0),
+        sound_speed: float = 343.0,
         direction_dim: int = 3,
     ):
-        """按实际麦数构造全配对、候选网格和两个 64 通道分支。"""
+        """按实际麦数构造全配对、候选网格及可配置的双分支。"""
         super().__init__()
+        for name, value in (("branch_channels", branch_channels), ("ffn_multiplier", ffn_multiplier)):
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} 必须是正整数")
+        for name, value in (("num_tf_blocks", num_tf_blocks), ("num_spatial_blocks", num_spatial_blocks)):
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} 必须是非负整数")
+        if type(local_kernel_size) is not int or local_kernel_size <= 0 or local_kernel_size % 2 != 1:
+            raise ValueError("local_kernel_size 必须是正奇数")
+        azimuth_offsets_deg = _validate_direction_offsets(azimuth_offsets_deg, "azimuth_offsets_deg")
+        elevation_offsets_deg = _validate_direction_offsets(elevation_offsets_deg, "elevation_offsets_deg")
+        if (isinstance(sound_speed, bool) or not isinstance(sound_speed, Real)
+                or not math.isfinite(sound_speed) or sound_speed <= 0):
+            raise ValueError("sound_speed 必须是有限正实数")
+        self.sound_speed = float(sound_speed)
+        self.output_dim = 2 * branch_channels
         n_channels = mic_positions_m.shape[0]
         pairs = torch.triu_indices(n_channels, n_channels, offset=1)
         self.register_buffer("mic_positions_m", mic_positions_m)
         self.register_buffer("pair_first", pairs[0], persistent=False)
         self.register_buffer("pair_second", pairs[1], persistent=False)
         self.register_buffer(
-            "azimuth_offsets", torch.tensor([-15., -10., -5., 0., 5., 10., 15.]), persistent=False,
+            "azimuth_offsets", torch.tensor(azimuth_offsets_deg), persistent=False,
         )
         self.register_buffer("elevation_offsets", torch.tensor(elevation_offsets_deg), persistent=False)
         self.register_buffer(
             "frequencies_hz", torch.fft.rfftfreq(stft_length, d=1.0 / sample_rate), persistent=False,
         )
-        channels = self.output_dim // 2
+        channels = branch_channels
         self.tf_branch = nn.Sequential(
             nn.Conv2d(3 * n_channels, channels, 1),
             nn.GELU(),
-            _ResidualFeatureBlock(channels, local_tf=True),
-            _ResidualFeatureBlock(channels, local_tf=True),
+            *(_ResidualFeatureBlock(channels, local_tf=True, ffn_multiplier=ffn_multiplier,
+                                    local_kernel_size=local_kernel_size) for _ in range(num_tf_blocks)),
             _ChannelLayerNorm(channels),
         )
         num_candidates = self.azimuth_offsets.numel() * self.elevation_offsets.numel()
@@ -648,8 +685,8 @@ class _SDFMFrontEnd(nn.Module):
         )
         self.spatial_branch = nn.Sequential(
             nn.GELU(),
-            _ResidualFeatureBlock(channels, local_tf=False),
-            _ResidualFeatureBlock(channels, local_tf=False),
+            *(_ResidualFeatureBlock(channels, local_tf=False, ffn_multiplier=ffn_multiplier,
+                                    local_kernel_size=local_kernel_size) for _ in range(num_spatial_blocks)),
             _ChannelLayerNorm(channels),
         )
 
@@ -674,7 +711,7 @@ class _SDFMFrontEnd(nn.Module):
         baselines = self.mic_positions_m[self.pair_first] - self.mic_positions_m[self.pair_second]
         # 对 X_i X_j*，声源方向上的麦间位移对应正相位差。
         distance = torch.einsum("bkd,pd->bkp", candidate_units, baselines)
-        phase = (2 * math.pi / 343.0) * distance[..., None] * self.frequencies_hz
+        phase = (2 * math.pi / self.sound_speed) * distance[..., None] * self.frequencies_hz
         return phase, query_unit[:, :self.spatial_projection.direction_dim]
 
     def forward(
@@ -683,7 +720,7 @@ class _SDFMFrontEnd(nn.Module):
         raw_stft: torch.Tensor,
         target_dirs: torch.Tensor,
     ) -> torch.Tensor:
-        """从对齐的原始与归一化频谱输出 [B,128,F,T] 特征。"""
+        """从对齐频谱输出 [B,2×branch_channels,F,T] 特征。"""
         phase, query_unit = self._direction_features(target_dirs)
         first = normalized_stft[:, self.pair_first]
         second = normalized_stft[:, self.pair_second]
@@ -709,12 +746,29 @@ class SpatialNetSDFM(nn.Module):
 
     def __init__(
         self,
+        # 音频输入与 STFT
         stft_length: int = 512,
         stft_shift: int = 256,
         n_channels: int = 4,
         *,
         sample_rate: int = 16000,
         mic_positions_m: Sequence[Sequence[float]] | None = None,
+
+        # SDFM 分支宽度与深度
+        sdfm_branch_channels: int = 64,
+        sdfm_num_tf_blocks: int = 2,
+        sdfm_num_spatial_blocks: int = 2,
+
+        # SDFM 局部特征建模
+        sdfm_ffn_multiplier: int = 2,
+        sdfm_local_kernel_size: int = 3,
+
+        # SDFM 方向候选与相位模板
+        sdfm_azimuth_offsets_deg: Sequence[float] = (-15.0, -10.0, -5.0, 0.0, 5.0, 10.0, 15.0),
+        sdfm_elevation_offsets_deg: Sequence[float] = (-15.0, 0.0, 15.0),
+        sdfm_sound_speed: float = 343.0,
+
+        # 精细增强器（FE）
         spatialnet_num_layers: int = 6,
         spatialnet_dim_hidden: int = 128,
         spatialnet_dim_ffn: int = 256,
@@ -727,14 +781,30 @@ class SpatialNetSDFM(nn.Module):
         spatialnet_padding: str = "zeros",
         spatialnet_dropout: tuple[float, float, float] = (0, 0, 0),
     ):
-        """初始化固定的四麦 SDFM 前端与可配置的 SpatialNet 主干。
+        """初始化可配置的四麦 SDFM 前端与 SpatialNet 主干。
 
-        参数:
+        音频输入与 STFT:
             stft_length: STFT 窗长和 FFT 点数。
             stft_shift: STFT 帧移，单位为采样点。
             n_channels: 输入麦克风数量，固定为 4。
             sample_rate: 波形采样率，单位为 Hz。
             mic_positions_m: 按输入通道排列的四个三维坐标，单位为米，默认使用 Array C。
+
+        SDFM 分支宽度与深度:
+            sdfm_branch_channels: SDFM 每个分支的输出通道数，两分支拼接后送入主干。
+            sdfm_num_tf_blocks: 时频分支的残差块数，允许为 0。
+            sdfm_num_spatial_blocks: 空间分支的残差块数，允许为 0。
+
+        SDFM 局部特征建模:
+            sdfm_ffn_multiplier: 前端残差块内通道前馈网络的隐藏维度倍率。
+            sdfm_local_kernel_size: 时频分支深度卷积的正奇数核大小。
+
+        SDFM 方向候选与相位模板:
+            sdfm_azimuth_offsets_deg: 围绕查询方位角展开的候选偏移，单位为度。
+            sdfm_elevation_offsets_deg: 围绕查询俯仰角展开的候选偏移，单位为度。
+            sdfm_sound_speed: 构造理论麦间相位差时使用的声速，单位为米每秒。
+
+        精细增强器（FE）:
             spatialnet_num_layers: 主干层数。
             spatialnet_dim_hidden: 主干隐藏通道数。
             spatialnet_dim_ffn: 主干时间卷积前馈网络的中间通道数。
@@ -771,7 +841,17 @@ class SpatialNetSDFM(nn.Module):
         self.n_channels = n_channels
         self.sample_rate = sample_rate
         self.register_buffer("window", torch.hann_window(stft_length).sqrt())
-        self.front_end = _SDFMFrontEnd(stft_length, sample_rate, positions)
+        self.front_end = _SDFMFrontEnd(
+            stft_length, sample_rate, positions,
+            branch_channels=sdfm_branch_channels,
+            num_tf_blocks=sdfm_num_tf_blocks,
+            num_spatial_blocks=sdfm_num_spatial_blocks,
+            ffn_multiplier=sdfm_ffn_multiplier,
+            local_kernel_size=sdfm_local_kernel_size,
+            azimuth_offsets_deg=sdfm_azimuth_offsets_deg,
+            elevation_offsets_deg=sdfm_elevation_offsets_deg,
+            sound_speed=sdfm_sound_speed,
+        )
         self.spatial_net = SpatialNet(
             input_dim=self.front_end.output_dim,
             num_freqs=stft_length // 2 + 1,
@@ -980,7 +1060,7 @@ class SpatialNetSDFMComplexityProfiler:
         print(
             f"Input: [{self.batch_size}, {self.model.n_channels}, {self.n_samples}] "
             f"| duration={self.n_samples / self.model.sample_rate:.3f} s "
-            f"| feature=[{self.batch_size}, 128, {self.n_freq}, {self.n_times}]"
+            f"| feature=[{self.batch_size}, {self.model.front_end.output_dim}, {self.n_freq}, {self.n_times}]"
         )
         _ComplexityReport.print_breakdown(
             "Frontend Breakdown", stats,
