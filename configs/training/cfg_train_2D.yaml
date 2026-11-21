@@ -1,27 +1,49 @@
 exp_info: |  # 可自由填写的多行实验描述
-  数据集：Easy_2D_ArrayA；模型：JNF_CORE_v1。
+  数据集：Easy_2D_ArrayA；模型：JNF_CORE_ablation。
 
-network: JNF_CORE_v1  # 自定义模型或实验名称，用于输出目录及记录
+network: JNF_CORE_ablation  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
   # 音频输入与 STFT
   stft_length: 512  # STFT 窗长及 FFT 点数
   stft_shift: 256  # STFT 帧移采样点数
+  sample_rate: 16000  # 输入波形采样率，用于方向特征计算
   n_channels: 6  # 输入麦克风通道数
 
   # 粗提取器（CE）分支
-  num_blocks: 1  # 粗提取器处理块数
-  ce_hidden_dim: 64  # 粗提取器隐藏通道数
+  use_spectral_branch: true  # 是否启用频谱分支
+  spectral_input_type: multi_ri  # multi_ri 多麦实虚部、ref_ri 参考麦实虚部、ref_mag 参考麦幅度
+  spectral_num_blocks: 1  # 频谱 CE 条件融合块数，0 表示旁路 CE
+  spectral_ce_hidden_dim: 64  # 频谱 CE 分支隐藏通道数
+  use_ipd_branch: true  # 是否启用麦克风间相位差分支
+  ipd_num_blocks: 1  # IPD CE 条件融合块数，0 表示旁路 CE
+  ipd_ce_hidden_dim: 64  # IPD CE 分支隐藏通道数
 
   # 方向编码与条件融合
+  encoding_type: spherical_harmonic  # 可选 one_hot、complex_exp、fourier、spherical_harmonic
   spherical_order: 5  # 球谐方向编码阶数
+  one_hot_num_classes: 360  # one-hot 方向类别数
+  fourier_order: 16  # Fourier 方向编码的最高展开阶数
+  condition_fusion_type: tf_gca  # 可选 concat、multiply、scale、film、tf_gca
+  tf_gca_mode: standard_folded  # 可选 standard_folded、standard_explicit、swapped_explicit、swapped_folded
   num_heads: 4  # 方向注意力头数
 
   # 局部门控模块（LGM）
-  ffn_multiplier: 1  # 局部门控前馈维度倍率
+  use_lgm: true  # 是否在条件融合后启用 LGM
+  ffn_multiplier: 1.0  # 局部门控前馈维度倍率
+  conv_mode: T-GConv  # 可选 SwiGLU、T-GConv、F-GConv、TF-DPGConv、FT-DPGConv、2D-GConv
   temporal_kernel_size: 5  # 时间卷积核大小
+  frequency_kernel_size: 3  # 频率卷积核大小
   conv_groups: 16  # 时间卷积分组数
+  projection_groups: 1  # LGM 两个 1×1 投影的分组数
+  use_channel_shuffle: false  # 是否在 LGM 分组投影前重排通道
   dropout: 0.0  # 模型随机丢弃概率
+
+  # 精细增强器（FE）
+  fe_projection_dim: null  # FE 输入投影维度，null 使用拼接特征的原始维度
+  ftjnf_n_lstm_hidden1: 256  # 频率轴双向 LSTM 的单向隐藏维度
+  ftjnf_n_lstm_hidden2: 128  # 时间轴双向 LSTM 的单向隐藏维度
+  ftjnf_dropout: 0.0  # FE 两层 LSTM 输出后的丢弃概率
 
 data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Easy_2D_ArrayA  # 二维阵列 A 数据集根目录
 exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC  # 实验结果根目录，使用服务器硬盘绝对路径
