@@ -1,6 +1,5 @@
 exp_info: |  # 可自由填写多行实验说明
-  阶段一训练底座并选择LOSS-best。
-  阶段二冻结底座，仅优化Probe原生MSE。
+  数据集：Hard_3D_ArrayA；模型：JNF_CORE_v1_probe。
 
 workflow_kind: spatial_probe  # 两阶段训练流程类型
 
