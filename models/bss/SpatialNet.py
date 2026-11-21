@@ -1,8 +1,10 @@
 """用官方 SpatialNet 构建多通道盲分离模型，并统计整体 MACs 和参数量。
 
+脚本内置 Mic0 逐时频幅度归一化，重建前恢复原幅度尺度。
+
 主干和波形处理依据 Audio-WestlakeU/NBSS 的固定版本：
 https://github.com/Audio-WestlakeU/NBSS/tree/cc42fc8ad2e6642c09b8f4169a85b4766dc22b7e/models
-Copyright (c) 2024 Changsheng Quan。许可原文见 models/licenses/NBSS.txt。
+Copyright (c) 2024 Changsheng Quan。
 """
 
 import math
@@ -18,8 +20,15 @@ import torch
 from torch import Tensor, nn
 from torch.nn import MultiheadAttention, Parameter, init
 
-from models.input_scaling import normalize_spatialnet_spectrum
 from utils.bss_complexity import BSSComplexityProfiler
+
+
+def normalize_spatialnet_spectrum(
+    spectrum: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """按 Mic0 的逐时频幅度缩放各麦复谱，返回归一化谱与恢复尺度。"""
+    scale = spectrum[:, :1].abs() + 1.0e-6
+    return spectrum / scale, scale
 
 
 class LinearGroup(nn.Module):

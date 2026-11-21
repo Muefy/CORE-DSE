@@ -2,7 +2,7 @@
 
 当前版本在 EaBNet_CORE 的因果 CE 与 EaBNet 主干基础上，加入
 JNF_CORE_v1 的分支选择、特征旁路、DOA 编码和 FE 投影功能。
-默认在平方根幅度压缩域提取特征并滤波，重建前还原复谱幅度。
+脚本内置幅度压缩与恢复，默认在平方根幅度压缩域提取特征并滤波，重建前还原复谱幅度。
 """
 
 import copy
@@ -16,7 +16,17 @@ from torch import nn
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from models.input_scaling import compress_eabnet_spectrum, restore_eabnet_spectrum
+
+def compress_eabnet_spectrum(spectrum: torch.Tensor) -> torch.Tensor:
+    """对每个复数系数的幅度开平方，保持相位和零值。"""
+    magnitude = spectrum.abs()
+    divisor = torch.where(magnitude > 0, magnitude, torch.ones_like(magnitude)).sqrt()
+    return spectrum / divisor
+
+
+def restore_eabnet_spectrum(spectrum: torch.Tensor) -> torch.Tensor:
+    """对估计复谱的幅度平方，恢复 iSTFT 所用的未压缩尺度。"""
+    return spectrum * spectrum.abs()
 
 
 CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")

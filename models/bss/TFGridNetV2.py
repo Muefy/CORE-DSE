@@ -1,8 +1,10 @@
-"""多通道 TF-GridNet V2 盲分离模型，支持可变输出路数和整体复杂度统计。"""
+"""多通道 TF-GridNet V2 盲分离模型，支持可变输出路数和整体复杂度统计。
+
+内置跨麦克风、跨时间的标准差归一化，并在输出恢复原幅度尺度。
+"""
 
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2017 Johns Hopkins University (Shinji Watanabe)
-# 许可原文见 models/licenses/ESPnet.txt。
 # 源码参考 ESPnet TFGridNetV2（1b4a1130c77e934cc9954102a2f9742976c9bfc2）。
 # https://github.com/espnet/espnet/blob/1b4a1130c77e934cc9954102a2f9742976c9bfc2/espnet2/enh/separator/tfgridnetv2_separator.py
 # 本文件将前向适配为本项目的多麦波形接口和可变输出路数。
@@ -19,8 +21,21 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from models.input_scaling import normalize_tfgridnet_waveform
 from utils.bss_complexity import BSSComplexityProfiler
+
+
+def normalize_tfgridnet_waveform(
+    mixture: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """用每条混合的跨麦、跨采样点标准差缩放波形，保留输出恢复尺度。"""
+    if mixture.ndim != 3:
+        raise ValueError("混合波形必须为 [B, C, samples]")
+    amplitude = mixture.std(dim=(1, 2), keepdim=True)
+    if not torch.isfinite(amplitude).all():
+        raise ValueError("混合波形的标准差包含非有限值")
+    # 零方差输入保持有限，恢复时仍使用原始尺度。
+    divisor = torch.where(amplitude > 0, amplitude, torch.ones_like(amplitude))
+    return mixture / divisor, amplitude
 
 
 class LayerNormalization4DCF(nn.Module):

@@ -4,7 +4,7 @@
 基于本项目既有 EaBNet 主干，按以下固定上游版本核对：
 https://github.com/Andong-Li-speech/EaBNet/blob/719f764bbc5128df8cf5eaf59d91e7a2a577939d/EaBNet.py
 采用 U²-Net、S-TCN 与复系数跨麦求和，每个输出源使用独立的一组滤波系数。
-默认在平方根幅度压缩域执行滤波，并在波形重建前还原复谱幅度。
+脚本内置幅度压缩与恢复，默认在平方根幅度压缩域执行滤波，并在波形重建前还原复谱幅度。
 复杂度仅统计网络本体，不含 STFT、iSTFT 和末端复数波束形成的信号恢复。
 """
 
@@ -18,8 +18,19 @@ CODE_ROOT = Path(__file__).resolve().parents[2]
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from models.input_scaling import compress_eabnet_spectrum, restore_eabnet_spectrum
 from utils.bss_complexity import BSSComplexityProfiler
+
+
+def compress_eabnet_spectrum(spectrum: torch.Tensor) -> torch.Tensor:
+    """对每个复数系数的幅度开平方，保持相位和零值。"""
+    magnitude = spectrum.abs()
+    divisor = torch.where(magnitude > 0, magnitude, torch.ones_like(magnitude)).sqrt()
+    return spectrum / divisor
+
+
+def restore_eabnet_spectrum(spectrum: torch.Tensor) -> torch.Tensor:
+    """对估计复谱的幅度平方，恢复 iSTFT 所用的未压缩尺度。"""
+    return spectrum * spectrum.abs()
 
 
 class U2NetEncoder(nn.Module):

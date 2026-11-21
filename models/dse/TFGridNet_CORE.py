@@ -1,6 +1,6 @@
 """实现球谐条件双分支粗提取与可配置 TF-GridNet 精细增强的标准 CORE-DSE 模型。
 
-默认按每条混合波形的标准差缩放输入，输出恢复原幅度尺度。
+内置跨麦克风、跨时间的标准差归一化，默认缩放输入并在输出恢复原幅度尺度。
 """
 
 import copy
@@ -17,7 +17,19 @@ from torch.nn.parameter import Parameter
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from models.input_scaling import normalize_tfgridnet_waveform
+
+def normalize_tfgridnet_waveform(
+    mixture: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """用每条混合的跨麦、跨采样点标准差缩放波形，保留输出恢复尺度。"""
+    if mixture.ndim != 3:
+        raise ValueError("混合波形必须为 [B, C, samples]")
+    amplitude = mixture.std(dim=(1, 2), keepdim=True)
+    if not torch.isfinite(amplitude).all():
+        raise ValueError("混合波形的标准差包含非有限值")
+    # 零方差输入保持有限，恢复时仍使用原始尺度。
+    divisor = torch.where(amplitude > 0, amplitude, torch.ones_like(amplitude))
+    return mixture / divisor, amplitude
 
 
 HALF_PRECISION_DTYPES = (torch.float16, torch.bfloat16)

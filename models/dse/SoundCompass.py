@@ -6,7 +6,6 @@
 官方 Mamba 和 FlashAttention 在支持 BF16 的 CUDA 设备上运行。
 上游代码版本为 dc11183e621b00a253b6ef3541edcdb22995f95c。
 https://github.com/ChoiShio/SoundCompass
-许可证见 models/licenses/SoundCompass.txt。
 """
 
 import copy

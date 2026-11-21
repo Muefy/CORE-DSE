@@ -1,7 +1,7 @@
 """实现球谐条件双分支粗提取与 EaBNet 精细增强的标准 CORE-DSE 模型。
 
 CE 使用折叠 TF-GCA 和因果时间组卷积，EaBNet 支持主干配置及 MIMO/MISO 波束形成。
-默认在平方根幅度压缩域提取特征并滤波，重建前还原复谱幅度。
+脚本内置幅度压缩与恢复，默认在平方根幅度压缩域提取特征并滤波，重建前还原复谱幅度。
 保留独立的复杂度统计与固定 DOA 下的频域逐帧因果性自检。
 """
 
@@ -16,7 +16,17 @@ from torch import nn
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from models.input_scaling import compress_eabnet_spectrum, restore_eabnet_spectrum
+
+def compress_eabnet_spectrum(spectrum: torch.Tensor) -> torch.Tensor:
+    """对每个复数系数的幅度开平方，保持相位和零值。"""
+    magnitude = spectrum.abs()
+    divisor = torch.where(magnitude > 0, magnitude, torch.ones_like(magnitude)).sqrt()
+    return spectrum / divisor
+
+
+def restore_eabnet_spectrum(spectrum: torch.Tensor) -> torch.Tensor:
+    """对估计复谱的幅度平方，恢复 iSTFT 所用的未压缩尺度。"""
+    return spectrum * spectrum.abs()
 
 
 CONDITION_ENCODING_TYPES = ("spherical_harmonic",)

@@ -3,7 +3,7 @@
 支持频谱/IPD 分支和 CE 旁路、DOA 编码、TF-GCA/FiLM、LGM 开关、FE 输入投影及主干配置。
 
 CORE 的音频参数保留位置接口，其余配置按 CE、方向条件、LGM 和 FE 分组并使用关键字传入。
-波形入口按参考麦的时频幅度归一化，重建前恢复原幅度尺度。
+脚本内置参考麦逐时频幅度归一化，重建前恢复原幅度尺度。
 """
 
 import copy
@@ -21,7 +21,13 @@ from torch.nn.parameter import Parameter
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from models.input_scaling import normalize_spatialnet_spectrum
+
+def normalize_spatialnet_spectrum(
+    spectrum: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """按 Mic0 的逐时频幅度缩放各麦复谱，返回归一化谱与恢复尺度。"""
+    scale = spectrum[:, :1].abs() + 1.0e-6
+    return spectrum / scale, scale
 
 
 CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
