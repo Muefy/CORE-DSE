@@ -9,6 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
+from importlib.metadata import version
 
 import numpy as np
 
@@ -123,6 +124,7 @@ class MultiASR:
             self._metadata = json.loads((self.directory / "ready.json").read_text(encoding="utf-8"))
             self._metadata.update(normalizer="Whisper EnglishTextNormalizer",
                                   normalizer_sha256=NORMALIZER_SHA256,
+                                  normalizer_transformers_version=version("transformers"),
                                   manifest_sha256={name: ASR_MANIFEST_SHA256[name] for name in self.models})
         except BaseException:
             self.close()

@@ -2,7 +2,7 @@
 
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 
@@ -39,7 +39,7 @@ def normalize_asr_config(options=None):
     if unknown:
         raise ValueError(f"未知 ASR 配置：{sorted(unknown)}")
     models = supplied.get("models", ["whisper", "qwen"])
-    if (not isinstance(models, (list, tuple)) or not models
+    if (not isinstance(models, Sequence) or isinstance(models, (str, bytes)) or not models
             or any(not isinstance(name, str) or name not in ASR_MODEL_SPECS for name in models)
             or len(set(models)) != len(models)):
         raise ValueError("asr.models 必须是 whisper、qwen 组成的非空无重复列表")
