@@ -1,14 +1,17 @@
-"""统一离线评估指标及失败记录，复用验证的 SI-SDR 源配对并读取显式共享权重。"""
+"""批量预计算神经评估指标，统一逐目标评分、缓存、失败记录和共享权重。"""
 
 import copy
 import hashlib
 import importlib
 import importlib.metadata
+import time
 from pathlib import Path
 
 import numpy as np
 import torch
 
+from utils.evaluation.asr_config import normalize_asr_config
+from utils.evaluation.evaluation_output import text_metric_name
 from utils.evaluation.validation_metrics import match_predictions
 
 
@@ -51,7 +54,8 @@ class MetricSuite:
     """按启用组计算逐目标指标，分开记录计算失败和条件不适用。"""
 
     def __init__(self, metrics, resource_root, device="cpu", has_targets=True,
-                 has_multiple_targets=True, *, has_enrollment=True, has_transcript=True, cpu_threads=None, dns_device=None):
+                 has_multiple_targets=True, *, has_enrollment=True, has_transcript=True, cpu_threads=None, dns_device=None,
+                 asr=None, metric_batch_size=8):
         """校验布尔开关、依赖和共享权重，提前构造需要复用的评估模型。"""
         self.metrics = copy.deepcopy(DEFAULT_METRICS)
         if metrics is not None:
@@ -74,6 +78,12 @@ class MetricSuite:
         self.resource_root = Path(resource_root).expanduser().resolve()
         self.functions, self.resources, self.dependencies = {}, {}, {}
         self.speech_metrics = {}
+        self.asr_config = normalize_asr_config(asr)
+        self.asr_models = self.asr_config["models"]
+        if type(metric_batch_size) is not int or metric_batch_size < 1:
+            raise ValueError("metric_batch_size 必须为正整数")
+        self.metric_batch_size = metric_batch_size
+        self._batch_results, self._timings = {}, {}
         self._pesq_eligibility = {}
         self.dependencies["torch"] = _version("torch")
         self.dependencies["numpy"] = _version("numpy")
@@ -105,9 +115,9 @@ class MetricSuite:
 
             self.speech_metrics["spksim"] = LocalSpeakerSimilarity(self.resource_root, self.device, cpu_threads=cpu_threads)
         if has_transcript and any(self.metrics["text"].values()):
-            from utils.evaluation.speaker_text_metrics import LocalWordErrorRate
+            from utils.evaluation.asr_runtime import MultiASR
 
-            self.speech_metrics["asr"] = LocalWordErrorRate(self.resource_root, self.device, cpu_threads=cpu_threads)
+            self.speech_metrics["asr"] = MultiASR(self.resource_root, self.device, config=self.asr_config, cpu_threads=cpu_threads)
         if self.metrics["non_intrusive"]["dnsmos"]:
             from utils.evaluation.dnsmos import LocalDNSMOS
 
@@ -134,6 +144,127 @@ class MetricSuite:
         if any(self.metrics["non_intrusive"][name] for name in ("dnsmos", "nisqa")):
             self.dependencies["librosa"] = _version("librosa")
 
+    @staticmethod
+    def _waveform_key(waveform, sample_rate):
+        """按采样率及波形内容定位当前样本块内可复用的推理结果。"""
+        audio = np.ascontiguousarray(waveform, dtype=np.float32)
+        return int(sample_rate), audio.size, hashlib.sha256(audio.tobytes()).hexdigest()
+
+    def _batch_value(self, waveform, sample_rate, name, calculate):
+        """读取已预计算的模型结果，未预热的直接调用保持原接口可用。"""
+        cached = self._batch_results.get(self._waveform_key(waveform, sample_rate), {})
+        value = cached[name] if name in cached else calculate()
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def clear_batch(self):
+        """释放当前块的预测与特征缓存，注册嵌入缓存继续跨块复用。"""
+        self._batch_results.clear()
+
+    def performance(self):
+        """返回累计阶段耗时及参与计算的波形数量。"""
+        result = copy.deepcopy(self._timings)
+        asr = self.speech_metrics.get("asr")
+        for model, values in getattr(asr, "statistics", {}).get("models", {}).items():
+            result[f"ASR_{model}"] = {"seconds": values.get("seconds", 0.0), "groups": values.get("batches", 0),
+                "waveforms": values.get("decoded_audio", 0), "peak_memory_bytes": values.get("peak_memory_bytes", 0),
+                "split_batches": values.get("split_batches", 0), "failed_waveforms": values.get("failed_audio", 0)}
+        return result
+
+    def _timed_batch(self, name, calculate, count):
+        """记录含预处理和数据回传的批次耗时，不增加逐条终端输出。"""
+        started = time.perf_counter()
+        if self.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(self.device)
+        try:
+            return calculate()
+        finally:
+            record = self._timings.setdefault(name, {"seconds": 0.0, "groups": 0, "waveforms": 0, "peak_memory_bytes": 0})
+            record["seconds"] += time.perf_counter() - started
+            record["groups"] += 1
+            record["waveforms"] += count
+            if self.device.type == "cuda":
+                record["peak_memory_bytes"] = max(record["peak_memory_bytes"], torch.cuda.max_memory_allocated(self.device))
+
+    def prepare_batch(self, requests):
+        """跨样本去重并批量预热神经指标，结果仍由逐目标评分接口发布。"""
+        self.clear_batch()
+        grouped = {}
+        enrollments = []
+        for waveform, sample_rate, references in requests:
+            key = self._waveform_key(waveform, sample_rate)
+            if key not in grouped:
+                grouped[key] = {"waveform": waveform, "sample_rate": sample_rate, "references": []}
+            grouped[key]["references"].extend(references)
+            enrollments.extend(reference["enrollment"] for reference in references if reference.get("enrollment"))
+        spksim = self.speech_metrics.get("spksim")
+        if spksim is not None:
+            pending = {spksim._enrollment_key(item): item for item in enrollments
+                       if spksim._enrollment_key(item) not in spksim._embeddings}
+            if pending:
+                self._timed_batch("SpkSim_enrollment", lambda: spksim.prepare_enrollments(list(pending.values()), self.metric_batch_size),
+                                  len(pending))
+        rates = {}
+        for key, entry in grouped.items():
+            rates.setdefault(entry["sample_rate"], []).append((key, entry))
+            self._batch_results[key] = {}
+        for sample_rate, entries in rates.items():
+            keys = [key for key, _ in entries]
+            waveforms = [entry["waveform"] for _, entry in entries]
+            # 三个16k模型复用同一份重采样；NISQA保留自己的原始采样率特征口径。
+            from utils.evaluation.speaker_text_metrics import _mono_16k
+            prepared = []
+            for waveform in waveforms:
+                try:
+                    prepared.append(_mono_16k(waveform, sample_rate, "神经评估").numpy())
+                except Exception as error:
+                    prepared.append(error)
+            for name, implementation, eligible in (
+                ("spksim", spksim, [any(ref.get("enrollment") for ref in entry["references"]) for _, entry in entries]),
+                ("utmos", self.speech_metrics.get("utmos"), [True] * len(entries)),
+                ("nisqa", getattr(self, "nisqa", None), [True] * len(entries)),
+            ):
+                if implementation is None:
+                    continue
+                positions = [index for index, enabled in enumerate(eligible) if enabled]
+                usable = [index for index in positions if name == "nisqa" or not isinstance(prepared[index], Exception)]
+                if usable:
+                    source = waveforms if name == "nisqa" else prepared
+                    method = implementation.encode_batch if name == "spksim" else implementation.score_batch
+                    values = self._timed_batch(name, lambda: method([source[index] for index in usable],
+                        sample_rate if name == "nisqa" else 16000, self.metric_batch_size), len(usable))
+                    for index, value in zip(usable, values):
+                        self._batch_results[keys[index]][name] = value
+                for index in set(positions) - set(usable):
+                    self._batch_results[keys[index]][name] = prepared[index]
+            asr = self.speech_metrics.get("asr")
+            if asr is not None:
+                positions = [index for index, (_, entry) in enumerate(entries)
+                             if any(ref.get("transcript") for ref in entry["references"])]
+                usable = [index for index in positions if not isinstance(prepared[index], Exception)]
+                if usable:
+                    try:
+                        result = self._timed_batch("ASR", lambda: asr.transcribe_batch([prepared[index] for index in usable], 16000), len(usable))
+                    except Exception as error:
+                        result = {model: [error] * len(usable) for model in self.asr_models}
+                    for model in self.asr_models:
+                        values = result.get(model, [])
+                        if len(values) != len(usable):
+                            values = [RuntimeError(f"ASR {model} 的批量结果数量错误")] * len(usable)
+                        for index, value in zip(usable, values):
+                            self._batch_results[keys[index]][f"asr:{model}"] = value
+                for index in set(positions) - set(usable):
+                    for model in self.asr_models:
+                        self._batch_results[keys[index]][f"asr:{model}"] = prepared[index]
+
+    def close(self):
+        """关闭当前套件拥有的持久ASR子进程并释放块内缓存。"""
+        asr = self.speech_metrics.get("asr")
+        if asr is not None:
+            asr.close()
+        self.clear_batch()
+
     def _resource(self, relative):
         """定位并记录共享资产的实际绝对路径与 SHA256，不复制或下载资产。"""
         path = self.resource_root / relative
@@ -146,6 +277,7 @@ class MetricSuite:
         """返回实际依赖、共享资产校验值、数值参数和源代码来源。"""
         return copy.deepcopy({
             "metrics": self.metrics, "device": str(self.device), "resource_root": str(self.resource_root),
+            "asr": self.asr_config, "metric_batch_size": self.metric_batch_size,
             "resources": self.resources, "dependencies": self.dependencies,
             "speech_metrics": {name: implementation.metadata() for name, implementation in self.speech_metrics.items()},
             "dnsmos_device": self.dnsmos.device if self.metrics["non_intrusive"]["dnsmos"] else None,
@@ -238,9 +370,11 @@ class MetricSuite:
                 try:
                     spksim = self.speech_metrics["spksim"]
                     if shared is None:
-                        value = spksim(waveform, sample_rate, enrollment)
+                        embedding = self._batch_value(waveform, sample_rate, "spksim", lambda: spksim.encode(waveform, sample_rate))
+                        value = spksim.compare(embedding, enrollment)
                     else:
-                        embedding = self._shared_result(shared, "spksim", lambda: spksim.encode(waveform, sample_rate))
+                        embedding = self._shared_result(shared, "spksim", lambda: self._batch_value(
+                            waveform, sample_rate, "spksim", lambda: spksim.encode(waveform, sample_rate)))
                         value = spksim.compare(embedding, enrollment)
                     records.append(self._record(target, "SpkSim", value))
                 except Exception as error:
@@ -251,44 +385,63 @@ class MetricSuite:
         return records
 
     def _text_records(self, target, waveform, sample_rate, reference, shared=None):
-        """一次解码供 WER 和 CER 共用，并保留一份原始文本。"""
+        """按所选ASR模型评分，一份转录同时生成百分数WER和CER。"""
         metrics = [name for name in ("wer", "cer") if self.metrics["text"][name]]
         if not metrics:
             return []
         transcript = reference.get("transcript")
         if not transcript:
-            return [self._record(target, name.upper(), status="not_applicable", reason="缺少已配对说话人的参考转录")
-                    for name in metrics]
+            return [self._record(target, text_metric_name(name, model), status="not_applicable", reason="缺少已配对说话人的参考转录")
+                    for name in metrics for model in self.asr_models]
         asr = self.speech_metrics["asr"]
-        try:
-            if shared is None:
-                hypothesis = asr.transcribe(waveform, sample_rate)
-            else:
-                hypothesis = self._shared_result(shared, "asr", lambda: asr.transcribe(waveform, sample_rate))
-        except Exception as error:
-            return [self._record(target, name.upper(), status="failed", reason=f"{type(error).__name__}: {error}")
-                    for name in metrics]
-        scores = {"wer": asr.score_transcript, "cer": asr.score_character_error}
-        records, transcript_saved = [], False
-        for name in metrics:
+        records, decoded = [], {}
+
+        def decode_all():
+            """直接调用时两个识别器也只执行一遍，mixture继续跨目标复用。"""
+            if "result" not in decoded:
+                calculate = lambda: asr.transcribe_batch([waveform], sample_rate)
+                decoded["result"] = calculate() if shared is None else self._shared_result(shared, "asr_all", calculate)
+            return decoded["result"]
+
+        for model in self.asr_models:
             try:
-                counts = scores[name](transcript, hypothesis)
-                record = self._record(target, name.upper(), counts.pop("value"))
-                if record["status"] == "ok":
-                    record.update(counts)
-                    if not transcript_saved:
-                        record.update(reference_transcript=transcript, asr_transcript=hypothesis,
-                                      speaker_index=reference.get("speaker_index"), speaker_id=reference.get("speaker_id"))
-                        transcript_saved = True
-                records.append(record)
+                def decode():
+                    """从当前块或单次共享解码读取当前模型的转录。"""
+                    def calculate():
+                        """为没有外部批处理的直接Suite调用保留完整转录能力。"""
+                        return decode_all()[model][0]
+                    return self._batch_value(waveform, sample_rate, f"asr:{model}", calculate)
+                hypothesis = decode() if shared is None else self._shared_result(shared, f"asr:{model}", decode)
+                if isinstance(hypothesis, Exception):
+                    raise hypothesis
             except Exception as error:
-                records.append(self._record(target, name.upper(), status="failed", reason=f"{type(error).__name__}: {error}"))
+                records.extend(self._record(target, text_metric_name(name, model), status="failed", reason=f"{type(error).__name__}: {error}")
+                               for name in metrics)
+                continue
+            scores = {"wer": asr.score_transcript, "cer": asr.score_character_error}
+            transcript_saved = False
+            for name in metrics:
+                try:
+                    counts = scores[name](transcript, hypothesis)
+                    record = self._record(target, text_metric_name(name, model), counts.pop("value") * 100.0)
+                    if record["status"] == "ok":
+                        record.update(counts)
+                        if not transcript_saved:
+                            record.update(reference_transcript=transcript, asr_transcript=hypothesis, asr_model=model,
+                                          speaker_index=reference.get("speaker_index"), speaker_id=reference.get("speaker_id"))
+                            transcript_saved = True
+                    records.append(record)
+                except Exception as error:
+                    records.append(self._record(target, text_metric_name(name, model), status="failed", reason=f"{type(error).__name__}: {error}"))
         return records
 
     def _paired_records(self, target, estimate, expected, mixture, sample_rate):
         """计算一个固定目标的波形参考指标，并保持 PESQ 资格与异常口径。"""
         records, enhanced_scores = [], {}
         low_energy = expected is not None and torch.sum((expected - expected.mean()) ** 2).item() <= 1e-8
+        signal_inputs = None
+        if expected is not None and not low_energy and any(self.metrics["signal"].values()):
+            signal_inputs = tuple(value.to(self.device) for value in (estimate, expected, mixture))
         for group in ("signal", "perceptual"):
             for name, enabled in self.metrics[group].items():
                 if not enabled:
@@ -309,8 +462,8 @@ class MetricSuite:
                     continue
                 try:
                     with torch.inference_mode():
-                        value = self._paired(name, estimate, expected, mixture, sample_rate,
-                                             enhanced_scores=enhanced_scores)
+                        inputs = signal_inputs if group == "signal" else (estimate, expected, mixture)
+                        value = self._paired(name, *inputs, sample_rate, enhanced_scores=enhanced_scores)
                     record = self._record(target, label, value)
                     if self.metrics["signal"].get(f"{name}i") and record["status"] == "ok":
                         enhanced_scores[name] = value
@@ -337,11 +490,12 @@ class MetricSuite:
                         result = self.dnsmos(waveform, sample_rate)
                         values = [result[key] for key in DNSMOS_NAMES]
                     elif name == "nisqa":
-                        values = self.nisqa(waveform, sample_rate)
+                        values = self._batch_value(waveform, sample_rate, "nisqa", lambda: self.nisqa(waveform, sample_rate))
                     elif name == "utmos":
-                        values = [self.speech_metrics["utmos"](waveform, sample_rate)]
+                        values = [self._batch_value(waveform, sample_rate, "utmos",
+                            lambda: self.speech_metrics["utmos"](waveform, sample_rate))]
                     else:
-                        values = [self.functions["srmr"](estimate, sample_rate, **SRMR_PARAMETERS)]
+                        values = [self.functions["srmr"](estimate.to(self.device), sample_rate, **SRMR_PARAMETERS)]
                 records.extend(self._record(target, label, value) for label, value in zip(labels, values))
             except Exception as error:
                 records.extend(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}") for label in labels)
@@ -352,13 +506,13 @@ class MetricSuite:
         waveform = np.ascontiguousarray(mixture, dtype=np.float32)
         if waveform.ndim != 1 or not waveform.size or not np.isfinite(waveform).all():
             raise ValueError("混合参考麦必须为非空、有限的一维波形")
-        estimate = torch.from_numpy(waveform).to(self.device)
+        estimate = torch.from_numpy(waveform)
         paired = {}
         for kind, targets in targets_by_type.items():
             targets = _array(targets, f"{kind} 参考")
             if targets.shape != (len(speaker_references), waveform.size):
                 raise ValueError(f"{kind} 的参考数量或长度与混合标注不一致")
-            expected = torch.from_numpy(targets).to(self.device)
+            expected = torch.from_numpy(targets)
             paired[kind] = [record for target, reference in enumerate(expected)
                             for record in self._paired_records(target, estimate, reference, estimate, sample_rate)]
         shared = {}
@@ -378,9 +532,9 @@ class MetricSuite:
             raise ValueError("mixture_channel 超出 mixture 的通道范围")
         if speaker_references and len(speaker_references) != prediction.shape[0]:
             raise ValueError("说话人参考数量与已配对输出不一致")
-        estimate = torch.from_numpy(prediction).to(self.device)
-        expected = None if targets is None else torch.from_numpy(targets).to(self.device)
-        mixture_channel_waveform = torch.from_numpy(mixture[mixture_channel]).to(self.device)
+        estimate = torch.from_numpy(prediction)
+        expected = None if targets is None else torch.from_numpy(targets)
+        mixture_channel_waveform = torch.from_numpy(mixture[mixture_channel])
         records = []
         for target in range(prediction.shape[0]):
             reference_waveform = None if expected is None else expected[target]

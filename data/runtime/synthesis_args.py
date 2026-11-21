@@ -1,8 +1,9 @@
-"""读取统一合成 YAML，展开并校验各划分的实际配置。"""
+"""读取合成 YAML，校验配套或独立测试命名、分组参数与混合评估配置。"""
 
 import copy
 import math
 import numbers
+import re
 from pathlib import Path
 
 import soundfile as sf
@@ -21,6 +22,7 @@ GLOBAL_FIELDS = {
     "sample_counts", "split_overrides", "dimension", "word_timestamp_paths",
     "array_id", "microphone_positions_m",
     "mixture_eval_enabled", "mixture_eval_min_free_vram_gib", "mixture_eval_resource_root",
+    "mixture_eval_asr", "mixture_eval_metric_batch_size",
 }
 CONFIG_SECTIONS = {
     "paths": {"librispeech_root", "noise_root", "save_root"},
@@ -36,7 +38,7 @@ CONFIG_SECTIONS = {
                    "noise_max_retries", "enrollment_max_retries"},
     "runtime": {"seed", "num_workers", "threads_per_worker", "scene_max_trials",
                 "direction_max_trials", "sample_max_retries", "diffuse_max_retries", "output_max_retries"},
-    "evaluation": {"enabled", "min_free_vram_gib", "resource_root"},
+    "evaluation": {"enabled", "min_free_vram_gib", "resource_root", "asr", "metric_batch_size"},
 }
 SPLIT_SECTIONS = {name: fields - GLOBAL_FIELDS for name, fields in CONFIG_SECTIONS.items()}
 SPLIT_SECTIONS.pop("evaluation")
@@ -97,6 +99,7 @@ def _defaults():
         "split_overrides": {}, "word_timestamp_paths": {},
         "mixture_eval_enabled": True, "mixture_eval_min_free_vram_gib": DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB,
         "mixture_eval_resource_root": None,
+        "mixture_eval_asr": None, "mixture_eval_metric_batch_size": 8,
         "enrollment_count": 3, "enrollment_duration": 5.0, "word_guard_ms": 10.0,
         "target_tail_guard_ms": 50.0, "max_tail_padding_ms": 250.0, "speech_max_retries": 32,
         "noise_max_retries": 32, "enrollment_max_retries": 32,
@@ -336,7 +339,7 @@ def dataset_suffix(dimension, array_id):
 
 
 def _output_directory(config, base):
-    """规范输出目录的维度和阵列后缀，识别可替换正式数据集的临时目录。"""
+    """识别独立 Test 特点名称，以及既有维度阵列后缀和临时目录。"""
     value = config["save_root"]
     if not isinstance(value, str) or not value.strip():
         raise ValueError("save_root 必须为非空路径字符串")
@@ -346,6 +349,12 @@ def _output_directory(config, base):
         raise ValueError("save_root 必须包含数据集基名")
     root = root.parent.resolve() / root.name
     dataset_name = root.name.removesuffix("_tmp")
+    test_name = re.fullmatch(r"Test_(2D|3D)_Array(A|B|C|D|E|Custom)_(.+)", dataset_name)
+    if test_name:
+        expected_array = "Custom" if config["array_id"] == "custom" else config["array_id"]
+        if test_name.group(1) != config["dimension"] or test_name.group(2) != expected_array:
+            raise ValueError(f"独立测试集名称与维度或阵列冲突：{root.name}")
+        return str(root)
     if dataset_name.endswith(suffix):
         return str(root)
     if any(dataset_name.endswith(dataset_suffix(dimension, array)) for dimension in DIMENSIONS for array in ARRAY_IDS):
@@ -396,6 +405,11 @@ def _validate_config(document, path_base):
     if resource_root is None:
         resource_root = str(Path(__file__).resolve().parents[2] / "utils" / "evaluation" / "pretrained")
     config["mixture_eval_resource_root"] = _path(resource_root, "evaluation.resource_root", path_base)
+    from utils.evaluation.asr_config import normalize_asr_config
+    config["mixture_eval_asr"] = normalize_asr_config(config["mixture_eval_asr"])
+    config["mixture_eval_metric_batch_size"] = _integer(
+        config["mixture_eval_metric_batch_size"], "evaluation.metric_batch_size",
+    )
     if not isinstance(config["train_csvs"], list) or ("train" in config["splits"] and not config["train_csvs"]):
         raise ValueError("train_csvs 必须为 CSV 路径列表，生成训练集时不能为空")
     config["train_csvs"] = [_path(value, "train_csvs", path_base) for value in config["train_csvs"]]

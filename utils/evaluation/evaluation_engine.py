@@ -1,4 +1,4 @@
-"""按测试集和独立输出目录原位评估波形，报告进度并保留原始预测。"""
+"""按测试集批量预计算神经指标并原位评估，报告进度并保留原始预测。"""
 
 import json
 from pathlib import Path
@@ -65,6 +65,7 @@ def metric_suite_options(config, datasets):
                   for reference in sample.get("speaker_references", [])]
     return {"metrics": config["metrics"], "resource_root": config["resources"]["root"],
             "device": config["runtime"]["metric_device"], "dns_device": config["runtime"].get("metric_dns_device"),
+            "asr": config.get("asr"), "metric_batch_size": config["runtime"].get("metric_batch_size", 8),
             "has_targets": has_targets,
             "has_multiple_targets": has_multiple,
             "has_enrollment": any(reference["enrollment"] for reference in references),
@@ -74,7 +75,7 @@ def metric_suite_options(config, datasets):
 def prepare_speaker_references(dataset, samples, metrics):
     """按主 CSV 的原始说话人索引读取评分转录与注册语音身份。"""
     use_enrollment = metrics.get("speaker", {}).get("spksim", False)
-    use_transcript = any(metrics.get("text", {}).values())
+    use_transcript = any(metrics.get("text", {}).get(name, False) for name in ("wer", "cer"))
     if not (use_enrollment or use_transcript):
         return
     from utils.data.dataloader_annotations import _audio_path, _integer, _read_jsonl
@@ -137,8 +138,8 @@ def read_prediction_audio(rows, sample):
     return prediction
 
 
-def evaluate_sample(task, dataset, sample, rows, suite):
-    """评估一条 mixture，保留原始输出槽位并返回当前参考的配对和指标。"""
+def _prepare_sample(task, dataset, sample, rows):
+    """只读取和配对一次原始输出，供批量预计算及逐目标评分共同使用。"""
     rows = sorted(rows, key=lambda row: row["prediction_index"])
     count = len(rows)
     if [row["prediction_index"] for row in rows] != list(range(count)):
@@ -156,6 +157,15 @@ def evaluate_sample(task, dataset, sample, rows, suite):
 
         prediction, permutation = match_predictions(prediction, targets)
         matching = "si_sdr"
+    return rows, mixture, targets, prediction, permutation, matching
+
+
+def evaluate_sample(task, dataset, sample, rows, suite, *, prepared=None):
+    """评估一条 mixture，保留原始输出槽位并返回当前参考的配对和指标。"""
+    rows, mixture, targets, prediction, permutation, matching = (
+        _prepare_sample(task, dataset, sample, rows) if prepared is None else prepared
+    )
+    count = len(rows)
     directions = sample.get("speaker_doas_deg", [])
     if directions and len(directions) != count:
         raise ValueError(f"当前目标方向数量与原始输出不一致：{sample['sample_id']}")
@@ -178,8 +188,8 @@ def evaluate_sample(task, dataset, sample, rows, suite):
     return mapping, metrics
 
 
-def evaluate_mixture_sample(dataset, sample, suite):
-    """一次读取 Mic 0，再按实际参考类型逐路评分并共用场景结果。"""
+def _prepare_mixture_sample(dataset, sample):
+    """读取一次混合及全部参考类型，保持原有文件内容校验。"""
     mixture, _ = read_sample(sample, dataset, load_targets=False)
     targets_by_type = {}
     for kind, paths in sample["target_paths_by_type"].items():
@@ -191,6 +201,12 @@ def evaluate_mixture_sample(dataset, sample, suite):
                 raise ValueError(f"{kind} 参考采样率、形状或波形无效：{path}")
             targets.append(audio[:, 0])
         targets_by_type[kind] = np.stack(targets)
+    return mixture, targets_by_type
+
+
+def evaluate_mixture_sample(dataset, sample, suite, *, prepared=None):
+    """一次读取 Mic 0，再按实际参考类型逐路评分并共用场景结果。"""
+    mixture, targets_by_type = _prepare_mixture_sample(dataset, sample) if prepared is None else prepared
     paired, scene, speaker = suite.evaluate_mixture(
         mixture[dataset["target_channel"]], targets_by_type, sample["sample_rate"], sample["speaker_references"],
     )
@@ -201,6 +217,35 @@ def evaluate_mixture_sample(dataset, sample, suite):
 
     return {"paired": {kind: annotate(rows) for kind, rows in paired.items()},
             "scene": annotate(scene), "speaker": annotate(speaker)}
+
+
+def evaluate_batch(task, dataset, items, suite):
+    """在有界样本块中跨样本组批，按原始样本顺序逐个发布完整结果。"""
+    prepared, requests = [], []
+    for sample, rows in items:
+        try:
+            if rows is None:
+                values = _prepare_mixture_sample(dataset, sample)
+                requests.append((values[0][dataset["target_channel"]], sample["sample_rate"], sample["speaker_references"]))
+            else:
+                values = _prepare_sample(task, dataset, sample, rows)
+                references = sample.get("speaker_references", []) if values[-1] != "unmatched" else []
+                for index, waveform in enumerate(values[3]):
+                    requests.append((waveform, sample["sample_rate"], [references[index]] if references else []))
+            prepared.append((sample, rows, values))
+        except Exception as error:
+            raise RuntimeError(f"sample_id={sample['sample_id']} 读取或配对失败：{error}") from error
+    try:
+        suite.prepare_batch(requests)
+        for sample, rows, values in prepared:
+            if rows is None:
+                result = evaluate_mixture_sample(dataset, sample, suite, prepared=values)
+            else:
+                mapping, metrics = evaluate_sample(task, dataset, sample, rows, suite, prepared=values)
+                result = {"mapping": mapping, "metrics": metrics}
+            yield {"sample_id": sample["sample_id"], "target_count": sample["target_count"], **result}
+    finally:
+        suite.clear_batch()
 
 
 def write_evaluation(dataset_dir, output_name, mapping, metrics):
@@ -232,13 +277,16 @@ def evaluate_output(dataset_dir, output_name, task, dataset, samples, indexed, s
     """串行计算一个输出分支的指标并保留原始预测。"""
     mapping, metrics = [], []
     annotations = annotation_identity(samples)
-    for position, sample in enumerate(samples, 1):
-        sample_mapping, sample_metrics = evaluate_sample(task, dataset, sample, indexed[sample["sample_id"]], suite)
-        mapping.extend(sample_mapping)
-        metrics.extend(sample_metrics)
-        if on_sample is not None:
-            on_sample()
-        else:
-            print(f"stage=evaluate output={output_name} dataset={dataset['name']} mixture={position}/{len(samples)} sample_id={sample['sample_id']}", flush=True)
+    position = 0
+    for start in range(0, len(samples), suite.metric_batch_size):
+        items = [(sample, indexed[sample["sample_id"]]) for sample in samples[start:start + suite.metric_batch_size]]
+        for record in evaluate_batch(task, dataset, items, suite):
+            mapping.extend(record["mapping"])
+            metrics.extend(record["metrics"])
+            position += 1
+            if on_sample is not None:
+                on_sample()
+            else:
+                print(f"stage=evaluate output={output_name} dataset={dataset['name']} mixture={position}/{len(samples)} sample_id={record['sample_id']}", flush=True)
     write_evaluation(dataset_dir, output_name, mapping, metrics)
     return annotations

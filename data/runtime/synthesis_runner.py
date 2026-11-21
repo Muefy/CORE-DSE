@@ -545,7 +545,7 @@ def _generate_split(config, scene_sampler, root, indexes, split, details, inform
 
 
 def _evaluate_completed_test(root, config, information):
-    """合成发布后独立评估测试集，保留生成结果供失败时补评。"""
+    """发布后按所选 ASR 和批量参数评估混合，保留音频供失败时补评。"""
     try:
         from utils.evaluation.mixture_evaluation import evaluate_test_mixture
 
@@ -554,6 +554,8 @@ def _evaluate_completed_test(root, config, information):
             num_channels=len(information["arrays"]["test"]["microphone_positions_m"]),
             min_free_vram_gib=config["mixture_eval_min_free_vram_gib"],
             resource_root=config["mixture_eval_resource_root"],
+            asr=config.get("mixture_eval_asr"),
+            metric_batch_size=config.get("mixture_eval_metric_batch_size", 8),
         )
     except Exception as error:
         directory = root / "test" / "metrics"

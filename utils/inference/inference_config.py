@@ -10,6 +10,7 @@ from omegaconf import OmegaConf
 
 from data.output.audio_paths import REFERENCE_TYPES
 from utils.training.training_config import apply_config_overrides, format_yaml_sections
+from utils.evaluation.asr_config import normalize_asr_config
 
 
 TASK_ENTRIES = {
@@ -141,7 +142,7 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     config = OmegaConf.to_container(loaded, resolve=True, throw_on_missing=True)
     required = {"experiment_dir", "mode", "output_names", "prediction_run", "checkpoint", "datasets", "runtime", "metrics", "resources"}
     missing = required - set(config)
-    unknown = set(config) - required - {"target_type"}
+    unknown = set(config) - required - {"target_type", "asr"}
     if missing or unknown:
         raise ValueError(f"推理配置大类不符，缺少={sorted(missing)}，未知={sorted(unknown)}")
     target_type = config.setdefault("target_type", None)
@@ -169,12 +170,15 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         raise ValueError("checkpoint.file 必须是文件路径字符串或 null")
     runtime = config["runtime"]
     runtime_keys = {"device", "gpu_ids", "cpu_threads", "metric_device", "seed", "deterministic"}
-    optional_runtime_keys = {"metric_workers", "metric_dns_device"}
+    optional_runtime_keys = {"metric_workers", "metric_dns_device", "metric_batch_size"}
     if not isinstance(runtime, dict) or runtime_keys - set(runtime) or set(runtime) - runtime_keys - optional_runtime_keys:
         raise ValueError(f"runtime 必须显式配置 {sorted(runtime_keys)}，并可选配置 {sorted(optional_runtime_keys)}")
     metric_workers = runtime.get("metric_workers", 4)
     if type(metric_workers) is not int or metric_workers < 1:
         raise ValueError("metric_workers 必须为正整数")
+    metric_batch_size = runtime.setdefault("metric_batch_size", 8)
+    if type(metric_batch_size) is not int or metric_batch_size < 1:
+        raise ValueError("metric_batch_size 必须为正整数")
     if runtime["device"] not in {"auto", "cpu", "cuda"} or runtime["metric_device"] not in {"auto", "cpu", "cuda"}:
         raise ValueError("runtime.device 或 metric_device 不合法")
     if runtime.get("metric_dns_device") not in (None, "cpu", "cuda"):
@@ -208,6 +212,9 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     if not isinstance(config["resources"], dict) or set(config["resources"]) != {"root"}:
         raise ValueError("resources 只允许 root")
     resource = config["resources"]["root"]
+    config["asr"] = normalize_asr_config(config.get("asr"))
+    if any(config["metrics"]["text"].values()) and not config["asr"]["models"]:
+        raise ValueError("启用 WER 或 CER 时，asr.models 至少选择一个模型")
     if resource is None:
         resource = information.get("inference", {}).get("resource_root")
         if not resource and information.get("origin_code_root"):

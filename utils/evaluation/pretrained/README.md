@@ -34,3 +34,14 @@ SpkSim 使用 [Microsoft UniSpeech 的 WavLM Large 声纹验证检查点](https:
 UTMOS 的评分头及波形口径来自 [SpeechMOS v1.2.0](https://github.com/tarepan/SpeechMOS/tree/ed25eacbfa42b99156c36ebec67a733b5dbb9b79)。本地使用 TorchAudio 的 wav2vec2 base 主干，按 SpeechMOS 的对应参数加载并在整段特征上汇总分数。SpeechMOS 代码为 [MIT License](https://github.com/tarepan/SpeechMOS/blob/ed25eacbfa42b99156c36ebec67a733b5dbb9b79/LICENSE)，Copyright (c) 2023 tarepan。权重源自 [sarulab-speech/UTMOS22](https://github.com/sarulab-speech/UTMOS22)，Copyright (c) 2022 Saruwatari & Koyama laboratory, The University of Tokyo，采用 [MIT License](https://github.com/sarulab-speech/UTMOS22/blob/master/LICENSE)。
 
 若原项目迁移到新路径，应显式调整推理配置的共享资源目录。缺失权重时评估启动报错，不会自动联网获取。
+
+## 多 ASR 评估资源
+
+新流程使用独立 `asr/` 目录，保留上述 `wer/` 给历史冻结代码。通过 `scripts/inference/prepare_asr_resources.py` 的 `models` 列表准备需要的模型；每个模型独立生成完整文件清单，运行时仅校验选中的模型。该目录由 Git 忽略，其他服务器应运行同一资源准备脚本。
+
+| 选择名称 | 官方模型 | 固定 revision |
+|---|---|---|
+| `whisper` | [Whisper large-v3-turbo](https://huggingface.co/openai/whisper-large-v3-turbo) | `41f01f3fe87f28c78e2fbf8b568835947dd65ed9` |
+| `qwen` | [Qwen3-ASR-0.6B](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) | `5eb144179a02acc5e5ba31e748d22b0cf3e303b0` |
+
+各目录 `manifest.json` 的固定 SHA256 以及公共英语规范化词表的哈希见 `utils/evaluation/asr_config.py`。只使用 Qwen 时也沿用同一规范化词表，无需加载 Whisper 权重。推理由独立 `Conda_AALab_asr` 环境执行，依赖版本见 `requirements-asr.txt`。

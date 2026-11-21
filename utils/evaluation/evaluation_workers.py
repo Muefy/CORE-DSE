@@ -1,4 +1,4 @@
-"""监督本地 CPU 或逐卡 CUDA 评估进程，按原始样本顺序汇总指标。"""
+"""监督逐卡或CPU评估进程，跨样本批量预计算神经指标并按原顺序汇总。"""
 
 import os
 import subprocess
@@ -12,7 +12,7 @@ import psutil
 import torch
 from threadpoolctl import threadpool_limits
 
-from utils.evaluation.evaluation_engine import evaluate_mixture_sample, evaluate_sample, metric_suite_options, write_evaluation
+from utils.evaluation.evaluation_engine import evaluate_batch, metric_suite_options, write_evaluation
 from utils.evaluation.metric_suite import MetricSuite
 from utils.inference.inference_config import read_json
 from utils.inference.inference_data import annotation_identity
@@ -25,6 +25,7 @@ WORKER_ENV = "CORE_DSE_EVALUATION_WORKER"
 
 def _run_worker(directory):
     """初始化一次指标模型，依次处理主进程发布的分支分片。"""
+    suite = None
     try:
         torch.set_num_threads(1)
         torch.set_num_interop_threads(1)
@@ -45,24 +46,23 @@ def _run_worker(directory):
                 job = read_json(job_path)
                 records = []
                 with (directory / f"count_{sequence}").open("ab", buffering=0) as counter:
-                    for sample, predictions in job["items"]:
+                    for start in range(0, len(job["items"]), suite.metric_batch_size):
+                        items = job["items"][start:start + suite.metric_batch_size]
                         try:
-                            if predictions is None:
-                                result = evaluate_mixture_sample(job["dataset"], sample, suite)
-                            else:
-                                mapping, metrics = evaluate_sample(job["task"], job["dataset"], sample, predictions, suite)
-                                result = {"mapping": mapping, "metrics": metrics}
+                            for record in evaluate_batch(job["task"], job["dataset"], items, suite):
+                                records.append(record)
+                                counter.write(b"\x01")
                         except Exception as error:
-                            raise RuntimeError(
-                                f"{job['dataset']['name']}/{job['output_name']} sample_id={sample['sample_id']}：{error}"
-                            ) from error
-                        records.append({"sample_id": sample["sample_id"], "target_count": sample["target_count"], **result})
-                        counter.write(b"\x01")
+                            raise RuntimeError(f"{job['dataset']['name']}/{job['output_name']}：{error}") from error
+                write_json(directory / "performance.json", suite.performance())
                 write_json(directory / f"result_{sequence}.json", records)
                 sequence += 1
     except Exception as error:
         write_json(directory / "error.json", {"error": f"{type(error).__name__}: {error}"})
         raise
+    finally:
+        if suite is not None:
+            suite.close()
 
 
 class EvaluationWorkers:
@@ -173,6 +173,14 @@ class EvaluationWorkers:
                 sample["target_count"] = count
                 ordered[index] = record
 
+        performance = {}
+        for _, folder in self.processes:
+            path = folder / "performance.json"
+            for name, values in (read_json(path) if path.is_file() else {}).items():
+                total = performance.setdefault(name, {})
+                for key, value in values.items():
+                    total[key] = max(total.get(key, 0), value) if key == "peak_memory_bytes" else total.get(key, 0) + value
+        self.metadata["performance"] = performance
         return ordered
 
     def release_branch(self):
@@ -186,7 +194,7 @@ class EvaluationWorkers:
         """通知完成任务的进程退出并确认退出码。"""
         (self.directory / "stop").touch()
         for child, folder in self.processes:
-            if child.wait(timeout=5) != 0:
+            if child.wait(timeout=30) != 0:
                 raise RuntimeError(f"评估进程 {folder.name} 未正常退出，退出码={child.returncode}")
 
     def terminate(self):

@@ -1,4 +1,4 @@
-"""用本地 SpeechMOS UTMOS22 Strong 检查点评估单路输出语音的自然度。"""
+"""用本地 SpeechMOS UTMOS22 Strong 检查点按严格等长批次评估完整语音自然度。"""
 
 # 评分头和时间平均来自 SpeechMOS v1.2.0（MIT，Copyright (c) 2023 tarepan）。
 # 使用 TorchAudio 的 wav2vec2_base 复现相同的 Fairseq 主干。声明见 pretrained/README.md。
@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from utils.evaluation.batch_inference import equal_length_batches
 from utils.evaluation.speaker_text_metrics import _metric_device, _mono_16k, _resource_hashes
 
 
@@ -105,11 +106,28 @@ class LocalUTMOS:
         """记录 UTMOS 来源、权重哈希和实际依赖版本。"""
         return self._metadata
 
-    def __call__(self, waveform, sample_rate):
-        """将有效单路音频重采样至 16 kHz 后预测自然度。"""
-        waveform = _mono_16k(waveform, sample_rate, "UTMOS")
-        if len(waveform) < 400:
+    def _score_batch(self, waveforms):
+        """对严格等长的完整波形批量预测，不补零或改变时间平均范围。"""
+        if any(len(waveform) < 400 for waveform in waveforms):
             raise ValueError("UTMOS 音频短于形成一帧 wav2vec2 特征所需的长度")
         with torch.inference_mode():
-            score = self.model(waveform.unsqueeze(0).to(self.device))[0]
-        return float(score)
+            scores = self.model(torch.stack(waveforms).to(self.device)).cpu()
+        return scores.tolist()
+
+    def score_batch(self, waveforms, sample_rate, batch_size=8):
+        """按长度分桶并隔离异常，逐条返回自然度或异常。"""
+        converted, positions, result = [], [], [None] * len(waveforms)
+        for index, waveform in enumerate(waveforms):
+            try:
+                converted.append(_mono_16k(waveform, sample_rate, "UTMOS"))
+                positions.append(index)
+            except Exception as error:
+                result[index] = error
+        values = equal_length_batches(converted, self._score_batch, batch_size)
+        for index, value in zip(positions, values):
+            result[index] = value
+        return result
+
+    def __call__(self, waveform, sample_rate):
+        """将有效单路音频重采样至 16 kHz 后预测自然度。"""
+        return self._score_batch([_mono_16k(waveform, sample_rate, "UTMOS")])[0]

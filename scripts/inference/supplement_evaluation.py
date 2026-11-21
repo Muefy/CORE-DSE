@@ -1,4 +1,4 @@
-"""复用历史盲分离或逐 DOA 分离实验的音频和配对，补算指标和转录。"""
+"""复用分离实验的音频和配对，按 ASR 列表补算百分数指标及逐模型转录。"""
 
 import sys
 from pathlib import Path
@@ -21,6 +21,13 @@ args = {
     "checkpoint_samples": 10,  # 每计算多少条混合样本保存一次补评进度。
     "limit": None,  # 正整数只试算前若干条并返回状态，None 执行全量补评。
     "include_cer": False,  # 是否同时补算字符错误率。
+    "metric_batch_size": 8,  # 每个评估批次最多处理的样本数。
+    "asr": {
+        "models": ["whisper", "qwen"],  # 启用的 ASR：Whisper Turbo、Qwen3-ASR-0.6B。
+        "batch_size": 8,  # 单次 ASR 前向最多处理的波形路数。
+        "max_batch_seconds": 80.0,  # ASR 批次音频总时长上限，超长单条独立处理。
+        "python_executable": None,  # None 使用独立 ASR 环境的默认解释器。
+    },
 }
 
 

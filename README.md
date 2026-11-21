@@ -49,6 +49,14 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 
 含 `test` 的合成完成后自动评估 Mic 0 混合。各参考的波形指标、共享指标和运行记录写入 `test/metrics/`，摘要写入 `test/summary.txt` 和 `test/overall.txt`。评估最多使用四张可见 GPU，以 `evaluation.min_free_vram_gib` 筛选剩余显存。缺少符合条件的设备时记录待运行状态，可用 [evaluate_test_mixture.py](scripts/inference/evaluate_test_mixture.py) 补跑。
 
+独立控制变量测试使用 [cfg_synthesis_test.yaml](configs/data/cfg_synthesis_test.yaml) 和 [generate_test_datasets.py](data/generate_test_datasets.py)。YAML 的公共设置只作用于独立测试；`tests` 依次给出特点名称和分组参数覆盖，生成 `Test_3D_ArrayA_Spk1` 等目录，不启用 train、valid。默认六项人数为 1、2、3、4、5、7，SIR 为 0 dB、SNR 为 −5 dB、各房型 RT60 为 0.5 秒，仅生成 `early_reb`。原 Easy/Hard 配套规则保持各自配置。
+
+新评估的 `asr.models` 可选择 `[whisper]`、`[qwen]` 或 `[whisper, qwen]`，分别对应固定版本的 Whisper large-v3-turbo 和 Qwen3-ASR-0.6B；合成配置位于 `evaluation.asr`。每个模型的 WER、CER 共用一次转录，输出名称为 `WER (%, Whisper)`、`WER (%, Qwen)` 等，逐条与汇总均为百分数。汇总按参考总词数、字符数加权，`transcripts.csv` 的 `asr_model` 区分转录来源。
+
+ASR 在独立 `Conda_AALab_asr` 环境的持久子进程中批量运行，依赖见 [requirements-asr.txt](requirements-asr.txt)；主训练环境无需升级。`asr.python_executable` 可显式设置解释器，null 默认寻找同级环境，也可使用 `CORE_DSE_ASR_PYTHON`。在 [prepare_asr_resources.py](scripts/inference/prepare_asr_resources.py) 中准备本地权重后，评估仅离线读取并校验选中模型的资源。旧 `pretrained/wer/` 继续供历史冻结入口使用。新多 ASR 不会自动替换正在运行的冻结训练队列。
+
+`runtime.metric_batch_size` 控制评估进程的样本预读块，`asr.batch_size` 和 `max_batch_seconds` 限制 ASR 的波形批量。SpkSim、UTMOS 仅对等长完整波形组批，NISQA 保留逐条特征并用真实窗口掩码组批；显存不足会缩小批次，计时与实际批量记录在评估运行信息中。
+
 素材选择会检查实际读取窗口。噪声窗口静音时由 `annotation.noise_max_retries` 限制重选次数；混合语音在同一说话人内用 `speech_max_retries` 重选完整词窗口；注册窗口用 `enrollment_max_retries` 检查真实内容及所选 WAV 编码后的能量，仍保持注册录音与混合录音互斥。`runtime.sample_max_retries` 只处理既定场景的 RIR 渲染，`diffuse_max_retries` 独立处理扩散噪声渲染；`output_max_retries` 处理目标量化静音或末词到达越界，只重选对应说话人的片段。重试耗尽会明确失败，文件身份变化、解码错误、配置错误及写盘错误不会作为静音候选跳过。
 
 卷积前还会检查源在当前响应及输出截窗下的实际可达区间，防止仅位于被截掉尾部的声音通过 FFT 舍入残差伪装成有效能量；此类问题在输出重试上限内只重选对应语音或点噪声素材。

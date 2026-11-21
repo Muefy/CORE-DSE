@@ -1,4 +1,4 @@
-"""在隔离进程中用实验冻结源码恢复模型，为空间扫描提供波形和语音指标。"""
+"""在隔离进程中恢复冻结模型，为空间扫描提供波形和可配置批量评估器。"""
 
 import json
 import os
@@ -61,12 +61,23 @@ class SpatialInference:
 
         has_targets = reference is not None
         if has_targets not in self._metric_suites:
+            import inspect
+
+            options = {}
+            parameters = inspect.signature(MetricSuite).parameters
+            options.update({name: False for name in ("has_enrollment", "has_transcript") if name in parameters})
+            if "asr" in parameters:
+                options.update(asr=self.config.get("asr"),
+                               metric_batch_size=self.config["runtime"].get("metric_batch_size", 8))
+            elif self.config.get("asr") is not None:
+                raise ValueError("此冻结空间评估器不支持多 ASR，请使用具有相应能力的新实验")
             self._metric_suites[has_targets] = MetricSuite(
                 metrics=self.config["metrics"],
                 resource_root=self.resource_root,
                 device=self.config["runtime"]["metric_device"],
                 has_targets=has_targets,
                 has_multiple_targets=False,
+                **options,
             )
         target = None if reference is None else np.asarray(reference, dtype=np.float32)[None, :]
         return self._metric_suites[has_targets].evaluate(
@@ -77,6 +88,13 @@ class SpatialInference:
             self.metadata["task"],
             mixture_channel=reference_channel,
         )
+
+    def close(self):
+        """释放空间扫描复用的评估器和持久 ASR 子进程。"""
+        for suite in self._metric_suites.values():
+            close = getattr(suite, "close", None)
+            if close is not None:
+                close()
 
 
 def _resolve_resource_root(config, information):
@@ -187,6 +205,7 @@ def _run_job(job_path):
     frozen = Path(config["experiment_dir"]) / "codes"
     # 优先加载实验模型和它的冻结依赖，项目目录只提供新增分析模块。
     sys.path[:0] = [str(frozen), str(project)]
+    inference = None
     try:
         from utils.inference.inference_config import read_json
         from utils.inference.inference_data import file_sha256
@@ -203,6 +222,9 @@ def _run_job(job_path):
     except Exception as error:
         traceback.print_exc()
         result = {"status": "failed", "run_dir": None, "error": f"{type(error).__name__}: {error}"}
+    finally:
+        if inference is not None:
+            inference.close()
     Path(job["result_file"]).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     return result.get("status") == "completed"
 

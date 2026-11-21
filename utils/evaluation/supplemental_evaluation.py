@@ -1,4 +1,4 @@
-"""核验历史语音分离的配对与音频，补算额外指标并保存转录。"""
+"""核验语音分离的配对与音频，按所选 ASR 补算百分数指标及逐模型转录。"""
 
 import csv
 import json
@@ -7,7 +7,7 @@ import shutil
 import sys
 import tempfile
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 import torch
@@ -17,6 +17,7 @@ from threadpoolctl import threadpool_limits
 from utils.evaluation.evaluation_engine import MAPPING_FIELDS, prepare_speaker_references, read_prediction_audio
 from utils.evaluation.evaluation_output import (
     METRIC_FIELDS, ordered_metric_rows, read_metric_rows, rebuild_summary, split_transcript_rows, write_transcripts,
+    text_metric_identity, text_metric_name,
 )
 from utils.evaluation.metric_suite import DEFAULT_METRICS, MetricSuite
 from utils.inference.inference_config import read_json
@@ -118,10 +119,13 @@ def _read_pairs(path, samples, indexed, task):
     return ordered
 
 
-def _score_sample(dataset, sample, predictions, suite, task):
+def _score_sample(dataset, sample, predictions, suite, task, prepared=None):
     """按既有排列计算额外指标，保留原始输出槽位作为逐目标元数据。"""
-    mixture, targets = read_sample(sample, dataset)
-    prediction = read_prediction_audio(predictions, sample)
+    if prepared is None:
+        mixture, targets = read_sample(sample, dataset)
+        prediction = read_prediction_audio(predictions, sample)
+    else:
+        mixture, targets, prediction = prepared
     if any(waveform_sha256(waveform) != row["waveform_sha256"] for waveform, row in zip(prediction, predictions)):
         raise ValueError(f"预测波形在预检后发生变化：{sample['sample_id']}")
     rows = suite.evaluate(
@@ -132,6 +136,31 @@ def _score_sample(dataset, sample, predictions, suite, task):
              **row} for row in rows]
 
 
+def _score_batch(dataset, samples, pairs, suite, task, batch_size):
+    """复用已保存的源配对，分块预计算神经指标并按原始顺序评分。"""
+    rows = []
+    for offset in range(0, len(samples), batch_size):
+        chunk = samples[offset:offset + batch_size]
+        prepared, requests = [], []
+        for sample in chunk:
+            mixture, targets = read_sample(sample, dataset)
+            predictions = pairs[sample["sample_id"]]
+            prediction = read_prediction_audio(predictions, sample)
+            if any(waveform_sha256(waveform) != row["waveform_sha256"]
+                   for waveform, row in zip(prediction, predictions)):
+                raise ValueError(f"预测波形在预检后发生变化：{sample['sample_id']}")
+            prepared.append((mixture, targets, prediction))
+            requests.extend((waveform, sample["sample_rate"], [sample["speaker_references"][index]])
+                            for index, waveform in enumerate(prediction))
+        try:
+            suite.prepare_batch(requests)
+            for sample, audio in zip(chunk, prepared):
+                rows.extend(_score_sample(dataset, sample, pairs[sample["sample_id"]], suite, task, prepared=audio))
+        finally:
+            suite.clear_batch()
+    return rows
+
+
 def _verify_batch(rows, samples, pairs, *, score_names=_SCORES):
     """检查临时批次完整覆盖各指标、原始输出槽位和成功的转录。"""
     expected = {(sample["sample_id"], index, row["prediction_index"], metric)
@@ -139,12 +168,15 @@ def _verify_batch(rows, samples, pairs, *, score_names=_SCORES):
     observed = {(row["sample_id"], row["target_index"], row["prediction_index"], row["metric"]) for row in rows}
     if len(rows) != len(expected) or observed != expected:
         raise ValueError("补评批次存在缺失、重复或错配的逐目标指标")
+    text_groups = {}
     for row in rows:
-        if row["metric"] == "WER" and row["status"] == "ok" and (
-            not isinstance(row.get("reference_transcript"), str) or not row["reference_transcript"].strip()
-            or not isinstance(row.get("asr_transcript"), str)
-        ):
-            raise ValueError(f"补评成功的 WER 缺少配对转录：{row['sample_id']} 目标 {row['target_index']}")
+        identity = text_metric_identity(row["metric"])
+        if identity is not None and row["status"] == "ok":
+            text_groups.setdefault((row["sample_id"], row["target_index"], identity[1]), []).append(row)
+    for identity, entries in text_groups.items():
+        if not any(isinstance(row.get("reference_transcript"), str) and row["reference_transcript"].strip()
+                   and isinstance(row.get("asr_transcript"), str) for row in entries):
+            raise ValueError(f"补评成功的文本指标缺少配对转录：{identity}")
 
 
 def _original_summary(path, score_names):
@@ -162,8 +194,15 @@ def _publish(directory, info, old_rows, new_rows, metadata, snapshot, *, score_n
         (staging / _OUTPUT).mkdir(parents=True)
         original = [row for row in old_rows if row["metric"] not in score_names]
         added, transcripts = split_transcript_rows(new_rows)
-        if len(transcripts) != sum(row["metric"] == "WER" for row in added):
-            raise ValueError("补评转录行数与 WER 目标数不一致")
+        expected_text = {(row["sample_id"], int(row["target_index"]), identity[1] or "legacy_whisper_large_v3")
+                         for row in added if row["status"] == "ok"
+                         and (identity := text_metric_identity(row["metric"])) is not None}
+        transcript_key = lambda row: (row["sample_id"], int(row["target_index"]), row.get("asr_model") or "legacy_whisper_large_v3")
+        if {transcript_key(row) for row in transcripts} != expected_text:
+            raise ValueError("补评转录与各 ASR 模型的有效目标不一致")
+        if (directory / _TRANSCRIPTS).is_file():
+            with (directory / _TRANSCRIPTS).open(encoding="utf-8-sig", newline="") as stream:
+                transcripts = [row for row in csv.DictReader(stream) if transcript_key(row) not in expected_text] + transcripts
         write_transcripts(staging / _TRANSCRIPTS, transcripts)
         merged = ordered_metric_rows([*original, *added])
         write_csv(staging / _METRICS, merged, METRIC_FIELDS)
@@ -204,23 +243,28 @@ def _publish(directory, info, old_rows, new_rows, metadata, snapshot, *, score_n
 
 
 def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=4, checkpoint_samples=10, limit=None,
-                          include_cer=False):
-    """补算分离测试指标和转录，支持分批续算和只读试算。"""
-    for label, value in (("cpu_threads", cpu_threads), ("checkpoint_samples", checkpoint_samples)):
+                          include_cer=False, asr=None, metric_batch_size=8):
+    """按模型列表补算分离指标和转录，支持分批续算和只读试算。"""
+    from utils.evaluation.asr_config import normalize_asr_config
+
+    for label, value in (("cpu_threads", cpu_threads), ("checkpoint_samples", checkpoint_samples),
+                         ("metric_batch_size", metric_batch_size)):
         if type(value) is not int or value < 1:
             raise ValueError(f"{label} 必须为正整数")
     if limit is not None and (type(limit) is not int or limit < 1):
         raise ValueError("limit 必须为正整数或 None")
     if type(include_cer) is not bool:
         raise ValueError("include_cer 必须为布尔值")
-    score_names = _SCORES | {"CER"} if include_cer else _SCORES
+    asr = normalize_asr_config(asr)
+    kinds = ("wer", "cer") if include_cer else ("wer",)
+    score_names = (_SCORES - {"WER"}) | {text_metric_name(kind, model) for kind in kinds for model in asr["models"]}
     selected = _SWITCHES | {"cer"} if include_cer else _SWITCHES
     directory = Path(dataset_dir).expanduser().resolve(strict=True)
     cache_root = directory / ".supplemental_evaluation"
     if limit is None:
         cache_root.mkdir(exist_ok=True)
     lock = _automatic_lock(cache_root / ".lock") if limit is None else nullcontext()
-    with lock, threadpool_limits(limits=cpu_threads), torch.inference_mode():
+    with lock, threadpool_limits(limits=cpu_threads), torch.inference_mode(), ExitStack() as cleanup:
         torch.set_num_threads(cpu_threads)
         snapshot = _snapshot(directory)
         print(f"[补评] 核验预测、参考和历史配对 {directory}", flush=True)
@@ -241,7 +285,9 @@ def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=
         prepare_speaker_references(dataset, work, metrics)
         suite = MetricSuite(metrics, resource_root, device, has_targets=True,
                            has_multiple_targets=any(sample["target_count"] > 1 for sample in work),
-                           has_enrollment=True, has_transcript=True, cpu_threads=cpu_threads)
+                           has_enrollment=True, has_transcript=True, cpu_threads=cpu_threads,
+                           asr=asr, metric_batch_size=metric_batch_size)
+        cleanup.callback(suite.close)
         metadata = {
             "manifest_sha256": state["manifest_sha256"],
             "mapping_sha256": snapshot[f"{_OUTPUT}/target_mapping.csv"],
@@ -263,7 +309,7 @@ def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=
             rows = read_json(path) if loaded else []
             loaded = loaded and all(row["status"] == "ok" for row in rows)
             if not loaded:
-                rows = [row for sample in batch for row in _score_sample(dataset, sample, pairs[sample["sample_id"]], suite, task)]
+                rows = _score_batch(dataset, batch, pairs, suite, task, metric_batch_size)
             _verify_batch(rows, batch, pairs, score_names=score_names)
             failed = next((row for row in rows if row["status"] != "ok"), None)
             if failed is not None:

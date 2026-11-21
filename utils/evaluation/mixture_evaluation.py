@@ -1,4 +1,4 @@
-"""评估合成测试集的原始混合，将逐参考及共享结果发布至 metrics。"""
+"""按多 ASR 与神经指标批量配置评估测试混合，将逐参考及共享结果发布至 metrics。"""
 
 import csv
 import hashlib
@@ -15,6 +15,7 @@ from filelock import FileLock
 from data.runtime.synthesis_args import DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB
 from utils.inference.inference_data import file_sha256
 from utils.inference.inference_output import write_json
+from utils.evaluation.asr_config import asr_resource_identity, normalize_asr_config
 
 
 _METRICS = {
@@ -157,7 +158,8 @@ def _publish_reports(test_root, stage):
 
 
 def evaluate_test_mixture(dataset_root, *, sample_rate, num_channels, resource_root,
-                          min_free_vram_gib=DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB):
+                          min_free_vram_gib=DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB,
+                          asr=None, metric_batch_size=8):
     """用当前可见 GPU 评估测试混合，GPU 不足时保留可单独重试的等待状态。"""
     dataset_root = Path(dataset_root).expanduser().resolve()
     test_root = dataset_root / "test"
@@ -172,10 +174,11 @@ def evaluate_test_mixture(dataset_root, *, sample_rate, num_channels, resource_r
     # 临时区锁文件固定保留，避免删除锁 inode 时产生并发竞争。
     with FileLock(str(lock_root / lock_name), timeout=0):
         return _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels,
-                                      resource_root, min_free_vram_gib)
+                                      resource_root, min_free_vram_gib, asr, metric_batch_size)
 
 
-def _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels, resource_root, min_free_vram_gib):
+def _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels, resource_root,
+                           min_free_vram_gib, asr=None, metric_batch_size=8):
     """执行一个独占评估任务，写出独立的进度、结果和错误状态。"""
     test_root, state_path = evaluation.parent, evaluation / "run.json"
     csv_path = test_root / "test.csv"
@@ -187,7 +190,11 @@ def _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels, 
     identity = {path.name: file_sha256(path) for path in manifests if path.is_file()}
     resources = str(Path(resource_root).expanduser().resolve())
     inputs = {"manifests": identity, "resource_root": resources, "metrics": _METRICS,
-              "sample_rate": dataset["sample_rate"], "num_channels": dataset["num_channels"]}
+              "sample_rate": dataset["sample_rate"], "num_channels": dataset["num_channels"],
+              "asr": normalize_asr_config(asr), "metric_batch_size": metric_batch_size,
+              "asr_resources": asr_resource_identity(asr), "evaluator_version": 2}
+    if type(metric_batch_size) is not int or metric_batch_size < 1:
+        raise ValueError("metric_batch_size 必须为正整数")
     if state_path.is_file():
         prior = json.loads(state_path.read_text(encoding="utf-8"))
         reports = prior.get("reports", {})
@@ -217,8 +224,9 @@ def _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels, 
         kinds, samples = _prepare_samples(dataset)
         state.update(reference_types=list(kinds), samples=len(samples), completed_samples=0)
         write_json(state_path, state)
-        config = {"resources": {"root": resources}, "metrics": _METRICS,
-                  "runtime": {"metric_device": "cuda", "metric_dns_device": "cpu", "metric_workers": len(devices)}}
+        config = {"resources": {"root": resources}, "metrics": _METRICS, "asr": inputs["asr"],
+                  "runtime": {"metric_device": "cuda", "metric_dns_device": "cpu", "metric_workers": len(devices),
+                              "metric_batch_size": metric_batch_size}}
 
         def progress(count):
             """每十秒或全部评分结束时发布计算进度。"""

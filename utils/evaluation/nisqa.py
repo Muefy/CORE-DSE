@@ -1,4 +1,4 @@
-"""从 evaluation 的显式共享资源读取权重并计算 NISQA 五维分数，不请求网络或用户缓存。"""
+"""从显式共享资源读取NISQA权重，保持逐条声学预处理并批量计算五维分数。"""
 
 import copy
 from pathlib import Path
@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from utils.evaluation.batch_inference import isolated_batches
 from utils.evaluation.nisqa_model import _NISQADIM, _get_librosa_melspec, _segment_specs
 
 
@@ -32,13 +33,36 @@ class LocalNISQA:
         self.model.load_state_dict(checkpoint["model_state_dict"], strict=True)
         self.model.to(self.device).eval()
 
-    def __call__(self, audio, sample_rate):
-        """按 TorchMetrics 1.8.2 特征定义评估单条完整音频，不截断或分段平均。"""
+    def _prepare(self, audio, sample_rate):
+        """逐条保留原 mel 和 top_db 定义，返回分段特征与实际窗口数。"""
         audio = np.asarray(audio, dtype=np.float32)
         if audio.ndim != 1 or audio.size == 0 or not np.isfinite(audio).all():
             raise ValueError("NISQA 需要非空、有限的单通道波形")
         spectrum = _get_librosa_melspec(audio[None, :], sample_rate, self.args)
-        segments, windows = _segment_specs(torch.from_numpy(spectrum), self.args)
+        return _segment_specs(torch.from_numpy(spectrum), self.args)
+
+    def _score_batch(self, items):
+        """使用原模型的真实窗口掩码批量评分，一次性回传五维结果。"""
+        segments = torch.cat([item[0] for item in items])
+        windows = torch.stack([item[1] for item in items])
         with torch.inference_mode():
-            score = self.model(segments.to(self.device), windows.expand(1).to(self.device))
-        return score[0].detach().cpu().numpy()
+            scores = self.model(segments.to(self.device), windows.to(self.device))
+        return list(scores.detach().cpu().numpy())
+
+    def score_batch(self, waveforms, sample_rate, batch_size=8):
+        """逐条计算声学特征后批量前向，保留各条独立的错误。"""
+        prepared, positions, results = [], [], [None] * len(waveforms)
+        for index, waveform in enumerate(waveforms):
+            try:
+                prepared.append(self._prepare(waveform, sample_rate))
+                positions.append(index)
+            except Exception as error:
+                results[index] = error
+        values = isolated_batches(prepared, self._score_batch, batch_size)
+        for index, value in zip(positions, values):
+            results[index] = value
+        return results
+
+    def __call__(self, audio, sample_rate):
+        """按 TorchMetrics 1.8.2 定义评估单条完整音频。"""
+        return self._score_batch([self._prepare(audio, sample_rate)])[0]

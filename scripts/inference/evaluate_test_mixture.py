@@ -1,4 +1,4 @@
-"""单独补跑已发布合成数据集的测试混合评估。"""
+"""按合成记录或显式多 ASR、批量配置补跑已发布测试集的混合评估。"""
 
 import json
 import sys
@@ -16,10 +16,12 @@ args = {
     "dataset_root": None,  # 已发布的新格式合成数据集根目录。
     "min_free_vram_gib": None,  # None 沿用合成配置，单位为 GiB。
     "resource_root": None,  # None 沿用合成配置，未设时使用项目共享评估权重。
+    "asr": None,  # None 沿用合成配置；可用 models 列表选择 whisper、qwen。
+    "metric_batch_size": None,  # None 沿用合成配置的神经指标分块大小。
 }
 
 
-def main(dataset_root=None, *, min_free_vram_gib=None, resource_root=None):
+def main(dataset_root=None, *, min_free_vram_gib=None, resource_root=None, asr=None, metric_batch_size=None):
     """从合成记录获取测试集音频规格并独立启动评估。"""
     if dataset_root is None:
         raise ValueError("请在 args 中指定 dataset_root")
@@ -34,7 +36,10 @@ def main(dataset_root=None, *, min_free_vram_gib=None, resource_root=None):
         threshold = settings.get("mixture_eval_min_free_vram_gib", DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB)
     resources = resource_root or settings.get("mixture_eval_resource_root") or CODE_ROOT / "utils" / "evaluation" / "pretrained"
     result = evaluate_test_mixture(root, sample_rate=settings["sample_rate"], num_channels=channels,
-                                   resource_root=resources, min_free_vram_gib=threshold)
+                                   resource_root=resources, min_free_vram_gib=threshold,
+                                   asr=settings.get("mixture_eval_asr") if asr is None else asr,
+                                   metric_batch_size=settings.get("mixture_eval_metric_batch_size", 8)
+                                   if metric_batch_size is None else metric_batch_size)
     if result["status"] == "failed":
         raise RuntimeError(result["error"])
     return result

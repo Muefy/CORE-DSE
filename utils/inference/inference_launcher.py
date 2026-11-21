@@ -268,6 +268,13 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
             entry = dse_doa_entry
         elif tool == "inference":
             resolve_frozen_test_csv(options, experiment, inference, options.get("prediction_run"))
+            if not inference.get("supports_multi_asr"):
+                text_enabled = any(options.get("metrics", {}).get("text", {}).get(key, False)
+                                   for key in ("wer", "cer"))
+                if "asr" in options and text_enabled and options.get("mode") != "infer":
+                    raise ValueError("此冻结入口不支持多 ASR，请使用所属旧配置，或在新评估流程中评估已有音频")
+                options.pop("asr", None)
+                options.get("runtime", {}).pop("metric_batch_size", None)
             unavailable = supply_legacy_metric_switches(
                 options, supports_speech_metrics=inference.get("supports_speech_metrics", False),
                 supports_cer=inference.get("supports_cer", False),

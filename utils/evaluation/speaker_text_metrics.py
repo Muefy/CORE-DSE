@@ -1,4 +1,4 @@
-"""使用本地权重评估独立注册语音的声纹相似度及标注转写的词、字符错误率。"""
+"""批量评估独立注册语音的声纹相似度，并保留历史转写及词、字符错误率实现。"""
 
 # WavLM 权重转换及 ECAPA-TDNN 推理结构参考 Hugging Face Open TTS Leaderboard
 # (Apache-2.0) 和 Microsoft UniSpeech。来源及许可见 pretrained/README.md。
@@ -13,6 +13,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from utils.evaluation.batch_inference import equal_length_batches
 from utils.inference.inference_data import file_sha256, waveform_sha256
 
 
@@ -185,7 +186,7 @@ class _WavLMSpeakerEncoder(nn.Module):
         self.linear = nn.Linear(3072, 256)
 
     def forward(self, audio):
-        """对一条 `[1,T]` 波形计算未归一化声纹嵌入。"""
+        """对等长的 `[B,T]` 波形计算未归一化声纹嵌入。"""
         hidden = self.wavlm(audio, output_hidden_states=True).hidden_states
         weights = self.feature_weight.softmax(dim=0).reshape(-1, 1, 1, 1)
         weighted = (weights * torch.stack(hidden)).sum(dim=0).transpose(1, 2)
@@ -290,35 +291,75 @@ class LocalSpeakerSimilarity:
         """记录声纹模型来源、配置、实际权重哈希和依赖版本。"""
         return self._metadata
 
-    def _embed(self, waveform):
-        """按 UniSpeech 默认波形层归一化，以单条完整录音计算嵌入。"""
-        # WavLM-Large 需要至少两帧用于帧轴 InstanceNorm。
-        if waveform.numel() < 720 or not torch.any(waveform != 0):
-            raise ValueError("SpkSim 音频全静音或短于形成两帧声纹特征所需的长度")
+    def _embed_batch(self, waveforms):
+        """编码严格等长的完整波形，以逐条归一化保持原声纹口径。"""
+        for waveform in waveforms:
+            if waveform.numel() < 720 or not torch.any(waveform != 0):
+                raise ValueError("SpkSim 音频全静音或短于形成两帧声纹特征所需的长度")
         with torch.inference_mode():
-            audio = waveform.unsqueeze(0).to(self.device)
+            audio = torch.stack(waveforms).to(self.device)
             audio = F.layer_norm(audio, (audio.shape[-1],))
-            embedding = self.model(audio)[0]
-            norm = torch.linalg.vector_norm(embedding)
-            if not torch.isfinite(norm) or norm <= 0:
+            embeddings = self.model(audio)
+            norms = torch.linalg.vector_norm(embeddings, dim=-1, keepdim=True)
+            if not torch.isfinite(norms).all() or torch.any(norms <= 0):
                 raise ValueError("SpkSim 声纹嵌入的模长无效")
-            return (embedding / norm).cpu()
+            return list((embeddings / norms).cpu())
+
+    def _embed(self, waveform):
+        """编码一条完整波形，供旧调用入口与注册缓存复用。"""
+        return self._embed_batch([waveform])[0]
 
     def encode(self, waveform, sample_rate):
         """编码一条音频，供多个注册语音比较共用。"""
         return self._embed(_mono_16k(waveform, sample_rate, "SpkSim"))
 
+    def encode_batch(self, waveforms, sample_rate, batch_size=8):
+        """按有效长度分桶批量编码，逐条返回嵌入或异常。"""
+        converted, positions, result = [], [], [None] * len(waveforms)
+        for index, waveform in enumerate(waveforms):
+            try:
+                converted.append(_mono_16k(waveform, sample_rate, "SpkSim"))
+                positions.append(index)
+            except Exception as error:
+                result[index] = error
+        values = equal_length_batches(converted, self._embed_batch, batch_size)
+        for index, value in zip(positions, values):
+            result[index] = value
+        return result
+
+    @staticmethod
+    def _enrollment_key(enrollment):
+        """以注册标识、文件和内容身份定位可复用的嵌入。"""
+        return (enrollment["enrollment_id"], Path(enrollment["enrollment_path"]), enrollment["waveform_sha256"])
+
+    def prepare_enrollments(self, enrollments, batch_size=8):
+        """去重读取尚未缓存的注册音频，按采样率和长度批量预热。"""
+        pending = {}
+        for enrollment in enrollments:
+            key = self._enrollment_key(enrollment)
+            if key in self._embeddings or key in pending:
+                continue
+            try:
+                reference, rate = sf.read(key[1], dtype="float32", always_2d=True)
+                if (reference.shape != (enrollment["num_samples"], 1) or rate != enrollment["sample_rate"]
+                        or waveform_sha256(reference[:, 0]) != enrollment["waveform_sha256"]):
+                    raise ValueError(f"SpkSim 注册音频的采样率、形状或内容身份不一致：{key[1]}")
+                pending[key] = _mono_16k(reference[:, 0], rate, "SpkSim")
+            except Exception as error:
+                self._embeddings[key] = error
+        keys = list(pending)
+        values = equal_length_batches([pending[key] for key in keys], self._embed_batch, batch_size)
+        self._embeddings.update(zip(keys, values))
+
     def compare(self, estimate, enrollment):
         """比较已编码音频与校验后缓存的注册语音。"""
-        path = Path(enrollment["enrollment_path"])
-        key = (enrollment["enrollment_id"], path, enrollment["waveform_sha256"])
+        key = self._enrollment_key(enrollment)
         if key not in self._embeddings:
-            reference, rate = sf.read(path, dtype="float32", always_2d=True)
-            if (reference.shape != (enrollment["num_samples"], 1) or rate != enrollment["sample_rate"]
-                    or waveform_sha256(reference[:, 0]) != enrollment["waveform_sha256"]):
-                raise ValueError(f"SpkSim 注册音频的采样率、形状或内容身份不一致：{path}")
-            self._embeddings[key] = self._embed(_mono_16k(reference[:, 0], rate, "SpkSim"))
-        return float(estimate.dot(self._embeddings[key]).clamp(-1.0, 1.0))
+            self.prepare_enrollments([enrollment], 1)
+        reference = self._embeddings[key]
+        if isinstance(reference, Exception):
+            raise RuntimeError(f"{type(reference).__name__}: {reference}") from None
+        return float(estimate.dot(reference).clamp(-1.0, 1.0))
 
     def __call__(self, waveform, sample_rate, enrollment):
         """返回单条待测语音和目标注册语音的余弦相似度。"""

@@ -1,7 +1,8 @@
-"""统一评估指标顺序、汇总口径和逐目标转录输出。"""
+"""统一评估指标顺序、多 ASR 百分数汇总和逐模型转录输出。"""
 
 import csv
 import math
+import re
 from collections import defaultdict
 from numbers import Integral
 from pathlib import Path
@@ -17,7 +18,7 @@ _REFERENCE_COUNTS = {"wer": "reference_words", "cer": "reference_chars"}
 METRIC_FIELDS = ("sample_id", "target_index", "prediction_index", "metric", "value", "status", "reason",
                  *_TEXT_COUNT_FIELDS)
 TRANSCRIPT_FIELDS = (
-    "sample_id", "target_index", "prediction_index", "speaker_index", "speaker_id",
+    "sample_id", "target_index", "prediction_index", "asr_model", "speaker_index", "speaker_id",
     "reference_transcript", "asr_transcript",
 )
 _TRANSCRIPT_ONLY_FIELDS = TRANSCRIPT_FIELDS[3:]
@@ -31,12 +32,33 @@ METRIC_ORDER = (
 _METRIC_RANKS = {name.casefold(): index for index, name in enumerate(METRIC_ORDER)}
 _METRIC_RANKS.update({"wb-pesq": 0, "nb-pesq": 0})
 _DECIBEL_METRICS = {"SDR", "SDRi", "SI-SDR", "SI-SDRi", "SAR", "SIR"}
+_ASR_LABELS = {"whisper": "Whisper", "qwen": "Qwen"}
+
+
+def text_metric_name(kind, model):
+    """为指定识别器构造以百分数记录的 WER 或 CER 名称。"""
+    kind, model = str(kind).casefold(), str(model).casefold()
+    if kind not in _REFERENCE_COUNTS or model not in _ASR_LABELS:
+        raise ValueError(f"未知文本指标或 ASR 模型：{kind}/{model}")
+    return f"{kind.upper()} (%, {_ASR_LABELS[model]})"
+
+
+def text_metric_identity(metric):
+    """解析文本指标的基础种类、模型和数值尺度，保留历史比例口径。"""
+    name = str(metric).strip()
+    if name.casefold() in _REFERENCE_COUNTS:
+        return name.casefold(), None, 1.0
+    match = re.fullmatch(r"(WER|CER)\s*\(\s*%\s*,\s*(Whisper|Qwen)\s*\)", name, re.IGNORECASE)
+    return None if match is None else (match[1].casefold(), match[2].casefold(), 100.0)
 
 
 def _metric_sort_key(metric):
-    """按固定优先级排列内置指标，按名称排列其余指标。"""
+    """按公共指标及 Whisper、Qwen 的固定顺序排列文本评估。"""
     name = str(metric).casefold()
-    return _METRIC_RANKS.get(name, len(METRIC_ORDER)), name
+    text = text_metric_identity(metric)
+    if text is not None:
+        return _METRIC_RANKS[text[0]], {None: -1, "whisper": 0, "qwen": 1}[text[1]], name
+    return _METRIC_RANKS.get(name, len(METRIC_ORDER)), 0, name
 
 
 def ordered_metric_rows(rows):
@@ -51,10 +73,12 @@ def ordered_metric_rows(rows):
 
 
 def split_transcript_rows(rows):
-    """保留逐目标指标顺序，并从成功的 WER 或 CER 记录提取原始转录。"""
+    """从成功文本指标提取逐模型转录，WER 与 CER 共用一份文本。"""
     metrics, transcripts = [], []
+    seen = {}
     for row in rows:
-        if str(row["metric"]).casefold() not in _REFERENCE_COUNTS:
+        identity = text_metric_identity(row["metric"])
+        if identity is None:
             metrics.append(row)
             continue
         metrics.append({field: value for field, value in row.items() if field not in _TRANSCRIPT_ONLY_FIELDS})
@@ -62,16 +86,27 @@ def split_transcript_rows(rows):
             continue
         if any(not isinstance(row.get(name), str) for name in ("reference_transcript", "asr_transcript")):
             raise ValueError(f"{row['metric']} 原始转录字段不完整：{row['sample_id']}，目标 {row['target_index']}")
-        transcripts.append({field: row.get(field) for field in TRANSCRIPT_FIELDS})
+        transcript = {field: row.get(field) for field in TRANSCRIPT_FIELDS}
+        model = identity[1] or "legacy_whisper_large_v3"
+        if row.get("asr_model") not in (None, model):
+            raise ValueError(f"文本指标的模型标识不一致：{row['metric']}/{row['asr_model']}")
+        transcript["asr_model"] = model
+        key = row["sample_id"], int(row["target_index"]), model
+        if key in seen:
+            if seen[key] != transcript:
+                raise ValueError(f"同一目标与 ASR 模型的转录不一致：{key}")
+            continue
+        seen[key] = transcript
+        transcripts.append(transcript)
     return metrics, transcripts
 
 
 def write_transcripts(path, transcripts):
-    """核对每个样本与目标组合唯一，并按固定列序发布转录表。"""
-    rows = list(transcripts)
-    targets = {(row["sample_id"], int(row["target_index"])) for row in rows}
+    """核对样本、目标及识别器组合唯一，并兼容旧转录的模型标识。"""
+    rows = [{**row, "asr_model": row.get("asr_model") or "legacy_whisper_large_v3"} for row in transcripts]
+    targets = {(row["sample_id"], int(row["target_index"]), row["asr_model"]) for row in rows}
     if len(targets) != len(rows):
-        raise ValueError("逐目标转录包含重复的 sample_id 和 target_index")
+        raise ValueError("逐目标转录包含重复的 sample_id、target_index 和 asr_model")
     write_csv(path, rows, TRANSCRIPT_FIELDS)
 
 
@@ -112,6 +147,9 @@ def _overall_metric_label(metric):
     """给总体指标补充百分比或分贝单位，未知指标沿用原名称。"""
     if str(metric).upper() in {"PESQ", "WB-PESQ", "NB-PESQ"}:
         return str(metric).upper(), 1.0
+    text = text_metric_identity(metric)
+    if text is not None and text[1] is not None:
+        return text_metric_name(text[0], text[1]), 1.0
     rank = _METRIC_RANKS.get(str(metric).casefold())
     name = str(metric) if rank is None else METRIC_ORDER[rank]
     if name in {"ESTOI", "WER", "CER"}:
@@ -143,7 +181,9 @@ def _summarize_group(dataset_name, samples, rows, target_count="all", num_speake
     for metric, mixtures in sorted(by_metric.items()):
         numerator, denominator = 0, 0
         successful, failed, inapplicable = 0, 0, 0
-        reference_field = _REFERENCE_COUNTS.get(str(metric).casefold())
+        text = text_metric_identity(metric)
+        reference_field = None if text is None else _REFERENCE_COUNTS[text[0]]
+        scale = 1.0 if text is None else text[2]
         target_counts = {"ok": 0, "failed": 0, "not_applicable": 0}
         for sample_id, count in counts.items():
             entries = mixtures.get(sample_id, [])
@@ -170,7 +210,7 @@ def _summarize_group(dataset_name, samples, rows, target_count="all", num_speake
                 else:
                     numerator += sum(numbers) / count
                     denominator += 1
-        summary.append({"dataset": dataset_name, "target_count": target_count, "num_speakers": num_speakers, "metric": metric, "mean": numerator / denominator if denominator else None,
+        summary.append({"dataset": dataset_name, "target_count": target_count, "num_speakers": num_speakers, "metric": metric, "mean": scale * numerator / denominator if denominator else None,
                         "total_mixtures": len(samples), "successful_mixtures": successful, "failed_mixtures": failed,
                         "not_applicable_mixtures": inapplicable, "valid_targets": target_counts["ok"],
                         "failed_targets": target_counts["failed"], "not_applicable_targets": target_counts["not_applicable"]})

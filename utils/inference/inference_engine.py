@@ -13,7 +13,7 @@ import time
 import traceback
 
 import yaml
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import datetime
 from pathlib import Path
 
@@ -467,8 +467,10 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
             parallel_metrics = config["runtime"]["metric_device"] == "cpu" or len(cuda_tokens) > 1
             context = (evaluation_workers(evaluation_root, config, datasets, temporary_root=temporary_root,
                                           device_tokens=cuda_tokens) if parallel_metrics else nullcontext())
-            with context as workers:
+            with context as workers, ExitStack() as metric_cleanup:
                 suite = create_metric_suite(config, datasets) if workers is None else None
+                if suite is not None:
+                    metric_cleanup.callback(suite.close)
                 metadata = suite.metadata() if workers is None else workers.metadata
                 for dataset_index, (dataset, samples) in enumerate(datasets):
                     if dataset_index:
@@ -489,6 +491,8 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                                 dataset_dir, output, task, dataset, samples, predictions,
                                 on_progress=lambda count: progress.update(completed_before + count), on_saving=saving,
                             )
+                        if suite is not None:
+                            metadata["performance"] = suite.performance()
                         state.update(
                             status="completed", evaluation_status="completed", annotations=annotations,
                             evaluation_target_type=target_type, metric_metadata=metadata,

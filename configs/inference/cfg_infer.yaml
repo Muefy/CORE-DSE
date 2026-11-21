@@ -30,6 +30,7 @@ runtime:
   metric_device: auto  # auto 跟随实际推理设备；也可显式指定 cpu 或 cuda
   # metric_workers: 4  # CPU 缺省 4 个进程；CUDA 缺省使用全部推理 GPU，可显式限制用卡数
   metric_dns_device: cpu  # 当前 ONNX Runtime 使用 CPU 执行 DNSMOS，其余神经指标跟随 metric_device
+  metric_batch_size: 8  # 每个评估进程预读的样本数，神经指标在块内按有效长度组批
   seed: 10  # 全部随机流的根种子
   deterministic: false  # 是否强制确定性算子
 
@@ -48,7 +49,7 @@ metrics:
     spksim: true  # 与标注指定的独立注册语音比较声纹
 
   text:
-    wer: true  # Whisper Large-v3 英文转写与片段真值的词错误率
+    wer: true  # 分别用选中的 ASR 模型计算词错误率（%）
     cer: true  # 复用同一转写，计算去除空格后的字符错误率
 
   separation:
@@ -60,6 +61,12 @@ metrics:
     utmos: true  # UTMOS22 Strong 自然度预测
     nisqa: true  # NISQA
     srmr: true  # SRMR
+
+asr:
+  models: [whisper, qwen]  # whisper=large-v3-turbo，qwen=Qwen3-ASR-0.6B；按列表顺序评估
+  batch_size: 8  # 每次 ASR 前向的最大音频路数，显存不足时自动缩小
+  max_batch_seconds: 80.0  # 每批总音频时长上限；超长单条仍完整处理
+  python_executable: null  # null 使用独立 Conda_AALab_asr 环境，也可填写解释器绝对路径
 
 resources:
   root: null  # null 读取原项目 utils/evaluation/pretrained；仅资源模型从该目录读取
