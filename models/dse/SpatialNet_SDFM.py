@@ -1,5 +1,6 @@
-"""用四麦双分支 SDFM 前端和标准 SpatialNet 主干提取三维目标语音。"""
+"""用四麦双分支 SDFM 和标准 SpatialNet 提取三维目标语音，并统计分模块复杂度。"""
 
+import copy
 import math
 import sys
 from collections.abc import Sequence
@@ -13,7 +14,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from data.scene.array_presets import ARRAY_GEOMETRIES_MM
-from models.dse.SpatialNet_CORE import SpatialNet
+from models.dse.SpatialNet_CORE import LinearGroup, SpatialNet, _ComplexityReport
 from models.input_scaling import normalize_spatialnet_spectrum
 
 
@@ -300,3 +301,183 @@ class SpatialNetSDFM(nn.Module):
             features = self.front_end(normalized_stft, raw_stft, target_dirs)
         estimated_stft = self.spatial_net(features)
         return self._get_istft(estimated_stft * scale[:, 0], samples)
+
+
+class SpatialNetSDFMComplexityProfiler:
+    """按项目 ptflops 口径统计 SDFM 前端、SpatialNet 主干及整体复杂度。
+
+    参数:
+        model: 待统计的 SpatialNetSDFM 实例。
+        n_samples: 输入波形的采样点数，默认对应 16 kHz 下的一秒。
+        batch_size: 输入批量，MACs 随批量线性缩放，参数量保持唯一计数。
+
+    统计边界:
+        前端包含两路学习分支及空间投影，后端沿用标准 CORE 的网络层计数。
+        空间投影按实际折叠后的四次张量收缩和方向线性映射统计；
+        共享 LinearGroup 按实际前向调用次数补计，沿用 CORE 的无偏置乘加口径。
+        不计 STFT/iSTFT、幅度归一化、IPD、对数幅度、几何及三角函数、
+        复谱构造与幅度恢复，函数式逐元素加法沿用项目关闭计数的设置。
+    """
+
+    class _SpatialProjectionProfileWrapper(nn.Module):
+        """用单个实数特征张量适配空间投影的三个输入。"""
+
+        def __init__(self, projection: _SpatialProjection, n_freq: int):
+            """保存投影及不随帧号变化的零相位和方向条件。"""
+            super().__init__()
+            self.projection = projection
+            self.register_buffer("phase", torch.zeros(1, projection.num_candidates, projection.num_pairs, n_freq))
+            self.register_buffer("query_unit", torch.zeros(1, 3))
+
+        def forward(self, features: torch.Tensor) -> torch.Tensor:
+            """将互谱实虚部组合后执行实际的折叠投影。"""
+            real, imag = features.chunk(2, dim=1)
+            batch = features.shape[0]
+            return self.projection(
+                torch.complex(real, imag),
+                self.phase.expand(batch, -1, -1, -1),
+                self.query_unit.expand(batch, -1),
+            )
+
+    def __init__(self, model: SpatialNetSDFM, n_samples: int = 16000, batch_size: int = 1):
+        """校验统计规模，并根据中心填充 STFT 计算频点和帧数。"""
+        if not isinstance(model, SpatialNetSDFM):
+            raise TypeError("model 必须为 SpatialNetSDFM 实例")
+        if type(n_samples) is not int or n_samples <= model.stft_length // 2:
+            raise ValueError("n_samples 必须为大于 STFT 窗长一半的整数")
+        if type(batch_size) is not int or batch_size < 1:
+            raise ValueError("batch_size 必须为正整数")
+        self.model = model
+        self.n_samples = n_samples
+        self.batch_size = batch_size
+        self.n_freq = model.stft_length // 2 + 1
+        padded_samples = n_samples + 2 * (model.stft_length // 2)
+        self.n_times = (padded_samples - model.stft_length) // model.stft_shift + 1
+
+    @staticmethod
+    def _spatial_projection_macs_hook(module, inputs, output):
+        """统计候选折叠、互谱投影及仅执行一次的方向线性映射。"""
+        cross, phase, query_unit = inputs
+        batch, channels, n_freq, n_times = output.shape
+        pairs, candidates = cross.shape[1], phase.shape[1]
+        folding_macs = 2 * batch * channels * candidates * pairs * n_freq
+        cross_macs = 2 * batch * channels * pairs * n_freq * n_times
+        direction_macs = batch * channels * (query_unit.shape[1] + int(module.bias is not None))
+        module.__flops__ += int(folding_macs + cross_macs + direction_macs)
+
+    @staticmethod
+    def _channel_norm_macs_hook(module, inputs, output):
+        """沿用 ptflops 原生 LayerNorm 的逐元素计数处理其自定义子类。"""
+        del output
+        # ptflops 对 LayerNorm 的原生口径是每个输入元素计一次。
+        module.__flops__ += inputs[0].numel()
+
+    def _profile_module(self, module: nn.Module, input_res: tuple[int, ...]) -> tuple[int, int]:
+        """在 CPU 副本上统计网络层，另按实际调用补计共享全频线性层。"""
+        try:
+            from ptflops import get_model_complexity_info
+        except ImportError as error:
+            raise ImportError("复杂度统计需要安装 ptflops") from error
+
+        profiled = copy.deepcopy(module).cpu().float().eval()
+        linear_group_macs = [0]
+        handles = []
+
+        def count_linear_group(layer, inputs, output):
+            """按实际调用次数累计 LinearGroup 的全频线性乘加。"""
+            del inputs
+            linear_group_macs[0] += output.numel() * layer.in_features
+
+        def create_input(input_res):
+            """构造有限零输入，保持统计过程的可重复性。"""
+            return torch.zeros(1, *input_res)
+
+        try:
+            for layer in profiled.modules():
+                if isinstance(layer, LinearGroup):
+                    handles.append(layer.register_forward_hook(count_linear_group))
+            with torch.no_grad(), torch.random.fork_rng(devices=[]):
+                macs, _ = get_model_complexity_info(
+                    profiled, input_res, input_constructor=create_input,
+                    custom_modules_hooks={
+                        _SpatialProjection: self._spatial_projection_macs_hook,
+                        _ChannelLayerNorm: self._channel_norm_macs_hook,
+                    },
+                    backend="pytorch", backend_specific_config={"count_functional": False},
+                    as_strings=False, print_per_layer_stat=False, verbose=False,
+                )
+            if macs is None or not math.isfinite(macs):
+                raise RuntimeError("ptflops 未返回有效的模块 MACs")
+            params = sum(parameter.numel() for parameter in module.parameters() if parameter.requires_grad)
+            return int((macs + linear_group_macs[0]) * self.batch_size), params
+        finally:
+            for handle in handles:
+                handle.remove()
+
+    def profile(self) -> dict[str, int]:
+        """分别统计时频分支、空间投影、空间残差分支和精增强主干。"""
+        front_end = self.model.front_end
+        projection = front_end.spatial_projection
+        modules = (
+            ("tf_branch", front_end.tf_branch, (12, self.n_freq, self.n_times)),
+            ("spatial_projection", self._SpatialProjectionProfileWrapper(projection, self.n_freq),
+             (2 * projection.num_pairs, self.n_freq, self.n_times)),
+            ("spatial_branch", front_end.spatial_branch, (projection.out_features, self.n_freq, self.n_times)),
+            ("fe", self.model.spatial_net, (front_end.output_dim, self.n_freq, self.n_times)),
+        )
+        stats = {}
+        for name, module, input_res in modules:
+            stats[f"{name}_macs"], stats[f"{name}_params"] = self._profile_module(module, input_res)
+        for unit in ("macs", "params"):
+            stats[f"frontend_{unit}"] = sum(
+                stats[f"{name}_{unit}"] for name in ("tf_branch", "spatial_projection", "spatial_branch")
+            )
+            stats[f"total_{unit}"] = stats[f"frontend_{unit}"] + stats[f"fe_{unit}"]
+        unique_params = sum(parameter.numel() for parameter in self.model.parameters() if parameter.requires_grad)
+        if stats["total_params"] != unique_params:
+            raise RuntimeError("分模块参数之和与模型唯一可训练参数量不一致")
+        return stats
+
+    def print_report(self) -> dict[str, int]:
+        """打印输入规模、前端分解及总复杂度，并返回原始计数。"""
+        stats = self.profile()
+        print(
+            f"Input: [{self.batch_size}, {self.model.n_channels}, {self.n_samples}] "
+            f"| duration={self.n_samples / self.model.sample_rate:.3f} s "
+            f"| feature=[{self.batch_size}, 128, {self.n_freq}, {self.n_times}]"
+        )
+        _ComplexityReport.print_breakdown(
+            "Frontend Breakdown", stats,
+            (("TF Branch", "tf_branch"), ("Spatial Projection", "spatial_projection"),
+             ("Spatial Blocks", "spatial_branch"), ("Frontend", "frontend")),
+            total_key="frontend",
+        )
+        _ComplexityReport.print_breakdown(
+            "Total Complexity (ptflops)", stats,
+            (("Frontend", "frontend"), ("FE", "fe"), ("Total", "total")),
+            total_key="total",
+        )
+        return stats
+
+
+if __name__ == "__main__":
+    args = {
+        "seed": 16,  # 模型初始化及短波形自检的随机种子。
+        "n_samples": 16000,  # 复杂度统计的输入采样点数。
+        "batch_size": 1,  # 自检与 MACs 统计的批大小。
+        "self_check_samples": 1027,  # 前向自检的短波形采样点数。
+        "network_config": {},  # SpatialNetSDFM 的模型配置。
+    }
+    torch.manual_seed(args["seed"])
+    torch.set_num_threads(1)
+    model = SpatialNetSDFM(**args["network_config"]).cpu().eval()
+    mixture = torch.randn(args["batch_size"], model.n_channels, args["self_check_samples"])
+    directions = torch.zeros(args["batch_size"], 2)
+    with torch.no_grad():
+        output = model(mixture, directions)
+    if output.shape != (args["batch_size"], args["self_check_samples"]) or not torch.isfinite(output).all():
+        raise RuntimeError("SpatialNet SDFM 前向自检的输出形状或数值无效")
+    print(f"SpatialNet SDFM 输出形状：{tuple(output.shape)}")
+    SpatialNetSDFMComplexityProfiler(
+        model, n_samples=args["n_samples"], batch_size=args["batch_size"],
+    ).print_report()
