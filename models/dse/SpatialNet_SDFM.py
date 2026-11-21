@@ -1,21 +1,541 @@
-"""用四麦 SDFM 和 SpatialNet 提取三维目标语音，提供可复用前端及分模块复杂度统计。"""
+"""独立实现 Array C 四麦三维 SDFM、标准 SpatialNet、波形重建及分模块复杂度统计。
+模型按 Mic0 逐时频幅度归一化，在预测目标复谱后恢复尺度，默认仅依赖 PyTorch。
+直接运行使用 args 配置进行前向自检，复杂度统计额外需要可选的 ptflops。
+"""
 
 import copy
 import math
-import sys
 from collections.abc import Sequence
-from pathlib import Path
+from typing import Optional, Tuple
 
 import torch
-from torch import nn
+import torch.nn.init as init
+from torch import Tensor, nn
+from torch.nn import MultiheadAttention
 from torch.nn import functional as F
+from torch.nn.parameter import Parameter
 
-if __name__ == "__main__" and not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from data.scene.array_presets import ARRAY_GEOMETRIES_MM
-from models.dse.SpatialNet_CORE import LinearGroup, SpatialNet, _ComplexityReport
-from models.input_scaling import normalize_spatialnet_spectrum
+# Array C 按 Mic0 至 Mic3 排列，先用 FP32 表示毫米，再转换为米。
+_ARRAY_C_GEOMETRY_MM = (
+    (23.0, 23.0, 0.0), (-23.0, 23.0, 0.0),
+    (-23.0, -23.0, 0.0), (23.0, -23.0, 0.0),
+)
+
+
+def normalize_spatialnet_spectrum(
+    spectrum: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """按 Mic0 逐时频幅度缩放各麦复谱，返回归一化谱及恢复尺度。"""
+    scale = spectrum[:, :1].abs() + 1.0e-6
+    return spectrum / scale, scale
+
+
+class LinearGroup(nn.Module):
+    """为每个压缩通道独立执行全频带线性映射。"""
+
+    def __init__(
+        self, in_features: int, out_features: int, num_groups: int, bias: bool = True
+    ) -> None:
+        """初始化每组独立的全频带线性映射。"""
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.num_groups = num_groups
+        self.weight = Parameter(torch.empty((num_groups, out_features, in_features)))
+        if bias:
+            self.bias = Parameter(torch.empty(num_groups, out_features))
+        else:
+            self.register_parameter("bias", None)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        """使用与标准线性层一致的方式初始化权重和偏置。"""
+        init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+        if self.bias is not None:
+            fan_in, _ = init._calculate_fan_in_and_fan_out(self.weight)
+            bound = 1 / math.sqrt(fan_in) if fan_in > 0 else 0
+            init.uniform_(self.bias, -bound, bound)
+
+    def forward(self, x: Tensor) -> Tensor:
+        """将 [...,组数,输入维度] 映射为 [...,组数,输出维度]。"""
+        x = torch.einsum("...gh,gkh->...gk", x, self.weight)
+        if self.bias is not None:
+            x = x + self.bias
+        return x
+
+    def extra_repr(self) -> str:
+        """返回分组线性层的主要维度配置。"""
+        return (
+            f"{self.in_features}, {self.out_features}, "
+            f"num_groups={self.num_groups}, "
+            f"bias={self.bias is not None}"
+        )
+
+
+class LayerNorm(nn.LayerNorm):
+    """兼容通道前置或通道后置布局的 LayerNorm。"""
+
+    def __init__(self, seq_last: bool, **kwargs) -> None:
+        """初始化指定输入布局的层归一化。"""
+        super().__init__(**kwargs)
+        self.seq_last = seq_last
+
+    def forward(self, input: Tensor) -> Tensor:
+        """在配置的隐藏维上执行层归一化。"""
+        if self.seq_last:
+            input = input.transpose(-1, 1)
+        o = super().forward(input)
+        if self.seq_last:
+            o = o.transpose(-1, 1)
+        return o
+
+
+class GroupNorm(nn.GroupNorm):
+    """兼容两种序列布局的 GroupNorm。"""
+
+    def __init__(self, seq_last: bool, **kwargs) -> None:
+        """初始化指定输入布局的分组归一化。"""
+        super().__init__(**kwargs)
+        self.seq_last = seq_last
+
+    def forward(self, input: Tensor) -> Tensor:
+        """按 seq_last 配置调整布局后执行 GroupNorm。"""
+        if not self.seq_last:
+            input = input.transpose(-1, 1)
+        o = super().forward(input)
+        if not self.seq_last:
+            o = o.transpose(-1, 1)
+        return o
+
+
+class SpatialNetLayer(nn.Module):
+    """组合跨频带模块与窄带时序模块的双路径残差层。"""
+
+    def __init__(
+        self,
+        dim_hidden: int,
+        dim_ffn: int,
+        dim_squeeze: int,
+        num_freqs: int,
+        num_heads: int,
+        dropout: Tuple[float, float, float] = (0, 0, 0),
+        kernel_size: Tuple[int, int] = (5, 3),
+        conv_groups: Tuple[int, int] = (8, 8),
+        padding: str = "zeros",
+        full: nn.Module = None,
+    ) -> None:
+        """初始化跨频带和窄带时序模块。"""
+        super().__init__()
+        f_conv_groups = conv_groups[0]
+        t_conv_groups = conv_groups[1]
+        f_kernel_size = kernel_size[0]
+        t_kernel_size = kernel_size[1]
+
+        # 跨频带路径先执行局部频率卷积。
+        self.fconv1 = nn.ModuleList([
+            LayerNorm(normalized_shape=dim_hidden, seq_last=True),
+            nn.Conv1d(
+                in_channels=dim_hidden,
+                out_channels=dim_hidden,
+                kernel_size=f_kernel_size,
+                groups=f_conv_groups,
+                padding="same",
+                padding_mode=padding,
+            ),
+            nn.PReLU(dim_hidden),
+        ])
+
+        # 压缩通道后执行全频带线性映射。
+        self.norm_full = LayerNorm(normalized_shape=dim_hidden, seq_last=False)
+        self.full_share = full is not None
+        self.squeeze = nn.Sequential(
+            nn.Conv1d(in_channels=dim_hidden, out_channels=dim_squeeze, kernel_size=1),
+            nn.SiLU(),
+        )
+        self.dropout_full = nn.Dropout2d(dropout[2]) if dropout[2] > 0 else None
+        self.full = (
+            LinearGroup(num_freqs, num_freqs, num_groups=dim_squeeze)
+            if full is None
+            else full
+        )
+        self.unsqueeze = nn.Sequential(
+            nn.Conv1d(in_channels=dim_squeeze, out_channels=dim_hidden, kernel_size=1),
+            nn.SiLU(),
+        )
+
+        self.fconv2 = nn.ModuleList([
+            LayerNorm(normalized_shape=dim_hidden, seq_last=True),
+            nn.Conv1d(
+                in_channels=dim_hidden,
+                out_channels=dim_hidden,
+                kernel_size=f_kernel_size,
+                groups=f_conv_groups,
+                padding="same",
+                padding_mode=padding,
+            ),
+            nn.PReLU(dim_hidden),
+        ])
+
+        # 窄带路径依次执行时间自注意力和时间卷积前馈网络。
+        self.norm_mhsa = LayerNorm(normalized_shape=dim_hidden, seq_last=False)
+        self.mhsa = MultiheadAttention(
+            embed_dim=dim_hidden, num_heads=num_heads, batch_first=True
+        )
+        self.dropout_mhsa = nn.Dropout(dropout[0])
+
+        self.tconvffn = nn.ModuleList([
+            LayerNorm(normalized_shape=dim_hidden, seq_last=True),
+            nn.Conv1d(in_channels=dim_hidden, out_channels=dim_ffn, kernel_size=1),
+            nn.SiLU(),
+            nn.Conv1d(
+                in_channels=dim_ffn,
+                out_channels=dim_ffn,
+                kernel_size=t_kernel_size,
+                padding="same",
+                groups=t_conv_groups,
+            ),
+            nn.SiLU(),
+            nn.Conv1d(
+                in_channels=dim_ffn,
+                out_channels=dim_ffn,
+                kernel_size=t_kernel_size,
+                padding="same",
+                groups=t_conv_groups,
+            ),
+            GroupNorm(
+                num_groups=t_conv_groups,
+                num_channels=dim_ffn,
+                seq_last=True,
+            ),
+            nn.SiLU(),
+            nn.Conv1d(
+                in_channels=dim_ffn,
+                out_channels=dim_ffn,
+                kernel_size=t_kernel_size,
+                padding="same",
+                groups=t_conv_groups,
+            ),
+            nn.SiLU(),
+            nn.Conv1d(in_channels=dim_ffn, out_channels=dim_hidden, kernel_size=1),
+        ])
+        self.dropout_tconvffn = nn.Dropout(dropout[1])
+
+    def forward(self, x: Tensor, att_mask: Optional[Tensor] = None) -> Tensor:
+        """保持 [B,F,T,H] 布局，依次执行跨频带与窄带残差更新。"""
+        x = x + self._fconv(self.fconv1, x)
+        x = x + self._full(x)
+        x = x + self._fconv(self.fconv2, x)
+        x = x + self._tsa(x, att_mask)
+        x = x + self._tconvffn(x)
+        return x
+
+    def _tsa(self, x: Tensor, attn_mask: Optional[Tensor]) -> Tensor:
+        """沿时间轴执行窄带多头自注意力。"""
+        B, F, T, H = x.shape
+        x = self.norm_mhsa(x)
+        x = x.reshape(B * F, T, H)
+        x, _ = self.mhsa(
+            x, x, x,
+            need_weights=False,
+            average_attn_weights=False,
+            attn_mask=attn_mask,
+        )
+        x = x.reshape(B, F, T, H)
+        return self.dropout_mhsa(x)
+
+    def _tconvffn(self, x: Tensor) -> Tensor:
+        """对每个频点独立执行时间卷积前馈网络。"""
+        B, F, T, H0 = x.shape
+        x = x.transpose(-1, -2)  # [B, F, H, T]
+        x = x.reshape(B * F, H0, T)
+        for m in self.tconvffn:
+            x = m(x)
+        x = x.reshape(B, F, H0, T)
+        x = x.transpose(-1, -2)  # [B, F, T, H]
+        return self.dropout_tconvffn(x)
+
+    def _fconv(self, ml: nn.ModuleList, x: Tensor) -> Tensor:
+        """对每一帧独立执行局部频率卷积。"""
+        B, F, T, H = x.shape
+        x = x.permute(0, 2, 3, 1)  # [B, T, H, F]
+        x = x.reshape(B * T, H, F)
+        for m in ml:
+            x = m(x)
+        x = x.reshape(B, T, H, F)
+        x = x.permute(0, 3, 1, 2)  # [B, F, T, H]
+        return x
+
+    def _full(self, x: Tensor) -> Tensor:
+        """在压缩通道空间中执行全频带线性映射。"""
+        B, F, T, H = x.shape
+        x = self.norm_full(x)
+        x = x.permute(0, 2, 3, 1)  # [B, T, H, F]
+        x = x.reshape(B * T, H, F)
+        x = self.squeeze(x)  # [B*T, H', F]
+        if self.dropout_full is not None:
+            x = x.reshape(B, T, -1, F)
+            x = x.transpose(1, 3)  # [B, F, H', T]
+            x = self.dropout_full(x)
+            x = x.transpose(1, 3)  # [B, T, H', F]
+            x = x.reshape(B * T, -1, F)
+        x = self.full(x)  # [B*T, H', F]
+        x = self.unsqueeze(x)  # [B*T, H, F]
+        x = x.reshape(B, T, H, F)
+        x = x.permute(0, 3, 1, 2)  # [B, F, T, H]
+        return x
+
+    def extra_repr(self) -> str:
+        """指示当前层是否共享全频带线性参数。"""
+        return f"full_share={self.full_share}"
+
+
+class SpatialNet(nn.Module):
+    """频域 SpatialNet 复谱映射主干，交替建模跨频带与窄带时序信息。
+
+    输入:
+        features: [B,input_dim,F,T] 融合特征，F 与 num_freqs 一致。
+
+    输出:
+        [B,F,T] 单通道目标复谱。
+
+    参数:
+        input_dim: 融合特征通道数，默认 128。
+        num_freqs: 频点数，决定全频带线性权重尺寸，默认 257。
+        num_layers: 双路径层数。
+        dim_hidden: 隐藏特征维度。
+        dim_ffn: 时间卷积前馈网络的中间维度。
+        dim_squeeze: 全频带模块的压缩通道数。
+        num_heads: 时间自注意力的头数。
+        dropout: 自注意力、时间前馈及全频带模块的丢弃概率。
+        kernel_size: 频率卷积和时间卷积的核大小。
+        conv_groups: 频率卷积和时间卷积的分组数。
+        padding: 频率卷积的填充模式。
+        full_share: 编号大于该值的层共享前层全频带线性参数。
+        encoder_kernel_size: 输入时间卷积的核大小。
+    """
+
+    def __init__(
+        self,
+        input_dim: int = 128,
+        num_freqs: int = 257,
+        num_layers: int = 6,
+        dim_hidden: int = 128,
+        dim_ffn: int = 256,
+        dim_squeeze: int = 4,
+        num_heads: int = 4,
+        dropout: Tuple[float, float, float] = (0, 0, 0),
+        kernel_size: Tuple[int, int] = (5, 3),
+        conv_groups: Tuple[int, int] = (8, 8),
+        padding: str = "zeros",
+        full_share: int = 0,
+        encoder_kernel_size: int = 5,
+    ):
+        """校验主干的维度、注意力与卷积配置，并初始化频域精增强器。"""
+        super().__init__()
+
+        positive_dimensions = {
+            "input_dim": input_dim,
+            "num_freqs": num_freqs,
+            "num_layers": num_layers,
+            "dim_hidden": dim_hidden,
+            "dim_ffn": dim_ffn,
+            "dim_squeeze": dim_squeeze,
+            "num_heads": num_heads,
+            "encoder_kernel_size": encoder_kernel_size,
+        }
+        for name, value in positive_dimensions.items():
+            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+                raise ValueError(f"SpatialNet {name} 必须为正整数，当前为 {value}")
+        if dim_hidden % num_heads != 0:
+            raise ValueError("SpatialNet dim_hidden 必须能被 num_heads 整除")
+        if not isinstance(full_share, int) or isinstance(full_share, bool):
+            raise ValueError(f"SpatialNet full_share 必须为整数，当前为 {full_share}")
+        sequence_values = {}
+        for name, values, length in (
+            ("dropout", dropout, 3),
+            ("kernel_size", kernel_size, 2),
+            ("conv_groups", conv_groups, 2),
+        ):
+            try:
+                values = tuple(values)
+            except TypeError as error:
+                raise ValueError(f"SpatialNet {name} 必须包含 {length} 个值") from error
+            if len(values) != length:
+                raise ValueError(f"SpatialNet {name} 必须包含 {length} 个值")
+            sequence_values[name] = values
+        dropout = sequence_values["dropout"]
+        kernel_size = sequence_values["kernel_size"]
+        conv_groups = sequence_values["conv_groups"]
+        if any(
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+            or not 0.0 <= value <= 1.0
+            for value in dropout
+        ):
+            raise ValueError("SpatialNet dropout 的三个值必须位于 [0, 1]")
+        for name, values in (("kernel_size", kernel_size), ("conv_groups", conv_groups)):
+            if any(not isinstance(value, int) or isinstance(value, bool) or value <= 0 for value in values):
+                raise ValueError(f"SpatialNet {name} 的两个值必须为正整数")
+        if dim_hidden % conv_groups[0] != 0 or dim_ffn % conv_groups[1] != 0:
+            raise ValueError("SpatialNet dim_hidden 和 dim_ffn 必须分别能被频率、时间卷积分组数整除")
+        if padding not in ("zeros", "reflect", "replicate", "circular"):
+            raise ValueError(f"SpatialNet padding 不支持 {padding!r}")
+
+        self.input_dim = input_dim
+        self.num_freqs = num_freqs
+        self.num_layers = num_layers
+        self.dim_hidden = dim_hidden
+        self.dim_ffn = dim_ffn
+        self.dim_squeeze = dim_squeeze
+        self.num_heads = num_heads
+        self.dropout = dropout
+        self.kernel_size = kernel_size
+        self.conv_groups = conv_groups
+        self.padding = padding
+        self.full_share = full_share
+        self.encoder_kernel_size = encoder_kernel_size
+
+        # 对每个频点独立执行时间卷积编码。
+        self.encoder = nn.Conv1d(
+            in_channels=input_dim,
+            out_channels=dim_hidden,
+            kernel_size=encoder_kernel_size,
+            stride=1,
+            padding="same",
+        )
+
+        # 堆叠双路径层，并保持全频带参数的共享顺序。
+        full = None
+        layers = []
+        for l in range(num_layers):
+            layer = SpatialNetLayer(
+                dim_hidden=dim_hidden,
+                dim_ffn=dim_ffn,
+                dim_squeeze=dim_squeeze,
+                num_freqs=num_freqs,
+                num_heads=num_heads,
+                dropout=dropout,
+                kernel_size=kernel_size,
+                conv_groups=conv_groups,
+                padding=padding,
+                full=full if l > full_share else None,
+            )
+            full = layer.full
+            layers.append(layer)
+        self.layers = nn.ModuleList(layers)
+
+        # 将隐藏特征解码为目标谱实部与虚部。
+        self.decoder = nn.Linear(in_features=dim_hidden, out_features=2)
+
+    def _validate_feature_input(
+        self,
+        features: torch.Tensor,
+    ) -> tuple[int, int, int]:
+        """校验融合特征并返回 batch、频点和帧数。"""
+        if features.ndim != 4:
+            raise ValueError(
+                "主干输入 features 必须是 [B, C, F, T]，"
+                f"当前为 {tuple(features.shape)}"
+            )
+        n_batch, n_channels, n_freq, n_times = features.shape
+        if n_channels != self.input_dim:
+            raise ValueError(
+                f"期望 input_dim={self.input_dim}，实际为 {n_channels}"
+            )
+        return n_batch, n_freq, n_times
+
+    def _predict_real_output(self, features: torch.Tensor) -> torch.Tensor:
+        """将 [B,C,F,T] 特征映射为 [B,2,F,T] 目标谱实虚部。"""
+        n_batch, n_freq, n_times = self._validate_feature_input(features)
+        n_channel = features.shape[1]
+
+        # [B, C, F, T] → [B, F, T, C] → [B*F, T, C] → [B*F, C, T]
+        x = features.permute(0, 2, 3, 1).reshape(n_batch * n_freq, n_times, n_channel)
+        x = x.permute(0, 2, 1)  # [B*F, C, T]
+        x = self.encoder(x)  # [B*F, H, T]
+        x = x.permute(0, 2, 1)  # [B*F, T, H]
+        x = x.reshape(n_batch, n_freq, n_times, self.dim_hidden)  # [B, F, T, H]
+
+        for m in self.layers:
+            x = m(x)
+
+        # [B, F, T, H] → Linear → [B, F, T, 2] → [B, 2, F, T]
+        x = self.decoder(x)
+        x = x.permute(0, 3, 1, 2)  # [B, 2, F, T]
+        return x
+
+    def forward(
+        self,
+        features: torch.Tensor,
+    ) -> torch.Tensor:
+        """将融合特征直接映射为单通道复数 STFT。"""
+        self._validate_feature_input(features)
+        real_output = self._predict_real_output(features)
+        return torch.complex(real_output[:, 0, ...], real_output[:, 1, ...])
+
+
+class _ComplexityReport:
+    """设置复杂度报告的列宽、数值单位和显示格式。"""
+
+    _COUNT_COLUMNS = (("MACs (G)", 10), ("Params (M)", 10))
+
+    @staticmethod
+    def _print_table(title, columns, rows):
+        """统一左对齐行名、右对齐统计值。"""
+        widths = [
+            max(minimum, len(heading), *(len(row[index]) for row in rows))
+            for index, (heading, minimum) in enumerate(columns)
+        ]
+
+        def format_row(row):
+            """按列宽补齐一行。"""
+            label, *values = row
+            return " | ".join([
+                label.ljust(widths[0]),
+                *(value.rjust(width) for value, width in zip(values, widths[1:])),
+            ])
+
+        header = format_row([heading for heading, _ in columns])
+        rule = "-+-".join("-" * width for width in widths)
+        print("\n".join([title, header, rule, *(format_row(row) for row in rows), ""]))
+
+    @staticmethod
+    def _format_count(value, scale):
+        """按指定单位保留三位小数，缺失统计显示为 N/A。"""
+        return "N/A" if value is None else f"{value / scale:.3f}"
+
+    @staticmethod
+    def _format_share(value, total):
+        """按未舍入的统计值计算占比。"""
+        return "N/A" if value is None or not total else f"{value / total:.1%}"
+
+    @classmethod
+    def print_breakdown(cls, title, stats, rows, *, total_key):
+        """打印各模块的 MACs、参数量及其相对于指定小计或总计的占比。"""
+        total_macs = stats[f"{total_key}_macs"]
+        total_params = stats[f"{total_key}_params"]
+        formatted = []
+        for label, key in rows:
+            macs = stats.get(f"{key}_macs")
+            params = stats.get(f"{key}_params")
+            if macs is None and params is None:
+                raise KeyError(f"缺少模块 {key} 的复杂度统计")
+            formatted.append((
+                label,
+                cls._format_count(macs, 1e9),
+                cls._format_count(params, 1e6),
+                cls._format_share(macs, total_macs),
+                cls._format_share(params, total_params),
+            ))
+        columns = (
+            ("Module", 24),
+            *cls._COUNT_COLUMNS,
+            ("MACs (%)", 10),
+            ("Params (%)", 10),
+        )
+        cls._print_table(title, columns, formatted)
 
 
 class _ChannelLayerNorm(nn.LayerNorm):
@@ -180,7 +700,8 @@ class SpatialNetSDFM(nn.Module):
 
     输入:
         noisy_td: [B, 4, samples] 多通道时域信号，通道顺序与麦克风坐标一致。
-        target_dirs: [B, 2] 方位角与俯仰角，单位为度，采用仓库的方位约定。
+        target_dirs: [B, 2] 方位角与俯仰角，单位为度；方位 0° 指向正 Y 轴，
+            90° 指向正 X 轴，正俯仰朝正 Z 轴。
 
     输出:
         [B, samples] 参考麦克风 Mic0 尺度下的增强波形。
@@ -237,7 +758,7 @@ class SpatialNetSDFM(nn.Module):
             raise ValueError("sample_rate 必须是正整数")
 
         if mic_positions_m is None:
-            positions = torch.tensor(ARRAY_GEOMETRIES_MM["C"], dtype=torch.float32) / 1000.0
+            positions = torch.tensor(_ARRAY_C_GEOMETRY_MM, dtype=torch.float32) / 1000.0
         else:
             positions = torch.as_tensor(mic_positions_m, dtype=torch.float32).detach().clone()
         if positions.shape != (4, 3) or not torch.isfinite(positions).all():
