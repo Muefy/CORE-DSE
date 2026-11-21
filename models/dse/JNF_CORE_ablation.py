@@ -1,4 +1,4 @@
-"""CoRE-DSE JNF 消融模型，支持频谱、方向融合和 FT-JNF 主干配置。"""
+"""CoRE-DSE JNF 消融模型，支持方向融合、FT-JNF 配置及 LGM 的卷积、分组投影与通道重排。"""
 
 import copy
 import math
@@ -810,9 +810,6 @@ class LGM(nn.Module):
         conv_groups: 分组数；为 None 时采用 ffn_hidden_dim，实现深度卷积。
         projection_groups: 输入与输出 1x1 投影共用的分组数，1 表示密集投影。
         use_channel_shuffle: 是否在输入投影前执行无参数 Channel Shuffle。
-        bypass_ratio: 旁路隐藏通道比例；0 表示不启用局部/旁路双路径。
-        use_low_rank_fusion: 是否在输出投影前启用低秩跨组残差融合。
-        low_rank_dim: 低秩融合的中间通道数。
         dropout: 门控乘积后的丢弃概率。
         norm_eps: 子模块 LayerNorm 的数值稳定项。
         bias: Conv2d 投影和分组卷积是否使用偏置。
@@ -828,9 +825,6 @@ class LGM(nn.Module):
         conv_groups: int | None = None,
         projection_groups: int = 1,
         use_channel_shuffle: bool = False,
-        bypass_ratio: float = 0.0,
-        use_low_rank_fusion: bool = False,
-        low_rank_dim: int | None = 16,
         dropout: float = 0.0,
         norm_eps: float = 1.0e-5,
         bias: bool = True,
@@ -859,18 +853,6 @@ class LGM(nn.Module):
             )
         if not isinstance(use_channel_shuffle, bool):
             raise TypeError("use_channel_shuffle 必须是 bool")
-        if not 0.0 <= bypass_ratio < 1.0:
-            raise ValueError("bypass_ratio 必须位于 [0, 1)，当前为 " f"{bypass_ratio}")
-        if not isinstance(use_low_rank_fusion, bool):
-            raise TypeError("use_low_rank_fusion 必须是 bool")
-        if low_rank_dim is not None and (
-            not isinstance(low_rank_dim, int)
-            or isinstance(low_rank_dim, bool)
-            or low_rank_dim <= 0
-        ):
-            raise ValueError(
-                "low_rank_dim 必须为正整数或 None，" f"当前为 {low_rank_dim}"
-            )
 
         self.hidden_dim = hidden_dim
         self.ffn_multiplier = ffn_multiplier
@@ -882,9 +864,6 @@ class LGM(nn.Module):
         self.conv_mode = conv_mode
         self.projection_groups = projection_groups
         self.use_channel_shuffle = use_channel_shuffle
-        self.bypass_ratio = bypass_ratio
-        self.use_low_rank_fusion = use_low_rank_fusion
-        self.low_rank_dim = low_rank_dim
 
         if hidden_dim % projection_groups != 0:
             raise ValueError(
@@ -897,31 +876,12 @@ class LGM(nn.Module):
                 f"projection_groups ({projection_groups}) 整除"
             )
         self.group_hidden_dim = self.ffn_hidden_dim // projection_groups
-        self.bypass_hidden_dim = 0
-        self.local_hidden_dim = self.ffn_hidden_dim
-        if bypass_ratio > 0.0:
-            self.bypass_hidden_dim = round(self.group_hidden_dim * bypass_ratio)
-            if not 0 < self.bypass_hidden_dim < self.group_hidden_dim:
-                raise ValueError(
-                    "bypass_ratio 在当前 ffn_hidden_dim/projection_groups 下 "
-                    "必须产生至少 1 个旁路和 1 个局部通道"
-                )
-            self.local_hidden_dim = self.ffn_hidden_dim - (
-                self.bypass_hidden_dim * projection_groups
-            )
-        self.conv_groups = self.local_hidden_dim if conv_groups is None else conv_groups
-        if use_low_rank_fusion and (
-            low_rank_dim is None or low_rank_dim > self.ffn_hidden_dim
-        ):
-            raise ValueError(
-                "启用低秩融合时，low_rank_dim 必须位于 " f"[1, {self.ffn_hidden_dim}]"
-            )
-
+        self.conv_groups = self.ffn_hidden_dim if conv_groups is None else conv_groups
         if self.conv_groups <= 0:
             raise ValueError(f"conv_groups 必须为正数，当前为 {self.conv_groups}")
-        if conv_mode != "SwiGLU" and self.local_hidden_dim % self.conv_groups != 0:
+        if conv_mode != "SwiGLU" and self.ffn_hidden_dim % self.conv_groups != 0:
             raise ValueError(
-                f"local_hidden_dim ({self.local_hidden_dim}) 必须能被 conv_groups "
+                f"ffn_hidden_dim ({self.ffn_hidden_dim}) 必须能被 conv_groups "
                 f"({self.conv_groups}) 整除"
             )
 
@@ -954,8 +914,8 @@ class LGM(nn.Module):
 
         if conv_mode in {"T-GConv", "TF-DPGConv", "FT-DPGConv"}:
             self.temporal_group_conv = nn.Conv2d(
-                self.local_hidden_dim,
-                self.local_hidden_dim,
+                self.ffn_hidden_dim,
+                self.ffn_hidden_dim,
                 kernel_size=(1, temporal_kernel_size),
                 padding=(0, temporal_kernel_size // 2),
                 groups=self.conv_groups,
@@ -963,8 +923,8 @@ class LGM(nn.Module):
             )
         if conv_mode in {"F-GConv", "TF-DPGConv", "FT-DPGConv"}:
             self.frequency_group_conv = nn.Conv2d(
-                self.local_hidden_dim,
-                self.local_hidden_dim,
+                self.ffn_hidden_dim,
+                self.ffn_hidden_dim,
                 kernel_size=(frequency_kernel_size, 1),
                 padding=(frequency_kernel_size // 2, 0),
                 groups=self.conv_groups,
@@ -972,8 +932,8 @@ class LGM(nn.Module):
             )
         if conv_mode == "2D-GConv":
             self.group_conv_2d = nn.Conv2d(
-                self.local_hidden_dim,
-                self.local_hidden_dim,
+                self.ffn_hidden_dim,
+                self.ffn_hidden_dim,
                 kernel_size=(frequency_kernel_size, temporal_kernel_size),
                 padding=(frequency_kernel_size // 2, temporal_kernel_size // 2),
                 groups=self.conv_groups,
@@ -989,22 +949,6 @@ class LGM(nn.Module):
             groups=projection_groups,
             bias=bias,
         )
-        self.low_rank_down = None
-        self.low_rank_up = None
-        if use_low_rank_fusion:
-            self.low_rank_down = nn.Conv2d(
-                self.ffn_hidden_dim,
-                low_rank_dim,
-                kernel_size=1,
-                bias=False,
-            )
-            self.low_rank_up = nn.Conv2d(
-                low_rank_dim,
-                self.ffn_hidden_dim,
-                kernel_size=1,
-                bias=False,
-            )
-            nn.init.zeros_(self.low_rank_up.weight)
 
     def _apply_content_convolution(self, content: torch.Tensor) -> torch.Tensor:
         """按配置的卷积模式处理 Content 分支。"""
@@ -1055,55 +999,6 @@ class LGM(nn.Module):
             gate.reshape(n_batch, self.ffn_hidden_dim, n_freq, n_times),
         )
 
-    def _apply_dual_path(
-        self, content: torch.Tensor, gate: torch.Tensor
-    ) -> torch.Tensor:
-        """执行局部卷积子组与旁路子组的门控融合。"""
-        if self.bypass_hidden_dim == 0:
-            content = self._apply_content_convolution(content)
-            return content * self.gate_activation(gate)
-
-        n_batch, _, n_freq, n_times = content.shape
-        content = content.reshape(
-            n_batch,
-            self.projection_groups,
-            self.group_hidden_dim,
-            n_freq,
-            n_times,
-        )
-        gate = gate.reshape_as(content)
-        local_width = self.group_hidden_dim - self.bypass_hidden_dim
-        local_content = content[:, :, :local_width]
-        bypass_content = content[:, :, local_width:]
-        local_gate = gate[:, :, :local_width]
-        bypass_gate = gate[:, :, local_width:]
-        local_content = self._apply_content_convolution(
-            local_content.reshape(n_batch, self.local_hidden_dim, n_freq, n_times)
-        )
-        local_gate = local_gate.reshape(n_batch, self.local_hidden_dim, n_freq, n_times)
-        bypass_content = bypass_content.reshape(
-            n_batch,
-            self.bypass_hidden_dim * self.projection_groups,
-            n_freq,
-            n_times,
-        )
-        bypass_gate = bypass_gate.reshape_as(bypass_content)
-        local_feature = local_content * self.gate_activation(local_gate)
-        bypass_feature = bypass_content * self.gate_activation(bypass_gate)
-        local_feature = local_feature.reshape(
-            n_batch, self.projection_groups, local_width, n_freq, n_times
-        )
-        bypass_feature = bypass_feature.reshape(
-            n_batch,
-            self.projection_groups,
-            self.bypass_hidden_dim,
-            n_freq,
-            n_times,
-        )
-        return torch.cat((local_feature, bypass_feature), dim=2).reshape(
-            n_batch, self.ffn_hidden_dim, n_freq, n_times
-        )
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """处理 [B, C, F, T] 特征并返回同形状的残差输出。"""
         if x.ndim != 4 or x.shape[1] != self.hidden_dim:
@@ -1117,11 +1012,8 @@ class LGM(nn.Module):
         if self.use_channel_shuffle:
             normalized = self._channel_shuffle(normalized, self.projection_groups)
         content, gate = self._split_projection(self.input_projection(normalized))
-        gated_feature = self._apply_dual_path(content, gate)
-        if self.low_rank_down is not None:
-            gated_feature = gated_feature + self.low_rank_up(
-                self.low_rank_down(gated_feature)
-            )
+        content = self._apply_content_convolution(content)
+        gated_feature = content * self.gate_activation(gate)
         output = self.output_projection(self.inner_dropout(gated_feature))
         return residual + output
 
@@ -1132,8 +1024,6 @@ class LGM(nn.Module):
             f"conv_mode={self.conv_mode!r}, conv_groups={self.conv_groups}, "
             f"projection_groups={self.projection_groups}, "
             f"channel_shuffle={self.use_channel_shuffle}, "
-            f"bypass_ratio={self.bypass_ratio}, "
-            f"low_rank_dim={self.low_rank_dim if self.use_low_rank_fusion else None}, "
             f"frequency_kernel_size={self.frequency_kernel_size}, "
             f"temporal_kernel_size={self.temporal_kernel_size}"
         )
@@ -1156,9 +1046,6 @@ class ConditionFusionBlock(nn.Module):
         conv_groups: 分组卷积组数；为 None 时自动采用深度卷积。
         projection_groups: 输入与输出投影共用的分组数。
         use_channel_shuffle: 是否在投影前执行 Channel Shuffle。
-        bypass_ratio: 旁路隐藏通道比例，0 表示关闭双路径。
-        use_low_rank_fusion: 是否启用低秩跨组残差融合。
-        low_rank_dim: 低秩融合中间通道数。
         dropout: 条件融合层与 LGM 共享的丢弃概率。
 
     输入:
@@ -1181,9 +1068,6 @@ class ConditionFusionBlock(nn.Module):
         conv_groups: int | None = None,
         projection_groups: int = 1,
         use_channel_shuffle: bool = False,
-        bypass_ratio: float = 0.0,
-        use_low_rank_fusion: bool = False,
-        low_rank_dim: int | None = 16,
         dropout: float = 0.0,
     ):
         """初始化方向条件融合与局部门控处理模块。"""
@@ -1240,9 +1124,6 @@ class ConditionFusionBlock(nn.Module):
                 conv_groups=conv_groups,
                 projection_groups=projection_groups,
                 use_channel_shuffle=use_channel_shuffle,
-                bypass_ratio=bypass_ratio,
-                use_low_rank_fusion=use_low_rank_fusion,
-                low_rank_dim=low_rank_dim,
                 dropout=dropout,
             )
             if use_lgm
@@ -1316,9 +1197,6 @@ class CoarseExtractorBranch(nn.Module):
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
         projection_groups: 所有 条件融合块 的投影分组数。
         use_channel_shuffle: 是否在所有 条件融合块 中启用 Channel Shuffle。
-        bypass_ratio: 所有 条件融合块 的旁路隐藏通道比例。
-        use_low_rank_fusion: 是否在所有 条件融合块 中启用低秩融合。
-        low_rank_dim: 所有 条件融合块 的低秩融合中间通道数。
         dropout: 所有 条件融合块 共享的丢弃概率配置。
 
     输入:
@@ -1342,9 +1220,6 @@ class CoarseExtractorBranch(nn.Module):
         conv_groups: int | None = None,
         projection_groups: int = 1,
         use_channel_shuffle: bool = False,
-        bypass_ratio: float = 0.0,
-        use_low_rank_fusion: bool = False,
-        low_rank_dim: int | None = 16,
         dropout: float = 0.0,
     ):
         """按配置堆叠粗提取分支的条件融合块。"""
@@ -1362,9 +1237,6 @@ class CoarseExtractorBranch(nn.Module):
         self.use_lgm = use_lgm
         self.projection_groups = projection_groups
         self.use_channel_shuffle = use_channel_shuffle
-        self.bypass_ratio = bypass_ratio
-        self.use_low_rank_fusion = use_low_rank_fusion
-        self.low_rank_dim = low_rank_dim
         self.output_dim = hidden_dim
         self.blocks = nn.ModuleList(
             [
@@ -1382,9 +1254,6 @@ class CoarseExtractorBranch(nn.Module):
                     conv_groups=conv_groups,
                     projection_groups=projection_groups,
                     use_channel_shuffle=use_channel_shuffle,
-                    bypass_ratio=bypass_ratio,
-                    use_low_rank_fusion=use_low_rank_fusion,
-                    low_rank_dim=low_rank_dim,
                     dropout=dropout,
                 )
                 for _ in range(num_blocks)
@@ -1411,9 +1280,7 @@ class CoarseExtractorBranch(nn.Module):
             f"tf_gca_mode={self.tf_gca_mode!r}, "
             f"use_lgm={self.use_lgm}, "
             f"projection_groups={self.projection_groups}, "
-            f"use_channel_shuffle={self.use_channel_shuffle}, "
-            f"bypass_ratio={self.bypass_ratio}, "
-            f"low_rank_dim={self.low_rank_dim if self.use_low_rank_fusion else None}"
+            f"use_channel_shuffle={self.use_channel_shuffle}"
         )
 
 
@@ -1551,9 +1418,6 @@ class CORE(nn.Module):
         conv_groups: int | None = 16,
         projection_groups: int = 1,
         use_channel_shuffle: bool = False,
-        bypass_ratio: float = 0.0,
-        use_low_rank_fusion: bool = False,
-        low_rank_dim: int | None = 16,
         dropout: float = 0.0,
 
         # 精细增强器（FE）
@@ -1599,9 +1463,6 @@ class CORE(nn.Module):
             conv_groups: LGM 分组卷积组数，None 表示深度卷积。
             projection_groups: LGM 两个 1x1 投影的分组数，1 表示密集投影。
             use_channel_shuffle: 是否在 LGM 分组投影前启用 Channel Shuffle。
-            bypass_ratio: LGM 旁路隐藏通道比例，0 表示不启用双路径。
-            use_low_rank_fusion: 是否启用 LGM 输出投影前的低秩跨组融合。
-            low_rank_dim: LGM 低秩跨组融合的中间通道数。
             dropout: CE 条件融合层与 LGM 的丢弃概率。
 
         精细增强器（FE）:
@@ -1711,9 +1572,6 @@ class CORE(nn.Module):
         self.conv_mode = conv_mode
         self.projection_groups = projection_groups
         self.use_channel_shuffle = use_channel_shuffle
-        self.bypass_ratio = bypass_ratio
-        self.use_low_rank_fusion = use_low_rank_fusion
-        self.low_rank_dim = low_rank_dim
         self.cirm_K = 10.0
         self.cirm_C = 0.1
 
@@ -1763,9 +1621,6 @@ class CORE(nn.Module):
             "conv_groups": conv_groups,
             "projection_groups": projection_groups,
             "use_channel_shuffle": use_channel_shuffle,
-            "bypass_ratio": bypass_ratio,
-            "use_low_rank_fusion": use_low_rank_fusion,
-            "low_rank_dim": low_rank_dim,
             "dropout": dropout,
         }
 
@@ -1984,9 +1839,6 @@ class CORE(nn.Module):
             f"ipd_num_blocks={self.ipd_num_blocks}, conv_mode={self.conv_mode!r}, "
             f"projection_groups={self.projection_groups}, "
             f"use_channel_shuffle={self.use_channel_shuffle}, "
-            f"bypass_ratio={self.bypass_ratio}, "
-            f"use_low_rank_fusion={self.use_low_rank_fusion}, "
-            f"low_rank_dim={self.low_rank_dim}, "
             f"use_spectral_branch={self.use_spectral_branch}, "
             f"use_ipd_branch={self.use_ipd_branch}, "
             f"concat_direct_doa_feature={self.concat_direct_doa_feature}, "
