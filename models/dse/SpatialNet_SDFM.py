@@ -1,4 +1,4 @@
-"""用四麦双分支 SDFM 和标准 SpatialNet 提取三维目标语音，并统计分模块复杂度。"""
+"""用四麦 SDFM 和 SpatialNet 提取三维目标语音，提供可复用前端及分模块复杂度统计。"""
 
 import copy
 import math
@@ -56,11 +56,12 @@ class _ResidualFeatureBlock(nn.Module):
 class _SpatialProjection(nn.Linear):
     """合并 IPD、候选相位匹配和有符号方向条件的逐时频线性投影。"""
 
-    def __init__(self, num_pairs: int, num_candidates: int, channels: int):
-        """为每对麦克风、候选方向及三个方向分量分配独立投影权重。"""
-        super().__init__((2 + num_candidates) * num_pairs + 3, channels)
+    def __init__(self, num_pairs: int, num_candidates: int, channels: int, direction_dim: int = 3):
+        """为每对麦克风、候选方向及查询方向分量分配独立投影权重。"""
+        super().__init__((2 + num_candidates) * num_pairs + direction_dim, channels)
         self.num_pairs = num_pairs
         self.num_candidates = num_candidates
+        self.direction_dim = direction_dim
 
     def forward(
         self,
@@ -71,7 +72,7 @@ class _SpatialProjection(nn.Linear):
         """在首层投影中折叠匹配分数，避免显式展开候选时频图。"""
         num_pairs = self.num_pairs
         ipd_imag, ipd_real, matching, direction = self.weight.split(
-            (num_pairs, num_pairs, self.num_candidates * num_pairs, 3), dim=1,
+            (num_pairs, num_pairs, self.num_candidates * num_pairs, self.direction_dim), dim=1,
         )
         matching = matching.reshape(self.out_features, self.num_candidates, num_pairs)
         # 理论相位不随帧号变化，先沿候选方向求和，再与观测互谱相乘。
@@ -90,30 +91,41 @@ class _SDFMFrontEnd(nn.Module):
 
     output_dim = 128
 
-    def __init__(self, stft_length: int, sample_rate: int, mic_positions_m: torch.Tensor):
-        """构造固定候选网格、四麦全配对和各 64 通道的时频及空间分支。"""
+    def __init__(
+        self,
+        stft_length: int,
+        sample_rate: int,
+        mic_positions_m: torch.Tensor,
+        *,
+        elevation_offsets_deg: Sequence[float] = (-15.0, 0.0, 15.0),
+        direction_dim: int = 3,
+    ):
+        """按实际麦数构造全配对、候选网格和两个 64 通道分支。"""
         super().__init__()
-        pairs = torch.triu_indices(4, 4, offset=1)
+        n_channels = mic_positions_m.shape[0]
+        pairs = torch.triu_indices(n_channels, n_channels, offset=1)
         self.register_buffer("mic_positions_m", mic_positions_m)
         self.register_buffer("pair_first", pairs[0], persistent=False)
         self.register_buffer("pair_second", pairs[1], persistent=False)
         self.register_buffer(
             "azimuth_offsets", torch.tensor([-15., -10., -5., 0., 5., 10., 15.]), persistent=False,
         )
-        self.register_buffer("elevation_offsets", torch.tensor([-15., 0., 15.]), persistent=False)
+        self.register_buffer("elevation_offsets", torch.tensor(elevation_offsets_deg), persistent=False)
         self.register_buffer(
             "frequencies_hz", torch.fft.rfftfreq(stft_length, d=1.0 / sample_rate), persistent=False,
         )
         channels = self.output_dim // 2
         self.tf_branch = nn.Sequential(
-            nn.Conv2d(12, channels, 1),
+            nn.Conv2d(3 * n_channels, channels, 1),
             nn.GELU(),
             _ResidualFeatureBlock(channels, local_tf=True),
             _ResidualFeatureBlock(channels, local_tf=True),
             _ChannelLayerNorm(channels),
         )
         num_candidates = self.azimuth_offsets.numel() * self.elevation_offsets.numel()
-        self.spatial_projection = _SpatialProjection(pairs.shape[1], num_candidates, channels)
+        self.spatial_projection = _SpatialProjection(
+            pairs.shape[1], num_candidates, channels, direction_dim=direction_dim,
+        )
         self.spatial_branch = nn.Sequential(
             nn.GELU(),
             _ResidualFeatureBlock(channels, local_tf=False),
@@ -131,7 +143,7 @@ class _SDFMFrontEnd(nn.Module):
         )
 
     def _direction_features(self, target_dirs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """返回 [B,21,6,F] 的候选理论相位与 [B,3] 的准确查询方向。"""
+        """返回 [B,候选数,麦对数,F] 的理论相位与查询方向分量。"""
         azimuth = target_dirs[:, 0].remainder(360)
         elevation = target_dirs[:, 1]
         query_unit = self._direction_unit(azimuth, elevation)
@@ -143,7 +155,7 @@ class _SDFMFrontEnd(nn.Module):
         # 对 X_i X_j*，声源方向上的麦间位移对应正相位差。
         distance = torch.einsum("bkd,pd->bkp", candidate_units, baselines)
         phase = (2 * math.pi / 343.0) * distance[..., None] * self.frequencies_hz
-        return phase, query_unit
+        return phase, query_unit[:, :self.spatial_projection.direction_dim]
 
     def forward(
         self,
@@ -319,6 +331,9 @@ class SpatialNetSDFMComplexityProfiler:
         复谱构造与幅度恢复，函数式逐元素加法沿用项目关闭计数的设置。
     """
 
+    _model_type = SpatialNetSDFM
+    _backbone_name = "spatial_net"
+
     class _SpatialProjectionProfileWrapper(nn.Module):
         """用单个实数特征张量适配空间投影的三个输入。"""
 
@@ -327,7 +342,7 @@ class SpatialNetSDFMComplexityProfiler:
             super().__init__()
             self.projection = projection
             self.register_buffer("phase", torch.zeros(1, projection.num_candidates, projection.num_pairs, n_freq))
-            self.register_buffer("query_unit", torch.zeros(1, 3))
+            self.register_buffer("query_unit", torch.zeros(1, projection.direction_dim))
 
         def forward(self, features: torch.Tensor) -> torch.Tensor:
             """将互谱实虚部组合后执行实际的折叠投影。"""
@@ -341,8 +356,8 @@ class SpatialNetSDFMComplexityProfiler:
 
     def __init__(self, model: SpatialNetSDFM, n_samples: int = 16000, batch_size: int = 1):
         """校验统计规模，并根据中心填充 STFT 计算频点和帧数。"""
-        if not isinstance(model, SpatialNetSDFM):
-            raise TypeError("model 必须为 SpatialNetSDFM 实例")
+        if not isinstance(model, self._model_type):
+            raise TypeError(f"model 必须为 {self._model_type.__name__} 实例")
         if type(n_samples) is not int or n_samples <= model.stft_length // 2:
             raise ValueError("n_samples 必须为大于 STFT 窗长一半的整数")
         if type(batch_size) is not int or batch_size < 1:
@@ -419,11 +434,11 @@ class SpatialNetSDFMComplexityProfiler:
         front_end = self.model.front_end
         projection = front_end.spatial_projection
         modules = (
-            ("tf_branch", front_end.tf_branch, (12, self.n_freq, self.n_times)),
+            ("tf_branch", front_end.tf_branch, (3 * self.model.n_channels, self.n_freq, self.n_times)),
             ("spatial_projection", self._SpatialProjectionProfileWrapper(projection, self.n_freq),
              (2 * projection.num_pairs, self.n_freq, self.n_times)),
             ("spatial_branch", front_end.spatial_branch, (projection.out_features, self.n_freq, self.n_times)),
-            ("fe", self.model.spatial_net, (front_end.output_dim, self.n_freq, self.n_times)),
+            ("fe", getattr(self.model, self._backbone_name), (front_end.output_dim, self.n_freq, self.n_times)),
         )
         stats = {}
         for name, module, input_res in modules:

@@ -1,0 +1,82 @@
+exp_info: |  # 可自由填写的多行实验描述
+  数据集：Easy_2D_ArrayA；模型：JNF_SDFM；俯仰固定 0°。
+
+network: JNF_SDFM  # 自定义模型或实验名称，用于输出目录及记录
+
+network_config:
+  # 音频输入与 STFT
+  stft_length: 512  # STFT 窗长及 FFT 点数
+  stft_shift: 256  # STFT 帧移采样点数
+  sample_rate: 16000  # 阵列相位模板使用的采样率，单位 Hz
+  n_channels: 6  # Array A 的麦克风通道数
+
+  # 精细增强器（FE），与标准 JNF_CORE 一致
+  ftjnf_n_lstm_hidden1: 256  # 频率轴双向 LSTM 的单向隐藏维度
+  ftjnf_n_lstm_hidden2: 128  # 时间轴双向 LSTM 的单向隐藏维度
+  ftjnf_dropout: 0.0  # 两层 LSTM 输出后的丢弃概率
+
+data_root: data/Easy_2D_ArrayA  # 本机或服务器二维阵列 A 数据集根目录，可用 .local.yaml 覆盖
+
+target_type: null  # 训练和验证共用：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
+
+train_dataset:
+  csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
+  dimension: 2  # 方向格式：2 为方位角，3 为方位角与仰角
+  sample_rate: 16000  # 音频采样率，单位 Hz
+  length_in_seconds: 4  # 截取片段长度，单位秒
+  random_start_point: false  # 训练是否随机裁剪；验证必须为 false
+  num_data_tot: 100000  # 从索引中使用的最大样本数
+
+validation_dataset:
+  csv_path: ${data_root}/valid/valid.csv  # 对应索引 CSV 路径
+  dimension: 2  # 方向格式：2 为方位角，3 为方位角与仰角
+  sample_rate: 16000  # 音频采样率，单位 Hz
+  length_in_seconds: 4  # 截取片段长度，单位秒
+  random_start_point: false  # 训练是否随机裁剪；验证必须为 false
+
+loss:
+  n_fft: 512  # 损失频谱的 FFT 点数
+  hop_len: 256  # 损失频谱的帧移采样点数
+  win_len: 512  # 损失频谱的窗长采样点数
+  compress_factor: 0.3  # 复频谱幅度压缩指数
+  eps: 1.0e-12  # 数值稳定项
+  lamda_ri: 30  # 实部与虚部损失权重
+  lamda_mag: 70  # 幅度谱损失权重
+
+trainer:
+  epochs: 250  # 完整训练 epoch 数
+  exp_path: ../CORE_DSE_Experiments/Easy_2D_ArrayA/${network}  # 项目外实验目录前缀，可按运行环境覆盖
+  global_batch_size: 8  # global batch size，按每次更新使用的 mixture 数计
+  micro_batch_size: 4  # 每个进程每次前向的 micro-batch size
+  validation_batch_size: 4  # 每个进程的 validation batch size
+  samples_per_epoch: 10000  # 每个 epoch 抽取的 mixture 数，默认 10 轮覆盖训练集
+  clip_grad_norm: 3.0  # 梯度范数裁剪上限
+  keep_top_k: 3  # 各验证榜单保留前 3 名
+  checkpoint_interval_ratio: 0.1  # 按总 epoch 的比例保留周期权重，范围 (0,1]，默认 10%
+
+optimizer:
+  type: Adam  # 优化器：Adam 或 AdamW
+  lr: 0.001  # 预热结束后的峰值学习率
+  betas: [0.9, 0.999]  # Adam 一阶和二阶动量系数
+  eps: 1.0e-08  # 数值稳定项
+  weight_decay: 0.0  # 权重衰减系数
+  amsgrad: false  # 是否启用 AMSGrad
+
+scheduler:
+  type: warmup_cosine  # 学习率调度：warmup_cosine 或 plateau
+  warmup_ratio: 0.1  # warmup 占总 optimizer step 数的比例
+  min_lr: 1.0e-06  # 最低学习率
+
+runtime:
+  device: auto  # 运行设备：auto、cpu 或 cuda
+  gpu_ids: [0]  # 可见 GPU 编号列表
+  cpu_processes: 1  # CPU/Gloo 训练进程数
+  cpu_threads: 4  # 每个进程的 CPU 计算线程数
+  num_workers: 4  # 每个进程的数据读取 worker 数
+  seed: 10  # 唯一根随机种子
+  deterministic: false  # 是否严格使用确定性算子
+  resume_path: null  # 完整续训实验目录；不续训时为 null
+  init_checkpoint: null  # 新实验初始化权重，与 resume_path 互斥
+  log_interval: 5  # 训练和验证进度刷新的 step 间隔
+  tensorboard: true  # 是否保存 TensorBoard 曲线
+  auto_evaluate: true  # 完成训练后自动运行冻结的推理评估入口
