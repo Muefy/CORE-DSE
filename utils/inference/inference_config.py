@@ -1,4 +1,4 @@
-"""读取推理 YAML，解析真实测试集名称，并从训练快照补齐模型与数据参数。"""
+"""读取推理 YAML，解析测试集与跟随推理设备的评估配置，并补齐训练参数。"""
 
 import copy
 import json
@@ -58,6 +58,17 @@ def read_inference_options(path, overrides=None, replace_sections=None):
         raise FileNotFoundError(f"推理 YAML 不存在：{options_path}")
     configuration = OmegaConf.load(options_path)
     return apply_config_overrides(configuration, overrides=overrides, replace_sections=replace_sections)
+
+
+def resolve_metric_runtime(runtime, device, gpu_count):
+    """按实际推理设备解析自动评估设备，并补齐对应的默认并行数。"""
+    if device not in {"cpu", "cuda"}:
+        raise ValueError("评估设备继承需要明确的 cpu 或 cuda 推理设备")
+    if runtime["metric_device"] == "auto":
+        runtime["metric_device"] = device
+    runtime.setdefault("metric_workers", max(1, gpu_count) if runtime["metric_device"] == "cuda" else 4)
+    if runtime["metric_device"] == "cpu" and runtime.get("metric_dns_device") == "cuda":
+        raise ValueError("CPU 评估 worker 不支持在 CUDA 上计算 DNSMOS")
 
 
 def supply_legacy_metric_switches(options, *, supports_speech_metrics=True, supports_cer=True):
@@ -161,10 +172,10 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     optional_runtime_keys = {"metric_workers", "metric_dns_device"}
     if not isinstance(runtime, dict) or runtime_keys - set(runtime) or set(runtime) - runtime_keys - optional_runtime_keys:
         raise ValueError(f"runtime 必须显式配置 {sorted(runtime_keys)}，并可选配置 {sorted(optional_runtime_keys)}")
-    metric_workers = runtime.setdefault("metric_workers", 4)
+    metric_workers = runtime.get("metric_workers", 4)
     if type(metric_workers) is not int or metric_workers < 1:
         raise ValueError("metric_workers 必须为正整数")
-    if runtime["device"] not in {"auto", "cpu", "cuda"} or runtime["metric_device"] not in {"cpu", "cuda"}:
+    if runtime["device"] not in {"auto", "cpu", "cuda"} or runtime["metric_device"] not in {"auto", "cpu", "cuda"}:
         raise ValueError("runtime.device 或 metric_device 不合法")
     if runtime.get("metric_dns_device") not in (None, "cpu", "cuda"):
         raise ValueError("runtime.metric_dns_device 必须为 cpu、cuda 或 null")

@@ -1,4 +1,4 @@
-"""完成训练后沿用训练设备和参考类型评估 model，支持从已完成预测恢复。"""
+"""完成训练后沿用训练设备、GPU 组和参考类型评估 model，支持已完成预测恢复。"""
 
 import copy
 import hashlib
@@ -361,9 +361,13 @@ def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
 
             tokens = context.get("device_tokens", [])
             target_type = training_target_type(completed["config"])
+            runtime = {"device": context["device"], "gpu_ids": list(range(len(tokens))) if tokens else [],
+                       "metric_device": context["device"]}
+            if context["device"] == "cuda":
+                runtime["metric_workers"] = len(tokens)
             overrides = {"mode": "infer_evaluate", "experiment_dir": str(directory),
                          "output_names": ["model"], "target_type": target_type,
-                         "runtime": {"device": context["device"], "gpu_ids": list(range(len(tokens))) if tokens else []}}
+                         "runtime": runtime}
             if previous_run:
                 if output_state is None:
                     output_state = _previous_output_state(directory, info, previous_run, target_type)

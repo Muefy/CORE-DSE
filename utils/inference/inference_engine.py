@@ -1,4 +1,4 @@
-"""按测试集编号和参考顺序发布音频，隔离推理和评估并汇总运行进度。"""
+"""按测试集编号和参考顺序发布音频，沿用推理设备评估并汇总运行进度。"""
 
 import inspect
 import copy
@@ -21,7 +21,7 @@ import numpy as np
 import psutil
 import torch
 
-from utils.inference.inference_config import absolute_path, load_inference_config, read_json, write_yaml
+from utils.inference.inference_config import absolute_path, load_inference_config, read_json, resolve_metric_runtime, write_yaml
 from utils.inference.inference_data import audio_identity, build_samples, file_sha256, input_identity, json_sha256, read_sample
 from utils.inference.inference_launcher import DSE_TASKS, map_device_tokens
 from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_output, prepare_evaluation, prepare_speaker_references
@@ -60,7 +60,9 @@ def _devices(config):
         if not ids or max(ids) >= torch.cuda.device_count():
             raise ValueError("gpu_ids 超出当前进程可见 CUDA 设备范围")
         tokens = map_device_tokens(ids, os.environ.get("CUDA_VISIBLE_DEVICES"))
+        resolve_metric_runtime(runtime, "cuda", len(tokens))
         return [{"device": "cuda", "token": token} for token in tokens]
+    resolve_metric_runtime(runtime, "cpu", 0)
     if runtime["metric_device"] == "cuda" and config["mode"] != "infer":
         raise ValueError("CPU 推理 worker 不能使用不可见的 CUDA 指标设备")
     return [{"device": "cpu", "token": ""}]

@@ -1,4 +1,4 @@
-"""启动冻结推理并统一显示进度，管理 GPU 可见性、状态回调和子进程树。"""
+"""启动冻结推理并统一显示进度，管理 GPU 映射、评估设备继承和子进程树。"""
 
 import ast
 import hashlib
@@ -14,7 +14,8 @@ import psutil
 from omegaconf import OmegaConf
 
 from utils.inference.inference_config import (
-    absolute_path, read_inference_options, read_json, resolve_auto_test_csv, supply_legacy_metric_switches, write_yaml,
+    absolute_path, read_inference_options, read_json, resolve_auto_test_csv, resolve_metric_runtime,
+    supply_legacy_metric_switches, write_yaml,
 )
 from utils.inference.inference_progress import consume_progress
 from utils.runtime.processes import collect_processes, live_process, process_identity, terminate_processes
@@ -65,6 +66,38 @@ def _device_options(options, context):
     runtime["gpu_ids"] = list(range(len(tokens)))
     return tokens, {"device": device, "device_tokens": tokens, "cuda_visible_devices": current,
                     "inherited": context is not None, "training_context": context}
+
+
+def _metric_options(options, execution):
+    """在冻结入口校验前解析评估设备，保持父进程不导入 Torch。"""
+    runtime = options["runtime"]
+    if "metric_device" not in runtime:
+        return
+    device, tokens = execution["device"], execution["device_tokens"]
+    if device == "auto" and runtime["metric_device"] == "auto" and tokens:
+        environment = os.environ.copy()
+        environment.update(CUDA_VISIBLE_DEVICES=",".join(tokens), PYTHONDONTWRITEBYTECODE="1")
+        command = [sys.executable, "-B", "-c", "import torch; print('cuda' if torch.cuda.is_available() else 'cpu')"]
+        probe = subprocess.run(command, env=environment, capture_output=True, text=True, check=True, timeout=30)
+        device = probe.stdout.strip()
+    elif device == "auto":
+        device = "cuda" if tokens else "cpu"
+    resolve_metric_runtime(runtime, device, len(tokens))
+
+
+def _legacy_dns_options(options, code_root):
+    """移除旧冻结入口不支持的冗余 DNS 选项，拒绝改变独立设备语义。"""
+    runtime = options["runtime"]
+    if "metric_dns_device" not in runtime:
+        return
+    source = Path(code_root) / "utils" / "inference" / "inference_config.py"
+    if source.is_file() and any(isinstance(node, ast.Constant) and node.value == "metric_dns_device"
+                                for node in ast.walk(ast.parse(source.read_text(encoding="utf-8")))):
+        return
+    enabled = options.get("metrics", {}).get("non_intrusive", {}).get("dnsmos", False)
+    if options.get("mode") != "infer" and enabled and runtime["metric_dns_device"] not in (None, runtime["metric_device"]):
+        raise ValueError("此冻结入口不支持独立指定 DNSMOS 设备；启用 DNSMOS 时须将 metric_dns_device 与 metric_device 设为相同设备")
+    runtime.pop("metric_dns_device")
 
 
 def _frozen_entry(experiment, kind="inference"):
@@ -246,6 +279,9 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
                     raise ValueError("此实验的冻结推理入口早于 target_type 参考选择功能")
                 options.pop("target_type", None)
         tokens, execution = _device_options(options, device_context)
+        _metric_options(options, execution)
+        if tool == "inference" and dse_doa_entry is None:
+            _legacy_dns_options(options, experiment / "codes")
         with tempfile.TemporaryDirectory(prefix="core_dse_inference_") as temporary:
             folder = Path(temporary)
             effective = folder / "config.yaml"
