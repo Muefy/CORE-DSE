@@ -1,6 +1,7 @@
-"""统一渲染矩形房间脉冲响应，保留多通道相对时延与声学参数。"""
+"""渲染矩形房间完整响应及同一时基下的参考麦直达声响应。"""
 
 import math
+from copy import copy
 
 import numpy as np
 
@@ -67,8 +68,32 @@ def _check_scene(scene, config):
     return dimensions, microphones, emitters, speed, rt60, int(fs)
 
 
-def render_rir(scene, config, rng, *, trim_to_first_arrival=True):
-    """生成 [C,N,L] 响应，可保留后端原点供同一房间的扫角实验共用。"""
+def _render_direct_rirs(room, speaker_count, microphones, start, length, fractional_delay_length):
+    """从同一房间提取 Mic 0 零阶镜像声源，返回同一时基下的 [S,L] 响应。"""
+    from pyroomacoustics.simulation import compute_ism_rir
+
+    responses = np.zeros((speaker_count, length), dtype=np.float32)
+    for index in range(speaker_count):
+        source = copy(room.sources[index])
+        visibility = room.visibility[index][0]
+        direct = source.orders == 0
+        if np.count_nonzero(visibility & direct) != 1:
+            raise AcousticSamplingError("Mic 0 的零阶镜像源必须唯一且可见")
+        # 在原镜像长度上关闭反射增益，保留空气吸收滤波的完整支撑区间。
+        source.damping = source.damping * direct[None, :]
+        response = compute_ism_rir(
+            source, microphones[0], room.mic_array.directivity[0], visibility,
+            fractional_delay_length, room.c, room.fs, room.octave_bands,
+            min_phase=room.min_phase, air_abs_coeffs=room.air_absorption,
+        )[start:]
+        if not np.isfinite(response).all() or not np.any(response):
+            raise AcousticSamplingError("共同裁剪后的 Mic 0 直达 RIR 为空或含非有限数值")
+        responses[index, :response.size] = response
+    return responses
+
+
+def render_rir(scene, config, rng, *, trim_to_first_arrival=True, include_direct=False):
+    """生成 [C,N,L] 响应和元数据，需要时附带 Mic 0 的 [S,L] 直达响应。"""
     import pyroomacoustics as pra
 
     dimensions, microphones, emitters, speed, rt60, fs = _check_scene(scene, config)
@@ -134,7 +159,8 @@ def render_rir(scene, config, rng, *, trim_to_first_arrival=True):
             trimmed = response[start:]
             rir[channel, emitter_index, :trimmed.size] = trimmed
     distances = np.linalg.norm(microphones[:, None, :] - emitters[None, :, :], axis=-1)
-    filter_delay = int(pra.constants.get("frac_delay_length")) // 2
+    fractional_delay_length = int(pra.constants.get("frac_delay_length"))
+    filter_delay = fractional_delay_length // 2
     rt_parameters = {
         key: int(value) if isinstance(value, (int, np.integer)) else float(value)
         for key, value in room.rt_args.items()
@@ -155,11 +181,16 @@ def render_rir(scene, config, rng, *, trim_to_first_arrival=True):
         "air_absorption_enabled": hybrid,
         "air_absorption_coefficients": None if room.air_absorption is None else np.asarray(room.air_absorption).tolist(),
         "wall_scattering": 0.0,
-        "fractional_delay_length": int(pra.constants.get("frac_delay_length")),
+        "fractional_delay_length": fractional_delay_length,
         "backend_num_threads": int(pra.constants.get("num_threads")),
         "pyroomacoustics_version": pra.__version__,
         "rir_emitter_order": [f"speaker_{index:02d}" for index in range(len(scene["speaker_positions_m"]))]
         + (["point_noise"] if scene["noise_position_m"] is not None else []),
         "direct_arrival_samples_after_trim": (distances / speed * fs + filter_delay - start).tolist(),
     }
+    if include_direct:
+        direct_rirs = _render_direct_rirs(
+            room, len(scene["speaker_positions_m"]), microphones, start, length, fractional_delay_length,
+        )
+        return rir, metadata, direct_rirs
     return rir, metadata

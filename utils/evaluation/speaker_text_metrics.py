@@ -304,8 +304,12 @@ class LocalSpeakerSimilarity:
                 raise ValueError("SpkSim 声纹嵌入的模长无效")
             return (embedding / norm).cpu()
 
-    def __call__(self, waveform, sample_rate, enrollment):
-        """校验注册音频内容并缓存其嵌入，返回逐目标余弦相似度。"""
+    def encode(self, waveform, sample_rate):
+        """编码一条音频，供多个注册语音比较共用。"""
+        return self._embed(_mono_16k(waveform, sample_rate, "SpkSim"))
+
+    def compare(self, estimate, enrollment):
+        """比较已编码音频与校验后缓存的注册语音。"""
         path = Path(enrollment["enrollment_path"])
         key = (enrollment["enrollment_id"], path, enrollment["waveform_sha256"])
         if key not in self._embeddings:
@@ -314,8 +318,11 @@ class LocalSpeakerSimilarity:
                     or waveform_sha256(reference[:, 0]) != enrollment["waveform_sha256"]):
                 raise ValueError(f"SpkSim 注册音频的采样率、形状或内容身份不一致：{path}")
             self._embeddings[key] = self._embed(_mono_16k(reference[:, 0], rate, "SpkSim"))
-        estimate = self._embed(_mono_16k(waveform, sample_rate, "SpkSim"))
         return float(estimate.dot(self._embeddings[key]).clamp(-1.0, 1.0))
+
+    def __call__(self, waveform, sample_rate, enrollment):
+        """返回单条待测语音和目标注册语音的余弦相似度。"""
+        return self.compare(self.encode(waveform, sample_rate), enrollment)
 
 
 def _edit_counts(reference, hypothesis, reference_field):

@@ -12,6 +12,7 @@ import numpy as np
 import soundfile as sf
 
 from data.mixing.target_signal import selected_target_types
+from data.output.audio_paths import mixture_relative_path, reference_relative_path, sample_number
 
 
 CSV_FIELDS = ("sample_id", "mixture_path", "target_paths", "speaker_doas_deg", "num_speakers", "target_index")
@@ -219,11 +220,11 @@ def write_audio_sample(root, split, sample_id, mixture, targets, directions, con
             _validate_signal(target)
     formatted_directions = format_doas(directions)
     split_root = Path(root) / split
-    mixture_relative = f"mixture/{sample_id}.wav"
+    mixture_relative = mixture_relative_path(sample_id).as_posix()
     staging_parent = split_root / ".staging"
     staging_parent.mkdir(parents=True, exist_ok=True)
     target_paths = {
-        kind: [f"targets/{kind}/speaker_{index:02d}/{sample_id}.wav" for index in range(len(waveforms))]
+        kind: [reference_relative_path(sample_id, kind, index).as_posix() for index in range(len(waveforms))]
         for kind, waveforms in targets.items()
     }
     relative_paths = [mixture_relative, *(relative for paths in target_paths.values() for relative in paths)]
@@ -289,7 +290,7 @@ def write_split_manifest(root, split, expected_count):
             def append_row(row, target_paths_by_type):
                 """检查编号及所有目标文件，再写入主清单。"""
                 nonlocal written
-                if int(row["sample_id"]) != written + 1 or written >= expected_count:
+                if written >= expected_count or row["sample_id"] != sample_number(written + 1, expected_count):
                     raise ValueError(f"{split} 样本编号不连续：{row['sample_id']}")
                 for relative in [row["mixture_path"], *(path for paths in target_paths_by_type.values() for path in paths)]:
                     if not (split_root / relative).is_file():

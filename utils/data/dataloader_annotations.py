@@ -10,10 +10,8 @@ import soundfile as sf
 import torch
 from torch.utils.data import Dataset
 
+from data.output.audio_paths import REFERENCE_TYPES, reference_relative_path
 from utils.data.data_contract import read_metadata
-
-
-TARGET_TYPES = {"early_reb", "dry"}
 
 
 def _integer(value, name, minimum=0):
@@ -52,7 +50,7 @@ def _read_jsonl(path, key):
     return rows
 
 
-def _text_fields(row, name, length=None):
+def _text_fields(row, name, length=None, *, offset=0):
     """校验转写和非空逐词记录，区间为升序、无重叠的整数半开区间。"""
     transcript = _string(row.get("transcript"), f"{name}.transcript")
     words = row.get("words")
@@ -71,6 +69,11 @@ def _text_fields(row, name, length=None):
         previous_end = end
     if " ".join(item["word"] for item in words) != transcript:
         raise ValueError(f"{name} 的转写与逐词记录不一致")
+    if offset:
+        words = [{**item, "start_sample": item["start_sample"] + offset, "end_sample": item["end_sample"] + offset}
+                 for item in words]
+        if words[0]["start_sample"] < 0 or (length is not None and words[-1]["end_sample"] > length):
+            raise ValueError(f"{name} 偏移后的词区间超出波形长度")
     return {"transcript": transcript, "words": words}
 
 
@@ -94,8 +97,8 @@ def _target_paths(row, sample, root, target_type, enrollment_paths):
     sample_id = sample["sample_id"]
     name = f"样本 {sample_id!r} 的 target_paths_by_type"
     by_type = row.get("target_paths_by_type")
-    if not isinstance(by_type, dict) or not by_type or set(by_type) - TARGET_TYPES:
-        raise ValueError(f"{name} 必须提供 early_reb 或 dry 目标路径")
+    if not isinstance(by_type, dict) or not by_type or set(by_type) - set(REFERENCE_TYPES):
+        raise ValueError(f"{name} 必须提供 early_reb、direct 或 dry 目标路径")
     if target_type is not None and target_type not in by_type:
         raise ValueError(f"样本 {sample_id!r} 未生成 target_type={target_type!r} 的目标 WAV")
     resolved = {}
@@ -106,8 +109,8 @@ def _target_paths(row, sample, root, target_type, enrollment_paths):
         for index, value in enumerate(values):
             field = f"{name}.{kind}[{index}]"
             path = _audio_path(value, root, field)
-            expected = ("targets", kind, f"speaker_{index:02d}", f"{sample_id}.wav")
-            if path.relative_to(root).parts != expected:
+            expected = root / reference_relative_path(sample_id, kind, index)
+            if path != expected:
                 raise ValueError(f"{field} 与样本编号或说话人槽位不一致：{path}")
             if path == sample["mixture_path"] or path in enrollment_paths:
                 raise ValueError(f"{field} 不能同时作为混合或注册 WAV")
@@ -141,9 +144,9 @@ class AnnotationDataset(Dataset):
     """使用同一划分下的主 CSV、annotations.jsonl 和 enrollment.jsonl。"""
 
     def __init__(self, csv_path, speaker_index=None, *, target_type=None, sample_rate=None, num_channels=None):
-        """指定主 CSV、可选的零基说话人序号和 early_reb/dry 目标类型。"""
-        if target_type is not None and (not isinstance(target_type, str) or target_type not in TARGET_TYPES):
-            raise ValueError("target_type 必须为 None、early_reb 或 dry")
+        """指定主 CSV、可选的零基说话人序号和目标类型。"""
+        if target_type is not None and target_type not in REFERENCE_TYPES:
+            raise ValueError("target_type 必须为 early_reb、direct、dry 或 null")
         self.csv_path = Path(csv_path).expanduser().resolve()
         root = self.csv_path.parent
         self.speaker_index = None if speaker_index is None else _integer(speaker_index, "speaker_index")
@@ -221,11 +224,18 @@ class AnnotationDataset(Dataset):
                 enrollment = self._enrollments.get(enrollment_id)
                 if enrollment is None or enrollment["speaker_id"] != speaker_id:
                     raise ValueError(f"{field} 的注册记录不存在或说话人不匹配：{enrollment_id!r}")
+                offset_key = f"{chosen_type}_word_offset_samples"
+                if chosen_type == "direct":
+                    offset = row.get(offset_key)
+                else:
+                    offset = row.get(offset_key, 0) if chosen_type == "dry" else 0
+                if type(offset) is not int:
+                    raise ValueError(f"{field}.{offset_key} 必须为整数")
                 speaker_rows.append({
                     "speaker_index": index,
                     "speaker_id": speaker_id,
                     "enrollment_id": enrollment_id,
-                    **_text_fields(row, field),
+                    **_text_fields(row, field, offset=offset),
                 })
             result[sample_id] = {"speakers": speaker_rows, "target_type": chosen_type, "target_paths": target_paths}
         return result

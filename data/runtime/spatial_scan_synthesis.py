@@ -14,6 +14,7 @@ from data.acoustics.plane_wave import fractional_delay, plane_wave_delays
 from data.acoustics.rir_rendering import render_rir
 from data.mixing.level_control import energy, matching_gain, sample_value
 from data.mixing.target_signal import convolve_audio, finite_array, make_targets
+from data.output.audio_paths import REFERENCE_TYPES, sample_number
 from data.output.dataset_writer import (
     append_metadata,
     atomic_json,
@@ -160,16 +161,31 @@ def _source_renderer(config, writer_config, positions, speed, seed):
     }
     common_scene = {"room_dimensions": dimensions, "microphone_positions_m": microphones,
                     "noise_position_m": None, "rt60_requested_s": rt60, "rir_mode": room.get("rir_mode", "ism")}
+    reference_type, = settings["target_type"]
 
     def render(waveform, direction):
         """按统一房间原点卷积一个声源并获取 Mic 0 参考。"""
         source = center + distance * direction_to_unit(*direction)
         scene = {**common_scene, "speaker_positions_m": [source]}
         rng = make_rng(seed, "test", 0, "spatial_scan_rir")
-        rir, info = render_rir(scene, settings, rng, trim_to_first_arrival=False)
+        kwargs = {"trim_to_first_arrival": False}
+        direct_rir = None
+        if reference_type == "direct":
+            rir, info, direct_rirs = render_rir(scene, settings, rng, include_direct=True, **kwargs)
+            direct_rir = direct_rirs[0]
+        else:
+            rir, info = render_rir(scene, settings, rng, **kwargs)
         observation = convolve_audio(waveform, rir[:, 0])
-        targets, reference_delay = make_targets(waveform, rir[0, 0], settings)
-        return observation, targets[settings["target_type"]], {
+        mic0_arrival = info["direct_arrival_samples_after_trim"][0][0]
+        dry_delay = round(mic0_arrival) if reference_type == "dry" else None
+        targets, reference_delay = make_targets(
+            waveform, rir[0, 0], settings, direct_rir=direct_rir, dry_delay_samples=dry_delay,
+        )
+        if reference_type == "direct":
+            reference_delay = mic0_arrival
+        elif reference_type == "dry":
+            reference_delay = dry_delay
+        return observation, targets[reference_type], {
             "source_position_m": source,
             "reference_delay_samples": reference_delay,
             "backend": info,
@@ -200,7 +216,7 @@ def _stage_scan(temporary, values, axis, fixed, target_doa, sir_db, dry_sources,
         if not np.isfinite(waveform).all():
             raise ValueError(f"未限幅的扫角信号包含非有限值：{value:g}°")
         peak = max(peak, float(np.max(np.abs(waveform))))
-        sample_id = f"{index:06d}"
+        sample_id = sample_number(index, len(values))
         np.save(temporary / f"{sample_id}.npy", waveform, allow_pickle=False)
         points.append({"sample_id": sample_id, "scan_value_deg": value, "speaker_doas_deg": directions,
                        "measured_sir_db": actual_sir, "interferer_gain": interferer_gain, "sources": source_info})
@@ -220,7 +236,8 @@ def _write_scan(temporary, writer_config, channels, points, gain):
             staged_waveform = temporary / f"{sid}.npy"
             waveform = np.load(staged_waveform, allow_pickle=False) * gain
             directions = point["speaker_doas_deg"]
-            targets = {writer_config["target_type"]: waveform[channels:]}
+            reference_type, = writer_config["target_type"]
+            targets = {reference_type: waveform[channels:]}
             row, stats, paths = write_audio_sample(temporary, "test", sid, waveform[:channels],
                                                     targets, directions, writer_config)
             append_row(row, paths)
@@ -242,9 +259,9 @@ def generate_spatial_scan(config_path):
     config["propagation"] = propagation
     reference_type = config.get("reference_type")
     if reference_type is None:
-        reference_type = "early_reb" if propagation == "room" else "dry"
-    if reference_type not in ("early_reb", "dry") or (propagation == "plane_wave" and reference_type != "dry"):
-        raise ValueError("reference_type 须为 early_reb 或 dry，平面波使用 dry")
+        reference_type = "early_reb" if propagation == "room" else "direct"
+    if reference_type not in REFERENCE_TYPES or (propagation == "plane_wave" and reference_type == "early_reb"):
+        raise ValueError("reference_type 须为 early_reb、direct 或 dry，平面波使用 direct 或 dry")
     output = _path(config_path.parent, config.get("output_root"), "output_root")
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"扫角输出目录已存在：{output}")
@@ -260,7 +277,7 @@ def generate_spatial_scan(config_path):
     if subtype not in ("PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE"):
         raise ValueError(f"不支持的扫角 WAV 编码：{subtype!r}")
     writer_config = {"sample_rate": sample_rate, "peak_limit": peak_limit,
-                     "target_type": reference_type, "wav_subtype": subtype}
+                     "target_type": [reference_type], "wav_subtype": subtype}
     array = config.get("array", {"array_id": "A"})
     positions = get_array_positions(array)
     target_doa = _direction(config.get("target_doa_deg", [60.0, 0.0])) if mode == "ambiguity" else None

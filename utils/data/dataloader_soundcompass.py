@@ -7,6 +7,7 @@ from pathlib import Path
 import torch
 from torch.nn.functional import pad
 
+from data.output.audio_paths import reference_relative_path
 from utils.data.batch_adapter import collate_batch
 from utils.data.dataloader_extraction import ExtractionDataset
 
@@ -53,7 +54,8 @@ def _read_references(path, expected_digest):
                 if (not isinstance(sample_id, str) or not sample_id or sample_id in {".", ".."}
                         or any(character in sample_id for character in "/\\:") or sample_id in references):
                     raise ValueError("样本编号为空、不合法或重复")
-                expected = {kind: f"targets/{kind}/{sample_id}.wav" for kind in ("direct", "full_reb")}
+                expected = {kind: reference_relative_path(sample_id, kind, 0).as_posix()
+                            for kind in ("direct", "full_reb")}
                 if paths != expected:
                     raise ValueError("参考路径必须与样本编号及 direct、full_reb 标签类型一致")
             except (KeyError, TypeError, ValueError) as error:

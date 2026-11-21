@@ -1,7 +1,9 @@
-"""卷积各源波形，生成保留相对时延的早期混响参考和干声参考。"""
+"""在参考麦克风的混合时基生成早期混响、直达声和干声参考。"""
 
 import numpy as np
 from scipy import signal
+
+from data.output.audio_paths import REFERENCE_TYPES
 
 
 def finite_array(value, name, ndim):
@@ -36,31 +38,40 @@ def convolve_audio(audio, rir):
     return finite_array(result[:, : waveform.shape[0]], "卷积波形", 2)
 
 
-def selected_target_types(mode):
-    """返回需保存的参考类型，首项供六列主清单使用。"""
-    if mode == "both":
-        return ("early_reb", "dry")
-    if mode in ("early_reb", "dry"):
-        return (mode,)
-    raise ValueError(f"未知目标输出模式：{mode!r}")
+def selected_target_types(types):
+    """校验有序参考列表，返回目标类型及主清单使用的首项。"""
+    if (not isinstance(types, list) or not types
+            or any(not isinstance(kind, str) or kind not in REFERENCE_TYPES for kind in types)
+            or len(set(types)) != len(types)):
+        raise ValueError("target_type 必须是由 early_reb、direct、dry 组成的非空无重复列表")
+    return tuple(types)
 
 
-def make_targets(audio, rir, config):
-    """根据输出模式生成 Mic_0 参考，返回各类波形和共同相对时延。"""
+def make_targets(audio, rir, config, *, direct_rir=None, dry_delay_samples=None):
+    """生成所选 Mic 0 参考，并返回早期混响窗使用的首个显著到达点。"""
     waveform = finite_array(audio, "源波形", 1)
     impulse = finite_array(rir, "参考麦 RIR", 1)
     delay = first_significant_index(impulse, config.get("significant_threshold", 1e-4))
-    length = waveform.size - delay
-    if length <= 0:
-        raise ValueError("参考麦首个显著到达点超出输出长度")
     kinds = selected_target_types(config["target_type"])
     targets = {}
+    if "direct" in kinds:
+        direct = finite_array(direct_rir, "参考麦直达 RIR", 1)
+        targets["direct"] = convolve_audio(waveform, direct[None, :])[0]
     if "dry" in kinds:
+        if type(dry_delay_samples) is not int or abs(dry_delay_samples) >= waveform.size:
+            raise ValueError("干声参考须提供输出长度内的整数直达时延")
+        source_start = max(0, -dry_delay_samples)
+        output_start = max(0, dry_delay_samples)
+        copy_length = waveform.size - abs(dry_delay_samples)
         target = np.zeros_like(waveform)
-        target[delay:] = waveform[:length]
+        # 仅搬移原始采样点，超出共同波形区间的部分截断。
+        target[output_start:output_start + copy_length] = waveform[source_start:source_start + copy_length]
         targets["dry"] = target
     if "early_reb" not in kinds:
         return targets, delay
+    length = waveform.size - delay
+    if length <= 0:
+        raise ValueError("参考麦首个显著到达点超出输出长度")
     sample_rate = float(config["sample_rate"])
     early_ms = float(config.get("early_ms", 50))
     if not np.isfinite(sample_rate) or sample_rate <= 0 or sample_rate != int(sample_rate):

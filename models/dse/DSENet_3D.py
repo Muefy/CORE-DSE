@@ -137,6 +137,11 @@ class STFT(nn.Module):
             window = torch.sqrt(torch.hann_window(self.win_len))
         self.register_buffer("window", window, persistent=persistent)
 
+    @property
+    def hop_len(self) -> int:
+        """向训练任务暴露实际帧移，用于短时傅里叶变换预检。"""
+        return self.n_hop
+
     def forward(
         self, x: Tensor, original_len: int | None = None, inverse: bool = False
     ) -> Any:
@@ -541,6 +546,7 @@ class DSENet(nn.Module):
 
     模型配置:
         dim_input, dim_output: 输入和输出的频谱特征数，分别为 2C 和 2S。
+        n_channels: 可选的输入麦克风通道数，需与 dim_input 一致。
         d_embedding, d_alpha: 单个角度的编码维度和编码尺度。
         num_freqs, n_fft, n_hop, win_len: 频点数、FFT 点数、帧移和窗长。
 
@@ -574,11 +580,15 @@ class DSENet(nn.Module):
         norm_mode: str | None = "frequency",
         norm_online: bool = True,
         ref_channel: int = 0,
+        *,
+        n_channels: int | None = None,
     ) -> None:
         """组装方向线索编码器、SpatialNet 主干及波形处理模块。"""
         super().__init__()
         if dim_input <= 0 or dim_input % 2 or dim_output <= 0 or dim_output % 2:
             raise ValueError("输入与输出特征数必须是正偶数")
+        if n_channels is not None and (type(n_channels) is not int or n_channels != dim_input // 2):
+            raise ValueError("n_channels 必须为与 dim_input // 2 一致的正整数")
         if num_layers <= 0 or num_freqs <= 1:
             raise ValueError("层数必须为正数，频点数必须大于 1")
         if d_embedding <= 0 or d_embedding % 2:
@@ -591,6 +601,7 @@ class DSENet(nn.Module):
 
         self.dim_input = dim_input
         self.dim_output = dim_output
+        self.n_channels = dim_input // 2
         self.num_freqs = num_freqs
         self.ref_channel = ref_channel
         self.d_embedding = d_embedding

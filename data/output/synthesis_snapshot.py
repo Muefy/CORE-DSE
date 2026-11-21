@@ -1,4 +1,4 @@
-"""冻结合成代码与实际参数，校验完整快照后提供独立复现入口。"""
+"""冻结合成与混合评估代码及参数，校验完整快照后提供复现入口。"""
 
 import ast
 import hashlib
@@ -18,6 +18,9 @@ from data.runtime.synthesis_args import dataset_suffix
 
 
 PACKAGES = ("numpy", "scipy", "soundfile", "pyroomacoustics", "tqdm", "threadpoolctl", "PyYAML")
+EVALUATION_PACKAGES = ("torch", "torchaudio", "torchmetrics", "psutil", "filelock", "omegaconf",
+                       "pesq", "pystoi", "gammatone", "librosa", "transformers", "safetensors",
+                       "onnxruntime", "onnxruntime-gpu")
 
 
 def file_sha256(path):
@@ -64,28 +67,30 @@ def verify_snapshot(code_root, expected_entry=None):
 
 
 def verify_data_imports(code_root):
-    """检查 data 命名空间的搜索位置及已加载模块的来源。"""
+    """检查合成及评估命名空间与已加载模块均来自快照。"""
     code_root = Path(code_root).resolve()
-    try:
-        spec = find_spec("data")
-    except ValueError as error:
-        raise RuntimeError("无法确认 data 命名空间的来源") from error
-    paths = getattr(spec, "submodule_search_locations", None) or ()
-    if (getattr(spec, "origin", None) is not None
-            or {Path(path).resolve() for path in paths} != {code_root / "data"}):
-        raise RuntimeError(f"data 命名空间应仅来自 {code_root / 'data'}，请检查同名包或 PYTHONPATH")
+    packages = ("data", "utils")
+    for package in packages:
+        try:
+            spec = find_spec(package)
+        except ValueError as error:
+            raise RuntimeError(f"无法确认 {package} 命名空间的来源") from error
+        paths = getattr(spec, "submodule_search_locations", None) or ()
+        if (getattr(spec, "origin", None) is not None
+                or {Path(path).resolve() for path in paths} != {code_root / package}):
+            raise RuntimeError(f"{package} 命名空间应仅来自 {code_root / package}，请检查同名包或 PYTHONPATH")
 
     for name, module in list(sys.modules.items()):
-        if name == "data" or name.startswith("data."):
+        if name.partition(".")[0] in packages:
             expected = code_root.joinpath(*name.split("."))
             filename = getattr(module, "__file__", None)
             if filename is not None:
-                valid = name != "data" and Path(filename).resolve() == expected.with_suffix(".py")
+                valid = name not in packages and Path(filename).resolve() == expected.with_suffix(".py")
             else:
                 locations = getattr(module, "__path__", None) or ()
                 valid = {Path(path).resolve() for path in locations} == {expected}
             if not valid:
-                raise RuntimeError(f"已导入的合成包或模块不来自冻结代码：{name}，请使用独立进程")
+                raise RuntimeError(f"已导入的包或模块不来自冻结代码：{name}，请使用独立进程")
 
 
 def verify_entry_snapshot(entry_path):
@@ -97,10 +102,11 @@ def verify_entry_snapshot(entry_path):
         verify_data_imports(code_root)
 
 
-def environment_information():
-    """记录实际软件及声学后端，不读取 Git 或复制原始数据。"""
+def environment_information(*, include_evaluation=False):
+    """记录合成及已启用评估的软件版本和声学后端。"""
     versions = {}
-    for name in PACKAGES:
+    packages = (*PACKAGES, *EVALUATION_PACKAGES) if include_evaluation else PACKAGES
+    for name in packages:
         try:
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -115,20 +121,19 @@ def environment_information():
 
 
 def _local_code_files(entry_path, project_root):
-    """沿显式本地导入收集依赖，仅冻结实际入口可达的合成模块。"""
-    package_root = project_root / "data"
+    """沿显式本地导入收集合成与评估入口可达的模块。"""
     pending, seen = [Path(entry_path).resolve()], set()
     while pending:
         code_file = pending.pop()
         if code_file in seen:
             continue
-        code_file.relative_to(package_root)
+        code_file.relative_to(project_root)
         seen.add(code_file)
         tree = ast.parse(code_file.read_text(encoding="utf-8-sig"), filename=str(code_file))
         for node in ast.walk(tree):
             modules = [node.module] if isinstance(node, ast.ImportFrom) else [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
             for module in modules:
-                if module and module.startswith("data."):
+                if module and module.startswith(("data.", "utils.")):
                     candidate = project_root.joinpath(*module.split(".")).with_suffix(".py")
                     if candidate.is_file():
                         pending.append(candidate)
@@ -173,14 +178,16 @@ def create_snapshot(root, entry_path, config):
         + '    code_root = _prepare_imports()\n'
         + f'    from {module} import main as generate\n'
         + '    if output_root is None:\n'
-        + f'        base = code_root.parent.name.removesuffix({suffix!r})\n'
+        + f'        base = code_root.parent.name.removesuffix("_tmp").removesuffix({suffix!r})\n'
         + '        output_root = code_root.parent.with_name(base + "_reproduced")\n'
         + '    return generate(config_path=code_root / "config.yaml", output_root=output_root)\n\n\n'
         + 'if __name__ == "__main__":\n    main()\n'
         + 'elif __name__ == "__mp_main__":\n    _prepare_imports()\n'
     )
     (code_root / "reproduce.py").write_text(driver, encoding="utf-8")
-    environment = environment_information()
+    environment = environment_information(
+        include_evaluation=config["mixture_eval_enabled"] and "test" in config["splits"],
+    )
     requirements = [f"{name}=={version}" for name, version in environment["packages"].items() if version]
     (code_root / "requirements.txt").write_text("\n".join(requirements) + "\n", encoding="utf-8")
     hashes["reproduce.py"] = file_sha256(code_root / "reproduce.py")

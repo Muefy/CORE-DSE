@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from data.output.audio_paths import estimate_filename, sample_number
 from utils.inference.inference_data import waveform_sha256
 
 
@@ -26,11 +27,18 @@ def output_directory(output_name):
 
 def audio_sample_stems(samples):
     """按完整测试清单顺序编号，位数取样本总数的十进制位数。"""
-    width = len(str(len(samples)))
-    stems = {sample["sample_id"]: f"{index:0{width}d}" for index, sample in enumerate(samples, 1)}
+    stems = {sample["sample_id"]: sample_number(index, len(samples)) for index, sample in enumerate(samples, 1)}
     if len(stems) != len(samples):
         raise ValueError("音频编号要求测试样本 sample_id 唯一")
     return stems
+
+
+def prediction_filenames(stem, sample, count):
+    """在已有参考或查询时使用原说话人槽位，否则按输出槽位命名。"""
+    indices = sample.get("target_indices") or range(count)
+    if len(indices) != count or len(set(indices)) != count:
+        raise ValueError(f"目标槽位重复或与预测路数不一致：{sample['sample_id']}")
+    return [estimate_filename(stem, index) for index in indices]
 
 
 def _replace(temporary, path):
@@ -49,8 +57,7 @@ def save_prediction_audio(folder, stem, sample, prediction, targets=None):
     """暂存并回读 PCM16 输出，按可用参考的 SI-SDR 配对命名，保留原始槽位记录。"""
     count = len(prediction)
     folder.mkdir(parents=True, exist_ok=True)
-    paths = [folder / (f"{stem}_target_{index + 1:02d}.wav" if count > 1 else f"{stem}_enhanced.wav")
-             for index in range(count)]
+    paths = [folder / name for name in prediction_filenames(stem, sample, count)]
     temporary_paths = [path.with_name(f".{path.name}.tmp") for path in paths]
     rows, pcm = [], []
     for index, (temporary, waveform) in enumerate(zip(temporary_paths, prediction)):

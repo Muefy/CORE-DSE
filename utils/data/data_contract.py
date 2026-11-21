@@ -11,6 +11,8 @@ from itertools import islice
 from numbers import Integral
 from pathlib import Path, PureWindowsPath
 
+from data.output.audio_paths import REFERENCE_TYPES, reference_relative_path
+
 
 TASKS = {"enhancement", "extraction_2d", "extraction_3d", "separation", "doa_separation"}
 SYNTHESIS_COLUMNS = ("sample_id", "mixture_path", "target_paths", "speaker_doas_deg", "num_speakers", "target_index")
@@ -233,11 +235,11 @@ def parse_dataset_row(row, csv_path, task, *, require_targets=True, target_count
     return result
 
 
-def _read_annotated_targets(path, sample_ids, target_type):
-    """按样本编号从逐行标注中保留本次使用的目标路径。"""
+def _reference_annotations(path, sample_ids):
+    """逐行读取指定样本的各参考路径，核对标识和标签类型。"""
     if not path.is_file():
-        raise FileNotFoundError(f"选择 target_type={target_type!r} 需要标注清单：{path}")
-    targets = {}
+        raise FileNotFoundError(f"选择参考类型需要标注清单：{path}")
+    seen = set()
     with path.open("r", encoding="utf-8-sig") as stream:
         for line_number, line in enumerate(stream, start=1):
             if not line.strip():
@@ -247,19 +249,48 @@ def _read_annotated_targets(path, sample_ids, target_type):
                 if not isinstance(row, dict) or not isinstance(row.get("sample_id"), str):
                     raise ValueError("每行必须是带 sample_id 的 JSON 对象")
                 sample_id = row["sample_id"]
-                if sample_id not in sample_ids:
+                if sample_ids is not None and sample_id not in sample_ids:
                     continue
-                if sample_id in targets:
+                if sample_id in seen:
                     raise ValueError(f"sample_id 重复：{sample_id!r}")
                 by_type = row.get("target_paths_by_type")
-                if not isinstance(by_type, dict) or target_type not in by_type:
-                    raise ValueError(f"样本 {sample_id!r} 未生成 {target_type!r} 目标")
-                targets[sample_id] = parse_json_list(by_type[target_type], f"target_paths_by_type.{target_type}")
+                if not isinstance(by_type, dict) or not by_type or not set(by_type).issubset(REFERENCE_TYPES):
+                    raise ValueError(f"样本 {sample_id!r} 的参考索引必须包含 early_reb、direct 或 dry")
+                seen.add(sample_id)
             except ValueError as error:
                 raise ValueError(f"{path} 第 {line_number} 行：{error}") from error
-    missing = sample_ids - targets.keys()
-    if missing:
-        raise ValueError(f"{path} 缺少 {len(missing)} 条样本标注，例如 {min(missing)!r}")
+            yield line_number, sample_id, by_type
+    if sample_ids is not None:
+        missing = sample_ids - seen
+        if missing:
+            raise ValueError(f"{path} 缺少 {len(missing)} 条样本标注，例如 {min(missing)!r}")
+
+
+def read_reference_types(csv_path, sample_ids=None):
+    """按标注顺序获取划分中每个指定样本都实际提供的参考类型。"""
+    path = Path(csv_path).expanduser().resolve().parent / "annotations.jsonl"
+    sample_ids = None if sample_ids is None else set(sample_ids)
+    reference_types = None
+    for line_number, sample_id, by_type in _reference_annotations(path, sample_ids):
+        if reference_types is None:
+            reference_types = tuple(by_type)
+        elif set(by_type) != set(reference_types):
+            raise ValueError(f"{path} 第 {line_number} 行的样本 {sample_id!r} 与其他样本的参考类型不一致")
+    if reference_types is None:
+        raise ValueError(f"标注清单没有指定样本的参考：{path}")
+    return reference_types
+
+
+def _read_annotated_targets(path, sample_ids, target_type):
+    """按样本编号从逐行标注中保留本次使用的目标路径。"""
+    targets = {}
+    for line_number, sample_id, by_type in _reference_annotations(path, sample_ids):
+        try:
+            if target_type not in by_type:
+                raise ValueError(f"样本 {sample_id!r} 未生成 {target_type!r} 目标")
+            targets[sample_id] = parse_json_list(by_type[target_type], f"target_paths_by_type.{target_type}")
+        except ValueError as error:
+            raise ValueError(f"{path} 第 {line_number} 行：{error}") from error
     return targets
 
 
@@ -275,8 +306,8 @@ def _select_annotated_targets(row, csv_path, target_type, targets, path_cache):
         raise ValueError(f"样本 {sample_id!r} 的 {target_type!r} 目标数量与主 CSV 不一致")
     for index, value in enumerate(paths):
         path = _relative_audio_path(value, csv_path, f"target_paths_by_type.{target_type}", path_cache)
-        expected = ("targets", target_type, f"speaker_{index:02d}", f"{sample_id}.wav")
-        if not path.is_relative_to(csv_path.parent) or path.relative_to(csv_path.parent).parts != expected:
+        expected = csv_path.parent / reference_relative_path(sample_id, target_type, index)
+        if path != expected:
             raise ValueError(f"样本 {sample_id!r} 的 {target_type!r} 目标路径与说话人槽位 {index} 不一致：{path}")
     row["target_paths"] = paths
 
@@ -306,8 +337,8 @@ def read_metadata(csv_path, task, *, require_targets=True, target_count=None, nu
         path = Path(csv_path).expanduser().resolve()
         if num_data_tot is not None:
             num_data_tot = _positive_integer(num_data_tot, "num_data_tot")
-        if target_type is not None and target_type not in ("dry", "early_reb"):
-            raise ValueError("target_type 必须为 dry、early_reb 或 null")
+        if target_type is not None and target_type not in REFERENCE_TYPES:
+            raise ValueError("target_type 必须为 early_reb、direct、dry 或 null")
         from utils.data.metadata_cache import load_prepared_metadata
         prepared = load_prepared_metadata(path, task, require_targets=require_targets,
                                           target_count=target_count, num_data_tot=num_data_tot,

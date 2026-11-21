@@ -9,6 +9,8 @@ from pathlib import Path
 from omegaconf import OmegaConf
 from omegaconf.errors import OmegaConfBaseException
 
+from data.output.audio_paths import REFERENCE_TYPES
+
 
 def configuration_path(entry_path, default_path):
     """让普通入口读取项目配置，让冻结入口读取实验根目录配置。"""
@@ -161,8 +163,8 @@ def training_target_type(config):
     else:
         target_type = train
         consistent = train == valid
-    if target_type not in (None, "dry", "early_reb"):
-        raise ValueError("target_type 必须为 dry、early_reb 或 null")
+    if target_type is not None and target_type not in REFERENCE_TYPES:
+        raise ValueError("target_type 必须为 early_reb、direct、dry 或 null")
     if not consistent:
         raise ValueError("训练和验证须使用同一个 target_type，请在 YAML 顶层设置")
     return target_type

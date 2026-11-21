@@ -2,7 +2,7 @@ experiment_dir: null  # 目标训练实验目录；冻结入口可保持 null
 
 mode: infer_evaluate  # infer、evaluate 或 infer_evaluate
 
-target_type: null  # 手动评估参考：dry 对齐干声、early_reb 早期混响，null 读取 CSV 的目标
+target_type: null  # 手动评估参考：early_reb 早期混响、direct 直达声、dry 对齐干声，null 读取 CSV 的目标
 
 output_names: [model]  # 普通实验仅 model；Probe 工作流可选 probe_ce、probe_layer_1～6
 

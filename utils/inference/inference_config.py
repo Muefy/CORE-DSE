@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 from omegaconf import OmegaConf
 
+from data.output.audio_paths import REFERENCE_TYPES
 from utils.training.training_config import apply_config_overrides, format_yaml_sections
 
 
@@ -133,8 +134,8 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     if missing or unknown:
         raise ValueError(f"推理配置大类不符，缺少={sorted(missing)}，未知={sorted(unknown)}")
     target_type = config.setdefault("target_type", None)
-    if target_type not in (None, "dry", "early_reb"):
-        raise ValueError("推理 target_type 必须为 dry、early_reb 或 null")
+    if target_type is not None and target_type not in REFERENCE_TYPES:
+        raise ValueError("推理 target_type 必须为 early_reb、direct、dry 或 null")
     if config["mode"] not in {"infer", "evaluate", "infer_evaluate"}:
         raise ValueError("mode 必须为 infer、evaluate 或 infer_evaluate")
     outputs = config["output_names"]

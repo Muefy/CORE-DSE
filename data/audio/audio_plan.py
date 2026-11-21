@@ -5,6 +5,7 @@ import math
 from data.audio.aligned_audio import plan_aligned_speech
 from data.audio.audio_quality import UnusableAudioError, require_audio_energy
 from data.audio.waveform_preparation import _read_segments, _waveform_sha256
+from data.output.audio_paths import sample_number
 from data.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
 
 
@@ -37,6 +38,7 @@ def _plan_noise_audio(records, config, index, frames, *, retry_start=0):
     if type(retry_start) is not int or retry_start < 0:
         raise ValueError("噪声 retry_start 必须为非负整数")
     failures = []
+    sample_id = sample_number(index + 1, config["num_samples"])
     for retry in range(retry_start, retry_start + config.get("noise_max_retries", 32)):
         rng = make_rng(config["seed"], config["split"], index, "noise_audio", retry=retry)
         record = records[int(rng.randint(len(records)))]
@@ -62,7 +64,7 @@ def _plan_noise_audio(records, config, index, frames, *, retry_start=0):
         }
         template = _read_segments(candidate, config["sample_rate"], {})
         try:
-            require_audio_energy(template, f"{config['split']}/{index + 1:06d} 噪声候选")
+            require_audio_energy(template, f"{config['split']}/{sample_id} 噪声候选")
         except UnusableAudioError as error:
             failures.append({"retry": retry, "seed": candidate["seed"],
                              "segments": segments, "reason": str(error)})
@@ -70,7 +72,7 @@ def _plan_noise_audio(records, config, index, frames, *, retry_start=0):
         candidate["template_sha256"] = _waveform_sha256(template)
         candidate["rejected_candidates"] = failures
         return candidate
-    raise UnusableAudioError(f"{config['split']}/{index + 1:06d} 在 "
+    raise UnusableAudioError(f"{config['split']}/{sample_id} 在 "
                              f"{config.get('noise_max_retries', 32)} 次内无法选择非静音噪声；"
                              f"最后候选：{failures[-3:]}")
 
@@ -104,7 +106,7 @@ def plan_audio(indexes, split_config, index):
     ]
     return {
         "version": 4, "random_rule_version": RANDOM_RULE_VERSION,
-        "split": split, "index": int(index), "sample_id": f"{index + 1:06d}",
+        "split": split, "index": int(index), "sample_id": sample_number(index + 1, split_config["num_samples"]),
         "sample_rate": int(split_config["sample_rate"]), "frames": frames,
         "num_speakers": int(speaker_count), "speaker_ids": selected, "target_index": 0,
         "speaker_audio": speech,

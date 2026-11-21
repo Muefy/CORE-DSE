@@ -12,7 +12,7 @@ import psutil
 import torch
 from threadpoolctl import threadpool_limits
 
-from utils.evaluation.evaluation_engine import evaluate_sample, metric_suite_options, write_evaluation
+from utils.evaluation.evaluation_engine import evaluate_mixture_sample, evaluate_sample, metric_suite_options, write_evaluation
 from utils.evaluation.metric_suite import MetricSuite
 from utils.inference.inference_config import read_json
 from utils.inference.inference_data import annotation_identity
@@ -47,13 +47,16 @@ def _run_worker(directory):
                 with (directory / f"count_{sequence}").open("ab", buffering=0) as counter:
                     for sample, predictions in job["items"]:
                         try:
-                            mapping, metrics = evaluate_sample(job["task"], job["dataset"], sample, predictions, suite)
+                            if predictions is None:
+                                result = evaluate_mixture_sample(job["dataset"], sample, suite)
+                            else:
+                                mapping, metrics = evaluate_sample(job["task"], job["dataset"], sample, predictions, suite)
+                                result = {"mapping": mapping, "metrics": metrics}
                         except Exception as error:
                             raise RuntimeError(
                                 f"{job['dataset']['name']}/{job['output_name']} sample_id={sample['sample_id']}：{error}"
                             ) from error
-                        records.append({"sample_id": sample["sample_id"], "target_count": sample["target_count"],
-                                        "mapping": mapping, "metrics": metrics})
+                        records.append({"sample_id": sample["sample_id"], "target_count": sample["target_count"], **result})
                         counter.write(b"\x01")
                 write_json(directory / f"result_{sequence}.json", records)
                 sequence += 1
@@ -121,6 +124,18 @@ class EvaluationWorkers:
 
     def evaluate(self, dataset_dir, output_name, task, dataset, samples, indexed, on_progress, on_saving=None):
         """分发一个输出分支，按输入顺序合并完整结果后统一发布。"""
+        ordered = self._collect(output_name, task, dataset, samples, indexed, on_progress, on_saving)
+        mapping = [row for record in ordered for row in record["mapping"]]
+        metrics = [row for record in ordered for row in record["metrics"]]
+        write_evaluation(dataset_dir, output_name, mapping, metrics)
+        return annotation_identity(samples)
+
+    def evaluate_mixtures(self, dataset, samples, on_progress):
+        """每条混合只分发一次，返回逐参考和共享评分。"""
+        return self._collect("mixture", "doa_separation", dataset, samples, None, on_progress)
+
+    def _collect(self, output_name, task, dataset, samples, indexed, on_progress, on_saving=None):
+        """分发工作并按输入顺序回收全部评分。"""
         sequence = self.sequence
         self.sequence += 1
         shards = []
@@ -130,7 +145,8 @@ class EvaluationWorkers:
             counter.touch()
             result = folder / f"result_{sequence}.json"
             shards.append((positions, counter, result))
-            items = [(samples[index], indexed[samples[index]["sample_id"]]) for index in positions]
+            items = [(samples[index], None if indexed is None else indexed[samples[index]["sample_id"]])
+                     for index in positions]
             write_json(folder / f"job_{sequence}.json",
                        {"task": task, "dataset": dataset, "output_name": output_name, "items": items})
 
@@ -157,10 +173,7 @@ class EvaluationWorkers:
                 sample["target_count"] = count
                 ordered[index] = record
 
-        mapping = [row for record in ordered for row in record["mapping"]]
-        metrics = [row for record in ordered for row in record["metrics"]]
-        write_evaluation(dataset_dir, output_name, mapping, metrics)
-        return annotation_identity(samples)
+        return ordered
 
     def release_branch(self):
         """删除已发布分支的临时任务、计数和结果。"""

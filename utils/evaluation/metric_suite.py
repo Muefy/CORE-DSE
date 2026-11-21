@@ -216,23 +216,41 @@ class MetricSuite:
             self._pesq_eligibility[key] = status
         return self._pesq_eligibility[key]
 
-    def _speaker_text_records(self, target, waveform, sample_rate, reference):
+    @staticmethod
+    def _shared_result(cache, name, calculate):
+        """缓存一次混合的模型输出或失败，供该混合的所有目标复用。"""
+        if name not in cache:
+            try:
+                cache[name] = (calculate(), None)
+            except Exception as error:
+                cache[name] = (None, error)
+        value, error = cache[name]
+        if error is not None:
+            raise error
+        return value
+
+    def _speaker_text_records(self, target, waveform, sample_rate, reference, shared=None):
         """评估已配对说话人的身份相似度和转写错误率。"""
         records = []
         if self.metrics["speaker"]["spksim"]:
             enrollment = reference.get("enrollment")
             if enrollment:
                 try:
-                    value = self.speech_metrics["spksim"](waveform, sample_rate, enrollment)
+                    spksim = self.speech_metrics["spksim"]
+                    if shared is None:
+                        value = spksim(waveform, sample_rate, enrollment)
+                    else:
+                        embedding = self._shared_result(shared, "spksim", lambda: spksim.encode(waveform, sample_rate))
+                        value = spksim.compare(embedding, enrollment)
                     records.append(self._record(target, "SpkSim", value))
                 except Exception as error:
                     records.append(self._record(target, "SpkSim", status="failed", reason=f"{type(error).__name__}: {error}"))
             else:
                 records.append(self._record(target, "SpkSim", status="not_applicable", reason="缺少已配对说话人的注册语音"))
-        records.extend(self._text_records(target, waveform, sample_rate, reference))
+        records.extend(self._text_records(target, waveform, sample_rate, reference, shared))
         return records
 
-    def _text_records(self, target, waveform, sample_rate, reference):
+    def _text_records(self, target, waveform, sample_rate, reference, shared=None):
         """一次解码供 WER 和 CER 共用，并保留一份原始文本。"""
         metrics = [name for name in ("wer", "cer") if self.metrics["text"][name]]
         if not metrics:
@@ -243,7 +261,10 @@ class MetricSuite:
                     for name in metrics]
         asr = self.speech_metrics["asr"]
         try:
-            hypothesis = asr.transcribe(waveform, sample_rate)
+            if shared is None:
+                hypothesis = asr.transcribe(waveform, sample_rate)
+            else:
+                hypothesis = self._shared_result(shared, "asr", lambda: asr.transcribe(waveform, sample_rate))
         except Exception as error:
             return [self._record(target, name.upper(), status="failed", reason=f"{type(error).__name__}: {error}")
                     for name in metrics]
@@ -264,6 +285,87 @@ class MetricSuite:
                 records.append(self._record(target, name.upper(), status="failed", reason=f"{type(error).__name__}: {error}"))
         return records
 
+    def _paired_records(self, target, estimate, expected, mixture, sample_rate):
+        """计算一个固定目标的波形参考指标，并保持 PESQ 资格与异常口径。"""
+        records, enhanced_scores = [], {}
+        low_energy = expected is not None and torch.sum((expected - expected.mean()) ** 2).item() <= 1e-8
+        for group in ("signal", "perceptual"):
+            for name, enabled in self.metrics[group].items():
+                if not enabled:
+                    continue
+                label = SIGNAL_NAMES.get(name, name.upper())
+                if name == "pesq":
+                    label = "NB-PESQ" if sample_rate == 8000 else "WB-PESQ"
+                if expected is None:
+                    records.append(self._record(target, label, status="not_applicable", reason="缺少参考目标"))
+                    continue
+                if name == "pesq":
+                    eligible, reason = self._reference_pesq_status(expected, sample_rate)
+                    if not eligible:
+                        records.append(self._record(target, label, status="not_applicable", reason=reason))
+                        continue
+                if low_energy:
+                    records.append(self._record(target, label, status="failed", reason="有效参考为静音或去均值后能量过低"))
+                    continue
+                try:
+                    with torch.inference_mode():
+                        value = self._paired(name, estimate, expected, mixture, sample_rate,
+                                             enhanced_scores=enhanced_scores)
+                    record = self._record(target, label, value)
+                    if self.metrics["signal"].get(f"{name}i") and record["status"] == "ok":
+                        enhanced_scores[name] = value
+                    records.append(record)
+                except Exception as error:
+                    records.append(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}"))
+        return records
+
+    def _non_intrusive_records(self, target, waveform, estimate, sample_rate):
+        """评分一条待测语音的各项无波形参考指标。"""
+        records = []
+        for name, enabled in self.metrics["non_intrusive"].items():
+            if not enabled:
+                continue
+            if name == "dnsmos":
+                labels = [f"DNSMOS_{key}" for key in DNSMOS_NAMES]
+            elif name == "nisqa":
+                labels = [f"NISQA_{key}" for key in NISQA_NAMES]
+            else:
+                labels = [name.upper()]
+            try:
+                with torch.inference_mode():
+                    if name == "dnsmos":
+                        result = self.dnsmos(waveform, sample_rate)
+                        values = [result[key] for key in DNSMOS_NAMES]
+                    elif name == "nisqa":
+                        values = self.nisqa(waveform, sample_rate)
+                    elif name == "utmos":
+                        values = [self.speech_metrics["utmos"](waveform, sample_rate)]
+                    else:
+                        values = [self.functions["srmr"](estimate, sample_rate, **SRMR_PARAMETERS)]
+                records.extend(self._record(target, label, value) for label, value in zip(labels, values))
+            except Exception as error:
+                records.extend(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}") for label in labels)
+        return records
+
+    def evaluate_mixture(self, mixture, targets_by_type, sample_rate, speaker_references):
+        """对 Mic 0 按各类型参考评分，共用单次场景指标、声纹和转录。"""
+        waveform = np.ascontiguousarray(mixture, dtype=np.float32)
+        if waveform.ndim != 1 or not waveform.size or not np.isfinite(waveform).all():
+            raise ValueError("混合参考麦必须为非空、有限的一维波形")
+        estimate = torch.from_numpy(waveform).to(self.device)
+        paired = {}
+        for kind, targets in targets_by_type.items():
+            targets = _array(targets, f"{kind} 参考")
+            if targets.shape != (len(speaker_references), waveform.size):
+                raise ValueError(f"{kind} 的参考数量或长度与混合标注不一致")
+            expected = torch.from_numpy(targets).to(self.device)
+            paired[kind] = [record for target, reference in enumerate(expected)
+                            for record in self._paired_records(target, estimate, reference, estimate, sample_rate)]
+        shared = {}
+        speaker = [record for target, reference in enumerate(speaker_references)
+                   for record in self._speaker_text_records(target, waveform, sample_rate, reference, shared)]
+        return paired, self._non_intrusive_records(0, waveform, estimate, sample_rate), speaker
+
     def evaluate(self, prediction, targets, mixture, sample_rate, task, mixture_channel=0, *, speaker_references=None):
         """评估已配对的完整有效波形，返回逐目标指标及其成功、失败或不适用原因。"""
         prediction, mixture = _array(prediction, "prediction[S,T]"), _array(mixture, "mixture[C,T]")
@@ -281,62 +383,12 @@ class MetricSuite:
         mixture_channel_waveform = torch.from_numpy(mixture[mixture_channel]).to(self.device)
         records = []
         for target in range(prediction.shape[0]):
-            enhanced_scores = {}
-            reference_error = None
-            if expected is not None and torch.sum((expected[target] - expected[target].mean()) ** 2).item() <= 1e-8:
-                reference_error = "有效参考为静音或去均值后能量过低"
-            for group in ("signal", "perceptual"):
-                for name, enabled in self.metrics[group].items():
-                    if not enabled:
-                        continue
-                    label = SIGNAL_NAMES.get(name, name.upper())
-                    if name == "pesq":
-                        label = "NB-PESQ" if sample_rate == 8000 else "WB-PESQ"
-                    if expected is None:
-                        records.append(self._record(target, label, status="not_applicable", reason="缺少参考目标"))
-                    elif name == "pesq" and not self._reference_pesq_status(expected[target], sample_rate)[0]:
-                        records.append(self._record(target, label, status="not_applicable",
-                                                    reason=self._reference_pesq_status(expected[target], sample_rate)[1]))
-                    elif reference_error:
-                        records.append(self._record(target, label, status="failed", reason=reference_error))
-                    else:
-                        try:
-                            with torch.inference_mode():
-                                value = self._paired(
-                                    name, estimate[target], expected[target], mixture_channel_waveform, sample_rate,
-                                    enhanced_scores=enhanced_scores,
-                                )
-                            record = self._record(target, label, value)
-                            if self.metrics["signal"].get(f"{name}i") and record["status"] == "ok":
-                                enhanced_scores[name] = value
-                            records.append(record)
-                        except Exception as error:
-                            records.append(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}"))
+            reference_waveform = None if expected is None else expected[target]
+            records.extend(self._paired_records(target, estimate[target], reference_waveform,
+                                               mixture_channel_waveform, sample_rate))
             reference = speaker_references[target] if speaker_references else {}
             records.extend(self._speaker_text_records(target, prediction[target], sample_rate, reference))
-            for name, enabled in self.metrics["non_intrusive"].items():
-                if not enabled:
-                    continue
-                if name == "dnsmos":
-                    labels = [f"DNSMOS_{key}" for key in DNSMOS_NAMES]
-                elif name == "nisqa":
-                    labels = [f"NISQA_{key}" for key in NISQA_NAMES]
-                else:
-                    labels = [name.upper()]
-                try:
-                    with torch.inference_mode():
-                        if name == "dnsmos":
-                            result = self.dnsmos(prediction[target], sample_rate)
-                            values = [result[key] for key in DNSMOS_NAMES]
-                        elif name == "nisqa":
-                            values = self.nisqa(prediction[target], sample_rate)
-                        elif name == "utmos":
-                            values = [self.speech_metrics["utmos"](prediction[target], sample_rate)]
-                        else:
-                            values = [self.functions["srmr"](estimate[target], sample_rate, **SRMR_PARAMETERS)]
-                    records.extend(self._record(target, label, value) for label, value in zip(labels, values))
-                except Exception as error:
-                    records.extend(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}") for label in labels)
+            records.extend(self._non_intrusive_records(target, prediction[target], estimate[target], sample_rate))
         bss_names = [name.upper() for name, enabled in self.metrics["separation"].items() if enabled]
         if bss_names:
             reason = "" if expected is not None and prediction.shape[0] > 1 and task in {"separation", "doa_separation"} else "SIR/SAR 仅用于具备完整参考和全部输出的多源分离"

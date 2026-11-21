@@ -7,7 +7,7 @@ wav_subtype: PCM_16  # 默认 16 位整型 PCM，也可选 PCM_24、PCM_32、FLO
 peak_limit: 0.9  # 对所有角度的混合与参考施加同一个防削波增益
 seed: 10
 sound_speed: 343.0
-reference_type: null  # null 时 room 使用 early_reb，plane_wave 使用 dry
+reference_type: null  # null 时 room 使用 early_reb，plane_wave 使用 direct
 
 array:
   array_id: A  # 可选 A、B、C、D、E 或 custom
