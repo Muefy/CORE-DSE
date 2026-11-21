@@ -47,7 +47,7 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 
 音频按划分总数补齐样本编号。例如 1,000 条测试样本使用 `0001` 至 `1000`。混合放在 `test/mixture/0001_mix.wav`，参考放在 `test/reference/direct/speaker_00/0001_ref_01.wav` 等位置。注册语音和对应清单位于同一划分，合成参数、场景明细和复现入口分别保存在根目录的 `generation_info.json`、`synthesis_metadata.jsonl` 和 `codes/`。
 
-含 `test` 的合成完成后自动评估 Mic 0 混合。各参考的波形指标、共享指标和运行记录写入 `test/evaluation/`，摘要写入 `test/summary.txt` 和 `test/overall.txt`。评估最多使用四张可见 GPU，以 `evaluation.min_free_vram_gib` 筛选剩余显存。缺少符合条件的设备时记录待运行状态，可用 [evaluate_test_mixture.py](scripts/inference/evaluate_test_mixture.py) 补跑。
+含 `test` 的合成完成后自动评估 Mic 0 混合。各参考的波形指标、共享指标和运行记录写入 `test/metrics/`，摘要写入 `test/summary.txt` 和 `test/overall.txt`。评估最多使用四张可见 GPU，以 `evaluation.min_free_vram_gib` 筛选剩余显存。缺少符合条件的设备时记录待运行状态，可用 [evaluate_test_mixture.py](scripts/inference/evaluate_test_mixture.py) 补跑。
 
 素材选择会检查实际读取窗口。噪声窗口静音时由 `annotation.noise_max_retries` 限制重选次数；混合语音在同一说话人内用 `speech_max_retries` 重选完整词窗口；注册窗口用 `enrollment_max_retries` 检查真实内容及所选 WAV 编码后的能量，仍保持注册录音与混合录音互斥。`runtime.sample_max_retries` 只处理既定场景的 RIR 渲染，`diffuse_max_retries` 独立处理扩散噪声渲染；`output_max_retries` 处理目标量化静音或末词到达越界，只重选对应说话人的片段。重试耗尽会明确失败，文件身份变化、解码错误、配置错误及写盘错误不会作为静音候选跳过。
 

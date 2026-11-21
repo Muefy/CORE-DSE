@@ -556,14 +556,14 @@ def _evaluate_completed_test(root, config, information):
             resource_root=config["mixture_eval_resource_root"],
         )
     except Exception as error:
-        directory = root / "test" / "evaluation"
+        directory = root / "test" / "metrics"
         directory.mkdir(exist_ok=True)
         state_path = directory / "run.json"
         result = {"status": "failed", "error": f"{type(error).__name__}: {error}"}
         if not state_path.is_file():
             atomic_json(state_path, result)
     if result["status"] == "failed":
-        print(f"[test] 混合评估失败：{result.get('error')}，记录见 {root / 'test' / 'evaluation' / 'run.json'}",
+        print(f"[test] 混合评估失败：{result.get('error')}，记录见 {root / 'test' / 'metrics' / 'run.json'}",
               flush=True)
 
 

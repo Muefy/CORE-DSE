@@ -1,4 +1,4 @@
-"""评估合成测试集的原始混合，按参考类型及共享指标发布结果。"""
+"""评估合成测试集的原始混合，将逐参考及共享结果发布至 metrics。"""
 
 import csv
 import json
@@ -103,7 +103,7 @@ def _write_reports(stage, dataset, kinds, samples, records):
         return [{"output_name": name, "scope": scope, **row}
                 for row in summarize_metrics(dataset["name"], source, entries)]
 
-    evaluation = stage / "evaluation"
+    evaluation = stage / "metrics"
     tables = []
     for kind in kinds:
         folder = evaluation / kind
@@ -163,7 +163,7 @@ def evaluate_test_mixture(dataset_root, *, sample_rate, num_channels, resource_r
     csv_path = test_root / "test.csv"
     if not csv_path.is_file() or not (test_root / "annotations.jsonl").is_file():
         raise FileNotFoundError(f"测试集尚未发布 CSV 或标注：{test_root}")
-    evaluation = test_root / "evaluation"
+    evaluation = test_root / "metrics"
     evaluation.mkdir(exist_ok=True)
     # 锁独立于 run.json，进程异常退出时由操作系统释放，后续可重试。
     with FileLock(str(evaluation / ".lock"), timeout=0):
