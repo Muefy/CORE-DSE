@@ -1,5 +1,5 @@
 exp_info: |  # 可自由填写多行实验说明
-  数据集：Hard_3D_ArrayA；模型：JNF_CORE_v1_probe。
+  数据集：Hard_3D_ArrayA；模型：SpatialNet_CORE_layerwise_probe。
 
 workflow_kind: spatial_probe  # 两阶段训练流程类型
 
@@ -11,6 +11,7 @@ network_config:
   stft_shift: 256  # STFT帧移采样点数
   sample_rate: 16000  # 模型实际音频采样率Hz
   n_channels: 6  # 输入麦克风通道数
+  use_input_normalization: true  # 按参考麦时频幅度归一化，重建时恢复幅度尺度
 
   # 粗提取器（CE）分支
   use_spectral_branch: true  # 启用频谱CE分支
@@ -39,11 +40,22 @@ network_config:
   frequency_kernel_size: 3  # 频率卷积核大小
   conv_groups: 16  # 卷积分组数量
   projection_groups: 2  # LGM 输入和输出投影分组数
+  use_channel_shuffle: false  # 是否在 LGM 分组投影前重排通道
   dropout: 0.0  # 模型Dropout概率
 
   # 精细增强器（FE）
   fe_projection_dim: null  # 主干输入投影通道数，null保持原维度
   spatialnet_num_layers: 6  # 当前 Probe 工作流固定为六层
+  spatialnet_dim_hidden: 128  # 主干隐藏特征维度
+  spatialnet_dim_ffn: 256  # 主干时间前馈网络的中间维度
+  spatialnet_dim_squeeze: 4  # 主干全频线性模块的压缩通道数
+  spatialnet_num_heads: 4  # 主干自注意力头数，独立于条件融合的 num_heads
+  spatialnet_encoder_kernel_size: 5  # 主干输入时间卷积编码器的核大小
+  spatialnet_kernel_size: [5, 3]  # 主干频率卷积和时间卷积的核大小
+  spatialnet_conv_groups: [8, 8]  # 主干频率卷积和时间卷积的分组数
+  spatialnet_full_share: 0  # 编号大于该值的层共享前层全频线性参数，层编号从 0 开始
+  spatialnet_padding: zeros  # 主干频率卷积的边界填充模式
+  spatialnet_dropout: [0.0, 0.0, 0.0]  # 主干自注意力、时间前馈和全频模块的丢弃概率
 
 data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA  # 三维阵列 A 数据集根目录
 exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC  # 实验结果根目录，使用服务器硬盘绝对路径
