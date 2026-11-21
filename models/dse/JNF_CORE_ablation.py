@@ -1,5 +1,6 @@
 """CoRE-DSE JNF 消融模型，支持方向融合、FT-JNF 配置及 LGM 的卷积、分组投影与通道重排。
 频谱输入支持 multi_ri、ref_ri 和 ref_mag，分别对应多麦实虚部、参考麦实虚部和参考麦幅度。
+条件融合支持 tf_gca、film、concat、multiply（逐通道相乘）及 scale（全局标量缩放与偏移）。
 """
 
 import copy
@@ -11,13 +12,13 @@ from torch import nn
 
 SPECTRAL_INPUT_TYPES = ("multi_ri", "ref_ri", "ref_mag")
 CONDITION_ENCODING_TYPES = ("one_hot", "complex_exp", "fourier", "spherical_harmonic")
+CONDITION_FUSION_TYPES = ("tf_gca", "film", "concat", "multiply", "scale")
 TF_GCA_MODES = (
     "standard_folded",
     "standard_explicit",
     "swapped_explicit",
     "swapped_folded",
 )
-CONDITION_FUSION_TYPES = ("tf_gca", "film", "concat")
 LGM_CONV_MODES = (
     "SwiGLU",
     "T-GConv",
@@ -404,6 +405,110 @@ class FiLM(nn.Module):
     def extra_repr(self) -> str:
         """返回 FiLM 的主要维度配置。"""
         return f"hidden_dim={self.hidden_dim}, " f"condition_dim={self.condition_dim}"
+
+
+class Multiply(nn.Module):
+    """根据方向条件对 [B, C, F, T] 主特征进行逐通道乘法调制。
+
+    参数:
+        hidden_dim: 主特征通道数 C。
+        condition_dim: 输入 [B, condition_dim] 方向条件的维度。
+        dropout: 调制输出的丢弃概率。
+
+    说明:
+        条件经 LayerNorm 和线性投影生成 C 个系数，沿 F、T 广播。
+        投影采用零初始化，系数为 1 加投影输出，不包含偏移项。
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        condition_dim: int,
+        dropout: float = 0.0,
+    ):
+        """初始化方向条件的逐通道乘法投影。"""
+        super().__init__()
+        if hidden_dim <= 0 or condition_dim <= 0:
+            raise ValueError("hidden_dim 和 condition_dim 必须为正数")
+        if not 0.0 <= dropout <= 1.0:
+            raise ValueError(f"dropout 必须位于 [0, 1]，当前为 {dropout}")
+
+        self.hidden_dim = hidden_dim
+        self.condition_dim = condition_dim
+        self.condition_norm = nn.LayerNorm(condition_dim)
+        self.scale_projection = nn.Linear(condition_dim, hidden_dim)
+        self.dropout = nn.Dropout(dropout)
+
+        # 恒等初始化与 FiLM 保持一致，稳定初始主特征尺度。
+        nn.init.zeros_(self.scale_projection.weight)
+        nn.init.zeros_(self.scale_projection.bias)
+
+    def forward(
+        self,
+        main_feature: torch.Tensor,
+        condition_feature: torch.Tensor,
+    ) -> torch.Tensor:
+        """生成 [B, C] 乘法系数，并在全部时频点共享。"""
+        condition = self.condition_norm(condition_feature)
+        scale = 1.0 + self.scale_projection(condition)
+        return self.dropout(scale[:, :, None, None] * main_feature)
+
+    def extra_repr(self) -> str:
+        """返回逐通道乘法调制的维度配置。"""
+        return f"hidden_dim={self.hidden_dim}, condition_dim={self.condition_dim}"
+
+
+class Scale(nn.Module):
+    """根据方向条件对 [B, C, F, T] 主特征进行全局标量仿射调制。
+
+    参数:
+        hidden_dim: 主特征通道数 C。
+        condition_dim: 输入 [B, condition_dim] 方向条件的维度。
+        dropout: 调制输出的丢弃概率。
+
+    说明:
+        条件经 LayerNorm 和共享线性投影生成两个标量，分别控制缩放与偏移，
+        同一样本的全部通道和时频点共享；零初始化投影使初始变换为恒等映射。
+    """
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        condition_dim: int,
+        dropout: float = 0.0,
+    ):
+        """初始化每个样本共享的方向缩放与偏移投影。"""
+        super().__init__()
+        if hidden_dim <= 0 or condition_dim <= 0:
+            raise ValueError("hidden_dim 和 condition_dim 必须为正数")
+        if not 0.0 <= dropout <= 1.0:
+            raise ValueError(f"dropout 必须位于 [0, 1]，当前为 {dropout}")
+
+        self.hidden_dim = hidden_dim
+        self.condition_dim = condition_dim
+        self.condition_norm = nn.LayerNorm(condition_dim)
+        self.affine_projection = nn.Linear(condition_dim, 2)
+        self.dropout = nn.Dropout(dropout)
+
+        # 两个投影输出依次为缩放增量和偏移量。
+        nn.init.zeros_(self.affine_projection.weight)
+        nn.init.zeros_(self.affine_projection.bias)
+
+    def forward(
+        self,
+        main_feature: torch.Tensor,
+        condition_feature: torch.Tensor,
+    ) -> torch.Tensor:
+        """将每样本两个标量广播到 C、F、T 维后执行仿射调制。"""
+        condition = self.condition_norm(condition_feature)
+        affine = self.affine_projection(condition)
+        scale = 1.0 + affine[:, 0, None, None, None]
+        shift = affine[:, 1, None, None, None]
+        return self.dropout(scale * main_feature + shift)
+
+    def extra_repr(self) -> str:
+        """返回全局标量调制的维度配置。"""
+        return f"hidden_dim={self.hidden_dim}, condition_dim={self.condition_dim}"
 
 
 class TFGCA(nn.Module):
@@ -1037,7 +1142,7 @@ class ConditionFusionBlock(nn.Module):
     参数:
         hidden_dim: 主特征通道数，对应输入 [B, C, F, T] 中的 C。
         condition_dim: ConditionEncoder 输出或其他已编码 DOA 的特征维度。
-        condition_fusion_type: 条件融合类型，可选 tf_gca、film 或 concat。
+        condition_fusion_type: 条件融合类型，可选 tf_gca、film、concat、multiply 或 scale。
         tf_gca_mode: TF-GCA 的 Q/K/V 计算模式。
         num_heads: TF-GCA 的注意力头数。
         use_lgm: 是否在条件融合后启用 LGM。
@@ -1107,6 +1212,24 @@ class ConditionFusionBlock(nn.Module):
             if condition_fusion_type == "film"
             else None
         )
+        self.multiply = (
+            Multiply(
+                hidden_dim=hidden_dim,
+                condition_dim=condition_dim,
+                dropout=dropout,
+            )
+            if condition_fusion_type == "multiply"
+            else None
+        )
+        self.scale = (
+            Scale(
+                hidden_dim=hidden_dim,
+                condition_dim=condition_dim,
+                dropout=dropout,
+            )
+            if condition_fusion_type == "scale"
+            else None
+        )
         self.concat_projection = (
             nn.Conv2d(
                 hidden_dim + condition_dim,
@@ -1172,6 +1295,10 @@ class ConditionFusionBlock(nn.Module):
             x = self.tf_gca(main_feature, condition_feature)
         elif self.film is not None:
             x = self.film(main_feature, condition_feature)
+        elif self.multiply is not None:
+            x = self.multiply(main_feature, condition_feature)
+        elif self.scale is not None:
+            x = self.scale(main_feature, condition_feature)
         else:
             x = self._concat_condition(main_feature, condition_feature)
             x = self.concat_projection(x)
@@ -1451,7 +1578,7 @@ class CORE(nn.Module):
             spherical_order: 球谐编码阶数。
             one_hot_num_classes: one-hot 编码的方向类别数。
             fourier_order: Fourier 编码的最高展开阶数。
-            condition_fusion_type: 条件融合方式，可选 tf_gca、film 或 concat。
+            condition_fusion_type: 条件融合方式，可选 tf_gca、film、concat、multiply 或 scale。
             tf_gca_mode: TF-GCA 计算模式，可选 standard_folded、standard_explicit、
                 swapped_folded 或 swapped_explicit。
             num_heads: TF-GCA 的注意力头数。
@@ -1929,7 +2056,7 @@ class COREComplexityProfiler:
     统计边界:
         CE 包含已启用的分支输入投影、CoarseExtractorBranch 和可选主干输入投影，
         不包含 STFT、IPD、ConditionEncoder、CRM 恢复或 ISTFT；Total 为
-        CE 与 FE 之和。TF-GCA 与 FiLM 的条件投影和逐点运算
+        CE 与 FE 之和。TF-GCA、FiLM、Multiply 与 Scale 的条件投影和逐点运算
         按所选类型由自定义 ptflops Hook 统一统计。
     """
 
@@ -2027,6 +2154,32 @@ class COREComplexityProfiler:
         modulation_macs = 2 * n_batch * module.hidden_dim * n_freq * n_times
         module.__flops__ += int(projection_macs + modulation_macs)
 
+    @staticmethod
+    def _multiply_macs_hook(
+        module: nn.Module,
+        inputs: tuple[torch.Tensor, ...],
+        output: torch.Tensor,
+    ) -> None:
+        """统计条件单投影与逐通道乘法调制的 MACs。"""
+        del output
+        n_batch, _, n_freq, n_times = inputs[0].shape
+        projection_macs = n_batch * module.condition_dim * module.hidden_dim
+        modulation_macs = n_batch * module.hidden_dim * n_freq * n_times
+        module.__flops__ += int(projection_macs + modulation_macs)
+
+    @staticmethod
+    def _scale_macs_hook(
+        module: nn.Module,
+        inputs: tuple[torch.Tensor, ...],
+        output: torch.Tensor,
+    ) -> None:
+        """统计两个全局标量投影及其广播缩放、偏移的 MACs。"""
+        del output
+        n_batch, _, n_freq, n_times = inputs[0].shape
+        projection_macs = 2 * n_batch * module.condition_dim
+        modulation_macs = 2 * n_batch * module.hidden_dim * n_freq * n_times
+        module.__flops__ += int(projection_macs + modulation_macs)
+
     def _profile_module(
         self,
         module: nn.Module,
@@ -2054,13 +2207,15 @@ class COREComplexityProfiler:
         return int(macs * self.batch_size), int(params)
 
     def _profile_condition_fusion(self, module: nn.Module) -> tuple[int, int]:
-        """通过单输入适配器统计一个 TF-GCA 或 FiLM。"""
+        """通过单输入适配器统计条件融合层。"""
         wrapper = self._ConditionFusionProfileWrapper(module)
-        hook = (
-            self._tf_gca_macs_hook
-            if isinstance(module, TFGCA)
-            else self._film_macs_hook
-        )
+        hooks = {
+            TFGCA: self._tf_gca_macs_hook,
+            FiLM: self._film_macs_hook,
+            Multiply: self._multiply_macs_hook,
+            Scale: self._scale_macs_hook,
+        }
+        hook = hooks[type(module)]
         return self._profile_module(
             wrapper,
             (module.hidden_dim, self.n_freq, self.n_times),
@@ -2091,6 +2246,10 @@ class COREComplexityProfiler:
         tf_gca_params = 0
         film_macs = 0
         film_params = 0
+        multiply_macs = 0
+        multiply_params = 0
+        scale_macs = 0
+        scale_params = 0
         concat_projection_macs = 0
         concat_projection_params = 0
         lgm_macs = 0
@@ -2111,6 +2270,14 @@ class COREComplexityProfiler:
                     macs, params = self._profile_condition_fusion(block.film)
                     film_macs += macs
                     film_params += params
+                elif block.multiply is not None:
+                    macs, params = self._profile_condition_fusion(block.multiply)
+                    multiply_macs += macs
+                    multiply_params += params
+                elif block.scale is not None:
+                    macs, params = self._profile_condition_fusion(block.scale)
+                    scale_macs += macs
+                    scale_params += params
 
                 concat_projection = block.concat_projection
                 if concat_projection is not None:
@@ -2147,6 +2314,8 @@ class COREComplexityProfiler:
             input_projection_macs
             + tf_gca_macs
             + film_macs
+            + multiply_macs
+            + scale_macs
             + concat_projection_macs
             + lgm_macs
             + fe_projection_macs
@@ -2155,6 +2324,8 @@ class COREComplexityProfiler:
             input_projection_params
             + tf_gca_params
             + film_params
+            + multiply_params
+            + scale_params
             + concat_projection_params
             + lgm_params
             + fe_projection_params
@@ -2175,6 +2346,8 @@ class COREComplexityProfiler:
             "input_projection_macs": input_projection_macs,
             "tf_gca_macs": tf_gca_macs,
             "film_macs": film_macs,
+            "multiply_macs": multiply_macs,
+            "scale_macs": scale_macs,
             "concat_projection_macs": concat_projection_macs,
             "lgm_macs": lgm_macs,
             "fe_projection_macs": fe_projection_macs,
@@ -2184,6 +2357,8 @@ class COREComplexityProfiler:
             "input_projection_params": input_projection_params,
             "tf_gca_params": tf_gca_params,
             "film_params": film_params,
+            "multiply_params": multiply_params,
+            "scale_params": scale_params,
             "concat_projection_params": concat_projection_params,
             "lgm_params": lgm_params,
             "fe_projection_params": fe_projection_params,
@@ -2198,6 +2373,12 @@ class COREComplexityProfiler:
             ),
             "film_macs_ratio": (
                 film_macs / ce_macs if ce_macs > 0 else 0.0
+            ),
+            "multiply_macs_ratio": (
+                multiply_macs / ce_macs if ce_macs > 0 else 0.0
+            ),
+            "scale_macs_ratio": (
+                scale_macs / ce_macs if ce_macs > 0 else 0.0
             ),
             "concat_projection_macs_ratio": (
                 concat_projection_macs / ce_macs if ce_macs > 0 else 0.0
@@ -2219,6 +2400,12 @@ class COREComplexityProfiler:
             "film_params_ratio": (
                 film_params / ce_params if ce_params > 0 else 0.0
             ),
+            "multiply_params_ratio": (
+                multiply_params / ce_params if ce_params > 0 else 0.0
+            ),
+            "scale_params_ratio": (
+                scale_params / ce_params if ce_params > 0 else 0.0
+            ),
             "concat_projection_params_ratio": (
                 concat_projection_params / ce_params if ce_params > 0 else 0.0
             ),
@@ -2237,14 +2424,24 @@ class COREComplexityProfiler:
     def print_report(self) -> dict[str, float | int]:
         """打印各模块的复杂度表并返回原始统计。"""
         stats = self.profile()
+        fusion_rows = {
+            "tf_gca": ("TF-GCA", "tf_gca"),
+            "film": ("FiLM", "film"),
+            "concat": ("Concat Projection", "concat_projection"),
+            "multiply": ("Multiply", "multiply"),
+            "scale": ("Scale", "scale"),
+        }
+        fusion_row = fusion_rows[self.model.condition_fusion_type]
+        # 仅展示实际实例化的条件融合模块；旁路 CE 时不显示融合行。
+        active_fusion_rows = (
+            (fusion_row,) if stats[f"{fusion_row[1]}_params"] > 0 else ()
+        )
         _ComplexityReport.print_breakdown(
             "CE Breakdown",
             stats,
             (
                 ("Input Projection", "input_projection"),
-                ("TF-GCA", "tf_gca"),
-                ("FiLM", "film"),
-                ("Concat Projection", "concat_projection"),
+                *active_fusion_rows,
                 ("LGM", "lgm"),
                 ("FE Input Projection", "fe_projection"),
                 ("CE", "ce"),
