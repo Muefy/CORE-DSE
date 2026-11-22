@@ -149,6 +149,12 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 旧实验从 `codes/` 的冻结脚本继续运行。将旧模型用于新实验时，按上表设置等效模型，在新训练配置中填写 `runtime.init_checkpoint` 严格加载权重。相同权重与输入的对照不依赖不同版本的参数初始化顺序。
 
+[SpatialNet_CORE_optimized.py](models/dse/SpatialNet_CORE_optimized.py) 与 [SpatialNet_CORE_layerwise_optimized.py](models/dse/SpatialNet_CORE_layerwise_optimized.py) 分别对应仅在 CE 注入方向条件和逐层注入的标准版。`CORE` 构造参数和权重键与各自原版一致，支持严格加载原权重，参数量和理论乘加次数（MACs）相同。CUDA 模型进入 `eval()` 并关闭梯度后默认联合编译 TF-GCA 与 LGM。通过 `set_inference_optimization()` 可选 `off`（原路径）、`layout`（优化布局，直接执行）和 `compile`（优化布局并联合编译）。训练、CPU 或开启梯度时沿用原路径。切换模式、加载权重或迁移设备与精度会释放模型的编译调用缓存。新输入形状可能触发重新编译，首调用耗时单列，编译失败会报告异常。
+
+逐层版的 `layout/compile` 路径支持 `condition_fusion_type: tf_gca` 与 `tf_gca_mode: standard_folded` 的组合；其他融合配置使用 `off`。测速记录的峰值显存是该进程的已分配显存，包含同时驻留的三个对照实例及其缓存。
+
+[benchmark_spatialnet_core.py](scripts/analysis/benchmark_spatialnet_core.py) 通过顶部 `args` 指定音频、方向、设备与计时次数。默认用同一真实六通道音频裁出 4 秒和 10 秒输入，对比原版、`layout` 和 `compile`。各组合先核对波形与预热，再交替计时 4 轮，每种模式合计 120 次。运行时输出进度，并在结果目录保存原始计时、汇总及核对记录。
+
 ### 空间响应分析
 
 在 [扫描集合成配置](configs/data/cfg_synthesis_spatial_scan.yaml) 中填写目标 WAV、双源模式的干扰 WAV、裁剪区间与输出目录。在 [扫描集合成入口](data/generate_spatial_scan.py) 中运行配置。支持固定房间混响和无混响平面波，双源场景只扫水平干扰方向并包含同向点。生成的 `test/test.csv` 使用项目标准索引，`test/scan.json` 记录阵列几何、扫描变量、参考类型及声学条件。
