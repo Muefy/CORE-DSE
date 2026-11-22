@@ -163,13 +163,16 @@ class MetricSuite:
         self._batch_results.clear()
 
     def performance(self):
-        """返回累计阶段耗时及参与计算的波形数量。"""
+        """返回累计阶段耗时、分模型加载时间及参与计算的波形数量。"""
         result = copy.deepcopy(self._timings)
         asr = self.speech_metrics.get("asr")
-        for model, values in getattr(asr, "statistics", {}).get("models", {}).items():
+        statistics = getattr(asr, "statistics", {})
+        for model in getattr(asr, "models", ()):
+            values = statistics.get("models", {}).get(model, {})
             result[f"ASR_{model}"] = {"seconds": values.get("seconds", 0.0), "groups": values.get("batches", 0),
                 "waveforms": values.get("decoded_audio", 0), "peak_memory_bytes": values.get("peak_memory_bytes", 0),
-                "split_batches": values.get("split_batches", 0), "failed_waveforms": values.get("failed_audio", 0)}
+                "split_batches": values.get("split_batches", 0), "failed_waveforms": values.get("failed_audio", 0),
+                "load_seconds": statistics.get("initialization", {}).get(model, 0.0)}
         return result
 
     def _timed_batch(self, name, calculate, count):

@@ -319,14 +319,15 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
     training_task = task
     if dse_worker_output is not None:
         training_task = yaml.safe_load((experiment / "config.yaml").read_text(encoding="utf-8"))["task"]
-        if task != "doa_separation" or training_task not in DSE_TASKS or dse_worker_output not in {"model", "model_output"}:
-            raise ValueError("逐 DOA 推理需要兼容的 DSE 实验及冻结入口")
+        if (training_task not in DSE_TASKS or task not in {training_task, "doa_separation"}
+                or dse_worker_output not in {"model", "model_output"}):
+            raise ValueError("当前 DSE 协调器需要同任务提取或逐 DOA 分离及兼容的冻结入口")
     config, train, information = load_inference_config(experiment, config_path, training_task, overrides, replacements)
     if dse_worker_output is not None and config["output_names"] != ["model"]:
-        raise ValueError("DSE 模型的逐 DOA 推理要求 output_names: [model]")
+        raise ValueError("兼容 DSE 协调器只支持 output_names: [model]")
     artifacts = resolve_artifacts(experiment, train, config)
     base = artifacts["base"]
-    suffix = "_doa_separation_outputs" if dse_worker_output is not None else "_outputs"
+    suffix = "_doa_separation_outputs" if dse_worker_output is not None and task == "doa_separation" else "_outputs"
     run = experiment / "inference" / (Path(base["file"]).stem + suffix)
     run.mkdir(parents=True, exist_ok=True)
     if config["mode"] != "evaluate" and model_class is None and dse_worker_output is None:
@@ -343,7 +344,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
     definitions = {name: {"task": task, "model_class": information["model_class"], "network_config": train["network_config"],
         "artifacts": branch_artifacts(artifacts, name), "count_conditioned": conditioned,
         "runtime": {key: config["runtime"][key] for key in ("seed", "deterministic")}} for name in config["output_names"]}
-    if dse_worker_output is not None:
+    if dse_worker_output is not None and task == "doa_separation":
         definitions["model"]["training_task"] = training_task
     identities = {dataset["name"]: input_identity(dataset, samples, task, conditioned) for dataset, samples in datasets}
     previous = prepare_evaluation(config, datasets, definitions, identities, run)

@@ -121,6 +121,9 @@ class MultiASR:
                 env=environment, stdout=self._log, stderr=subprocess.STDOUT, close_fds=True,
             )
             self._wait(self.directory / "ready.json", timeout=600)
+            self.statistics["initialization"] = json.loads(
+                (self.directory / "initialization.json").read_text(encoding="utf-8")
+            )
             self._metadata = json.loads((self.directory / "ready.json").read_text(encoding="utf-8"))
             self._metadata.update(normalizer="Whisper EnglishTextNormalizer",
                                   normalizer_sha256=NORMALIZER_SHA256,

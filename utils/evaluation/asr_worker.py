@@ -126,7 +126,7 @@ def _safe_batch(model, audio, indices, results, statistics, device):
 
 
 def run(directory):
-    """加载一次模型并串行服务父评估进程发布的有界任务。"""
+    """记录模型初始化时间，并串行服务父评估进程发布的有界任务。"""
     directory = Path(directory)
     try:
         options = json.loads((directory / "config.json").read_text(encoding="utf-8"))
@@ -139,11 +139,15 @@ def run(directory):
                 raise RuntimeError("ASR CUDA 子进程必须恰好看到指派的一张卡")
             torch.cuda.set_device(device)
         dtype = torch.float16 if device.type == "cuda" else torch.float32
-        models, metadata = {}, {}
+        models, metadata, initialization = {}, {}, {}
         for name in config["models"]:
             asset = options["assets"][name]
+            started = time.perf_counter()
             models[name] = (_Whisper(asset["path"], device, dtype) if name == "whisper"
                             else _Qwen(asset["path"], device, dtype, config["batch_size"]))
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            initialization[name] = time.perf_counter() - started
             metadata[name] = {**{key: asset[key] for key in ("model", "revision", "sha256")},
                               "backend": "transformers", "device": options["device"], "dtype": str(dtype),
                               "attention": "sdpa", "language": "en", "decoding": "greedy",
@@ -151,6 +155,7 @@ def run(directory):
                               "max_new_tokens": "max(512,ceil(min(duration_s,1200)*16))" if name == "qwen" else 448,
                               "long_form": "native chunks" if name == "qwen" else "timestamped above 30s"}
         dependencies = ["torch", "transformers"] + (["qwen-asr"] if "qwen" in models else [])
+        _publish(directory / "initialization.json", initialization)
         _publish(directory / "ready.json", {
             "models": metadata, "model_order": config["models"], "batch_size": config["batch_size"],
             "max_batch_seconds": config["max_batch_seconds"],

@@ -1,4 +1,4 @@
-"""监督逐卡或CPU评估进程，跨样本批量预计算神经指标并按原顺序汇总。"""
+"""监督逐卡或CPU评估进程，逐块发布耗时并按原顺序汇总批量神经指标。"""
 
 import os
 import subprocess
@@ -24,7 +24,7 @@ WORKER_ENV = "CORE_DSE_EVALUATION_WORKER"
 
 
 def _run_worker(directory):
-    """初始化一次指标模型，依次处理主进程发布的分支分片。"""
+    """初始化一次指标模型，逐块处理分片并持续发布性能统计。"""
     suite = None
     try:
         torch.set_num_threads(1)
@@ -37,6 +37,7 @@ def _run_worker(directory):
         suite = MetricSuite(**options, cpu_threads=1)
         with threadpool_limits(limits=1):
             write_json(directory / "ready.json", suite.metadata())
+            write_json(directory / "performance.json", suite.performance())
             sequence = 0
             while not (directory.parent / "stop").is_file():
                 job_path = directory / f"job_{sequence}.json"
@@ -52,6 +53,7 @@ def _run_worker(directory):
                             for record in evaluate_batch(job["task"], job["dataset"], items, suite):
                                 records.append(record)
                                 counter.write(b"\x01")
+                            write_json(directory / "performance.json", suite.performance())
                         except Exception as error:
                             raise RuntimeError(f"{job['dataset']['name']}/{job['output_name']}：{error}") from error
                 write_json(directory / "performance.json", suite.performance())

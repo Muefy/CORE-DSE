@@ -99,6 +99,8 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 推理结果按 `<权重名>_outputs/<测试集名称>/<输出名>_output/` 保存，例如 `Easy_2D_ArrayA/model_output/` 和 `Easy_2D_ArrayA/probe_ce_output/`。`datasets[].name: auto` 从 CSV 所属数据集目录取名，跳过 `test` 等划分目录；也可显式指定唯一名称。配置中的 `output_names` 仍填写 `model`、`probe_ce` 等逻辑名称。
 
+当前 DSE 入口可复用历史实验的冻结模型并使用新版评估。单目标提取沿用 CSV 的 `target_index`，逐 DOA 分离才遍历全部方向。每个评估进程逐块更新 `performance.json`：`ASR_whisper`、`ASR_qwen` 的 `seconds` 为累计解码耗时，`load_seconds` 单独记录模型初始化耗时；多卡汇总为各卡时间之和，与整个任务的实际经过时间不同。
+
 `audio/` 中的音频按完整测试 CSV 的样本顺序从 1 编号，位数由该测试集的样本总数决定。1000 条的单路输出使用 `0001_est_01.wav` 至 `1000_est_01.wav`，提取原场景第 03 位说话人使用 `0001_est_03.wav`。多 GPU 和各输出分支共用相同的样本编号，清单中的原始 `sample_id` 保持不变。
 
 盲分离有参考时，按整段 SI-SDR 最优配对保存音频，`est_01`、`est_02` 等对应 CSV 中的参考说话人顺序，与逐 DOA 分离一致。无参考时按模型输出槽位保存。`outputs.csv` 保留模型的原始 `prediction_index`，文件路径指向实际保存的编号。单独评估可按当前参考重新计算配对，已有文件的编号由保存时的参考顺序决定。

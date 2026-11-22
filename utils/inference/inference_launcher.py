@@ -1,4 +1,4 @@
-"""启动冻结推理并统一显示进度，管理 GPU 映射、评估设备继承和子进程树。"""
+"""启动冻结模型推理，兼容历史 DSE 的新版评估并管理设备、进度和子进程树。"""
 
 import ast
 import hashlib
@@ -363,7 +363,7 @@ def launch_frozen_visualization(experiment_dir, config_path=None, overrides=None
 
 
 def inference_entry_main(entry_path, model_class, expected_task, config_path, overrides=None, replace_sections=None, probe_class=None):
-    """按实验任务启动冻结入口，也可用当前逐 DOA 流程调度 DSE 模型。"""
+    """按实验任务启动冻结入口，或用当前协调器调度历史 DSE 模型及新版评估。"""
     entry = Path(entry_path).resolve()
     frozen = entry.parent.name == "codes" and (entry.parent / "experiment_info.json").is_file()
     job_file = os.environ.get("CORE_DSE_INFERENCE_JOB")
@@ -376,7 +376,7 @@ def inference_entry_main(entry_path, model_class, expected_task, config_path, ov
 
         return execute_frozen_inference(entry, model_class, expected_task, job.get("config_path", config_path),
                                         overrides=overrides, replace_sections=replace_sections, job=job, probe_class=probe_class)
-    if expected_task == "doa_separation" and "dse_worker_output" in job:
+    if expected_task in DSE_TASKS | {"doa_separation"} and "dse_worker_output" in job:
         from utils.inference.inference_engine import execute_frozen_inference
 
         recorded_entry, _ = _frozen_entry(Path(job["experiment_dir"]))
@@ -392,6 +392,11 @@ def inference_entry_main(entry_path, model_class, expected_task, config_path, ov
             return _launch_frozen_tool(experiment, config_path, overrides, replace_sections, dse_doa_entry=entry)
         if saved_task != expected_task:
             raise ValueError(f"项目推理入口任务 {expected_task} 与目标实验 {saved_task} 不一致")
+        if saved_task in DSE_TASKS:
+            information = read_json(experiment / "codes" / "experiment_info.json")
+            needs_current_metrics = ("asr" in options or "metric_batch_size" in options.get("runtime", {}))
+            if needs_current_metrics and not information.get("inference", {}).get("supports_multi_asr"):
+                return _launch_frozen_tool(experiment, config_path, overrides, replace_sections, dse_doa_entry=entry)
         return launch_frozen_inference(experiment, config_path, overrides, replace_sections)
     except Exception as error:
         return {"status": "failed", "run_dir": None, "error": f"{type(error).__name__}: {error}"}
