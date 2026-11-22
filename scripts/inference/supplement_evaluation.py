@@ -1,4 +1,4 @@
-"""复用分离实验的音频和配对，按 ASR 列表补算百分数指标及逐模型转录。"""
+"""复用提取或分离的既有音频和配对，选择性补评并保留其他指标与输出分支。"""
 
 import sys
 from pathlib import Path
@@ -21,11 +21,13 @@ args = {
     "checkpoint_samples": 10,  # 每计算多少条混合样本保存一次补评进度。
     "limit": None,  # 正整数只试算前若干条并返回状态，None 执行全量补评。
     "include_cer": False,  # 是否同时补算字符错误率。
+    "selected_metrics": ["spksim", "wer", "utmos"],  # 可选 spksim、wer、utmos、sir、sar；None 沿用全部五项。
+    "dataset_override": None,  # 可显式指定已校验的 annotation_root、proof_run、proof_transcripts、enrollment_reference_root。
     "metric_batch_size": 8,  # 每个评估批次最多处理的样本数。
     "asr": {
-        "models": ["whisper", "qwen"],  # 启用的 ASR：Whisper Turbo、Qwen3-ASR-0.6B。
-        "batch_size": 8,  # 单次 ASR 前向最多处理的波形路数。
-        "max_batch_seconds": 80.0,  # ASR 批次音频总时长上限，超长单条独立处理。
+        "models": ["whisper"],  # 默认 Whisper Turbo，可显式添加 qwen。
+        "batch_size": 4,  # 单次 ASR 前向最多处理的波形路数。
+        "max_batch_seconds": 40.0,  # ASR 批次音频总时长上限，超长单条独立处理。
         "python_executable": None,  # None 使用独立 ASR 环境的默认解释器。
     },
 }

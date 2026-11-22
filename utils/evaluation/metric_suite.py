@@ -624,6 +624,20 @@ class MetricSuite:
                    for record in self._speaker_text_records(target, waveform, sample_rate, reference, shared)]
         return paired, self._non_intrusive_records(0, waveform, estimate, sample_rate), speaker
 
+    def evaluate_speech_output(self, prediction, sample_rate, speaker_references):
+        """仅凭真实输出、注册语音及转录评分，不要求提供混合或目标波形。"""
+        if any(enabled for group in ("perceptual", "signal", "separation")
+               for enabled in self.metrics[group].values()):
+            raise ValueError("语音输出补评不能启用依赖混合或目标波形的指标")
+        prediction = _array(prediction, "prediction[S,T]")
+        if type(sample_rate) is not int or sample_rate <= 0 or len(speaker_references) != len(prediction):
+            raise ValueError("语音输出的采样率或说话人参考数量无效")
+        records = []
+        for target, waveform in enumerate(prediction):
+            records.extend(self._speaker_text_records(target, waveform, sample_rate, speaker_references[target]))
+            records.extend(self._non_intrusive_records(target, waveform, torch.from_numpy(waveform), sample_rate))
+        return records
+
     def evaluate(self, prediction, targets, mixture, sample_rate, task, mixture_channel=0, *, speaker_references=None):
         """评估已配对的完整有效波形，返回逐目标指标及其成功、失败或不适用原因。"""
         prediction, mixture = _array(prediction, "prediction[S,T]"), _array(mixture, "mixture[C,T]")
