@@ -316,6 +316,13 @@ def inspect_output_states(root, dataset_names=None, output_names=None, *, legacy
             evaluated.append(ready and state.get("evaluation_status") == "completed")
             states[name][output] = state
     all_inferred, all_evaluated = bool(inferred) and all(inferred), bool(evaluated) and all(evaluated)
+    if not all_evaluated and any(
+        state.get("audio_retention")
+        and state["audio_retention"]["saved_samples"] < state["audio_retention"]["total_samples"]
+        for outputs in states.values() for state in outputs.values()
+    ):
+        # 评估尚未全部完成时，裁剪分支需要重新推理，不能直接复用整组音频补评。
+        all_inferred = False
     return {"all_inferred": all_inferred, "all_evaluated": all_evaluated,
             "inference_status": "completed" if all_inferred else "pending",
             "evaluation_status": "completed" if all_evaluated else "pending", "datasets": states}
