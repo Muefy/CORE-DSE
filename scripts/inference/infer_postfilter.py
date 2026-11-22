@@ -13,7 +13,7 @@ from utils.inference.postfilter_runner import run_postfilters
 args = {
     "audio_dirs": [
         "/data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayA/"
-        "SpatialNet_CORE_v4_2026-11-16-04h32m15s/inference/"
+        "SpatialNet_CORE_layerwise_2026-11-16-04h32m15s/inference/"
         "best_model_epoch_245_doa_separation_outputs/Hard_3D_ArrayA/model_output/audio",
     ],  # 各源测试集的 model_output/audio 目录。
     "models": ["unipase_ft"],  # 还可选择 unipase_official、stupase_ft、stupase_official。

@@ -93,55 +93,13 @@ def _prepare_samples(dataset):
 
 
 def _write_reports(stage, dataset, kinds, samples, records):
-    """构建临时报告，保留逐参考、逐场景和逐说话人三种统计口径。"""
-    from utils.evaluation.evaluation_output import (
-        METRIC_FIELDS, SUMMARY_FIELDS, _format_metric_value, _ordered_summary_rows, _overall_metric_label,
-        ordered_metric_rows, split_transcript_rows, summarize_metrics, write_transcripts,
-    )
-    from utils.inference.inference_output import write_csv
+    """复用完整逐目标记录，生成双说话人范围和单份无参考报告。"""
+    from utils.evaluation.evaluation_output import split_transcript_rows, write_mixture_reports
 
-    def summarize(name, scope, entries, source):
-        """复用统一聚合，并记录每组共享指标的评价单位。"""
-        return [{"output_name": name, "scope": scope, **row}
-                for row in summarize_metrics(dataset["name"], source, entries)]
-
-    evaluation = stage / "metrics"
-    tables = []
-    for kind in kinds:
-        folder = evaluation / kind
-        folder.mkdir(parents=True)
-        rows = ordered_metric_rows([row for record in records for row in record["paired"][kind]])
-        write_csv(folder / "metrics.csv", rows, METRIC_FIELDS)
-        summary = _ordered_summary_rows(summarize(kind, "reference", rows, samples))
-        write_csv(folder / "summary.csv", summary, (*SUMMARY_FIELDS, "scope"))
-        tables.append((kind, summary))
-    shared = evaluation / "shared"
-    shared.mkdir(parents=True)
-    scene = ordered_metric_rows([row for record in records for row in record["scene"]])
-    speaker, transcripts = split_transcript_rows(ordered_metric_rows([row for record in records for row in record["speaker"]]))
-    write_csv(shared / "scene_metrics.csv", scene, METRIC_FIELDS)
-    write_csv(shared / "speaker_metrics.csv", speaker, METRIC_FIELDS)
-    write_transcripts(shared / "transcripts.csv", transcripts)
-    scene_samples = [{"sample_id": sample["sample_id"], "target_count": 1,
-                      "num_speakers": sample["num_speakers"]} for sample in samples]
-    shared_summary = _ordered_summary_rows([*summarize("shared", "speaker", speaker, samples),
-                                           *summarize("shared", "scene", scene, scene_samples)])
-    write_csv(shared / "summary.csv", shared_summary, (*SUMMARY_FIELDS, "scope"))
-    tables.append(("shared", shared_summary))
-    detail, overall = [], []
-    for name, summary in tables:
-        detail.append(f"[{name}]")
-        overall.append(f"[{name}]")
-        for row in summary:
-            value = _format_metric_value(row["mean"], 4)
-            detail.append(f"{row['scope']} | targets={row['target_count']} speakers={row['num_speakers']} | {row['metric']}: {value}")
-            if row["target_count"] == row["num_speakers"] == "all":
-                label, scale = _overall_metric_label(row["metric"])
-                overall.append(f"{label}: {_format_metric_value(row['mean'], 2, scale)}")
-        detail.append("")
-        overall.append("")
-    (stage / "summary.txt").write_text("\n".join(detail).rstrip() + "\n", encoding="utf-8")
-    (stage / "overall.txt").write_text("\n".join(overall).rstrip() + "\n", encoding="utf-8")
+    paired = {kind: [row for record in records for row in record["paired"][kind]] for kind in kinds}
+    scene = [row for record in records for row in record["scene"]]
+    speaker, transcripts = split_transcript_rows([row for record in records for row in record["speaker"]])
+    write_mixture_reports(stage, dataset["name"], samples, paired, scene, speaker, transcripts)
 
 
 def _publish_reports(test_root, stage):
@@ -159,7 +117,7 @@ def _publish_reports(test_root, stage):
 
 def evaluate_test_mixture(dataset_root, *, sample_rate, num_channels, resource_root,
                           min_free_vram_gib=DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB,
-                          asr=None, metric_batch_size=8):
+                          asr=None, metric_batch_size=8, metric_cpu_workers=32, metric_prefetch_batches=2):
     """用当前可见 GPU 评估测试混合，GPU 不足时保留可单独重试的等待状态。"""
     dataset_root = Path(dataset_root).expanduser().resolve()
     test_root = dataset_root / "test"
@@ -174,11 +132,11 @@ def evaluate_test_mixture(dataset_root, *, sample_rate, num_channels, resource_r
     # 临时区锁文件固定保留，避免删除锁 inode 时产生并发竞争。
     with FileLock(str(lock_root / lock_name), timeout=0):
         return _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels,
-                                      resource_root, min_free_vram_gib, asr, metric_batch_size)
+                                      resource_root, min_free_vram_gib, asr, metric_batch_size, metric_cpu_workers, metric_prefetch_batches)
 
 
 def _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels, resource_root,
-                           min_free_vram_gib, asr=None, metric_batch_size=8):
+                           min_free_vram_gib, asr=None, metric_batch_size=8, metric_cpu_workers=32, metric_prefetch_batches=2):
     """执行一个独占评估任务，写出独立的进度、结果和错误状态。"""
     test_root, state_path = evaluation.parent, evaluation / "run.json"
     csv_path = test_root / "test.csv"
@@ -226,7 +184,8 @@ def _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels, 
         write_json(state_path, state)
         config = {"resources": {"root": resources}, "metrics": _METRICS, "asr": inputs["asr"],
                   "runtime": {"metric_device": "cuda", "metric_dns_device": "cpu", "metric_workers": len(devices),
-                              "metric_batch_size": metric_batch_size}}
+                              "metric_batch_size": metric_batch_size, "metric_cpu_workers": metric_cpu_workers,
+                              "metric_prefetch_batches": metric_prefetch_batches}}
 
         def progress(count):
             """每十秒或全部评分结束时发布计算进度。"""

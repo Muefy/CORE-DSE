@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 import psutil
+import soundfile as sf
 import torch
 
 from utils.inference.inference_config import absolute_path, load_inference_config, read_json, resolve_metric_runtime, write_yaml
@@ -286,11 +287,27 @@ def _prepare_labels(datasets):
             sample["target_identities"] = identities
 
 
-def _staged_dse_output(directory, worker_output, rows, samples):
-    """统一历史 DSE worker 的暂存目录和音频编号。"""
+def _staged_dse_output(directory, worker_output, rows, samples, *, task=None, dataset=None):
+    """统一冻结 worker 的暂存目录和音频编号，分离输出按参考重新确认槽位。"""
     staged = directory / worker_output
+    if any(Path(row["prediction_path"]).parent != staged / "audio" for row in rows):
+        raise ValueError("冻结 worker 的音频越过暂存目录")
     stems = audio_sample_stems(samples)
     samples_by_id = {sample["sample_id"]: sample for sample in samples}
+    reference_slots = {}
+    if task == "separation":
+        from utils.evaluation.validation_metrics import match_predictions
+
+        for sample in samples:
+            entries = sorted((row for row in rows if row["sample_id"] == sample["sample_id"]),
+                             key=lambda row: row["prediction_index"])
+            _, targets = read_sample(sample, dataset)
+            permutation = range(len(entries))
+            if targets is not None:
+                waveforms = np.stack([sf.read(row["prediction_path"], dtype="float32")[0] for row in entries])
+                _, permutation = match_predictions(waveforms, targets)
+            for target_index, prediction_index in enumerate(permutation):
+                reference_slots[(sample["sample_id"], entries[prediction_index]["prediction_index"])] = target_index
     names = []
     for row in rows:
         source = Path(row["prediction_path"])
@@ -298,11 +315,12 @@ def _staged_dse_output(directory, worker_output, rows, samples):
             raise ValueError("冻结 DSE worker 的音频越过暂存目录")
         sample_id = row["sample_id"]
         filenames = prediction_filenames(stems[sample_id], samples_by_id[sample_id], row["prediction_count"])
-        filename = filenames[row["prediction_index"]]
+        index = reference_slots.get((sample_id, row["prediction_index"]), row["prediction_index"])
+        filename = filenames[index]
         names.append((source, filename))
     if all(source.name == name for source, name in names):
         return staged
-    normalized = directory / ".normalized_dse_output"
+    normalized = directory / f".normalized_{worker_output}"
     audio = normalized / "audio"
     audio.mkdir(parents=True)
     for row, (source, name) in zip(rows, names):
@@ -319,11 +337,11 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
     training_task = task
     if dse_worker_output is not None:
         training_task = yaml.safe_load((experiment / "config.yaml").read_text(encoding="utf-8"))["task"]
-        if (training_task not in DSE_TASKS or task not in {training_task, "doa_separation"}
+        if ((task != training_task and not (task == "doa_separation" and training_task in DSE_TASKS))
                 or dse_worker_output not in {"model", "model_output"}):
-            raise ValueError("当前 DSE 协调器需要同任务提取或逐 DOA 分离及兼容的冻结入口")
+            raise ValueError("当前协调器只支持同任务冻结模型，或 DSE 模型的逐 DOA 推理")
     config, train, information = load_inference_config(experiment, config_path, training_task, overrides, replacements)
-    if dse_worker_output is not None and config["output_names"] != ["model"]:
+    if dse_worker_output is not None and task == "doa_separation" and config["output_names"] != ["model"]:
         raise ValueError("兼容 DSE 协调器只支持 output_names: [model]")
     artifacts = resolve_artifacts(experiment, train, config)
     base = artifacts["base"]
@@ -333,6 +351,9 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
     if config["mode"] != "evaluate" and model_class is None and dse_worker_output is None:
         raise ValueError("推理入口没有绑定实际模型")
     parameter = _count_parameter(model_class) if task == "separation" and config["mode"] != "evaluate" else None
+    if task == "separation" and model_class is None and job.get("frozen_count_parameter") is not None:
+        default = inspect.Parameter.empty if job["frozen_count_parameter"]["required"] else None
+        parameter = inspect.Parameter("target_count", inspect.Parameter.KEYWORD_ONLY, default=default)
     conditioned = parameter is not None
     if config["mode"] == "evaluate":
         prior = read_json(run / config["datasets"][0]["name"] / "run.json")
@@ -426,7 +447,9 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                 staging = Path(temporary)
                 try:
                     # 多方向提取直接前向底座，冻结 worker 继续校验原训练任务和模型。
-                    worker_artifacts = {**artifacts, "workflow_kind": "normal"} if dse_worker_output is not None else artifacts
+                    worker_artifacts = ({**artifacts, "workflow_kind": "normal"}
+                                        if dse_worker_output is not None and config["output_names"] == ["model"]
+                                        else artifacts)
                     outcomes = _run_workers(entry, model_class, probe_class, task, pending_datasets,
                                             config, train, worker_artifacts, devices, staging, progress)
                 finally:
@@ -444,7 +467,9 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                         output_folder = output_directory(output)
                         staged = staging / name / output_folder
                         if dse_worker_output is not None:
-                            staged = _staged_dse_output(staging / name, dse_worker_output, rows, samples)
+                            worker_folder = f"{output}_output" if dse_worker_output == "model_output" else output
+                            staged = _staged_dse_output(staging / name, worker_folder, rows, samples,
+                                                        task=task, dataset=dataset)
                         indexed = publish_output(staged, run / name / output_folder, rows, samples)
                         previous[name][output] = indexed
                         states[name]["outputs"][output].update(inference_status="completed",

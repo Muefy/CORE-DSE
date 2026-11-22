@@ -1,4 +1,4 @@
-"""读取语料索引与词级时间戳，建立与混合素材互斥的注册池。"""
+"""持久复用素材音频头、噪声划分与注册候选池，保持抽样及复现身份不变。"""
 
 import csv
 import hashlib
@@ -12,6 +12,7 @@ import soundfile as sf
 
 from data.audio.aligned_audio import build_enrollment_pool
 from data.audio.audio_plan import _segment
+from data.audio.corpus_cache import CorpusCache, file_fingerprint, speech_pool_rules
 from data.audio.word_timestamps import scan_word_timestamps
 from data.runtime.random_seed import RANDOM_RULE_VERSION, make_rng, stage_seed
 from data.runtime.synthesis_args import SPLITS, max_sampled_speaker_count, resolve_split
@@ -38,21 +39,24 @@ def _audio_record(path, root, sample_rate, cache):
     except ValueError as error:
         raise ValueError(f"音频路径超出指定语料根目录：{path}") from error
     key = _path_key(path)
-    if key not in cache:
+    stat = path.stat()
+    header = cache.header(key, stat)
+    if header is None:
         try:
             info = sf.info(str(path))
         except (RuntimeError, OSError) as error:
             raise ValueError(f"无法读取音频头：{path}；{error}") from error
-        if info.frames <= 0 or info.channels <= 0:
-            raise ValueError(f"音频为空或通道数无效：{path}")
-        if info.samplerate != sample_rate:
-            raise ValueError(f"采样率不匹配：{path}，实际 {info.samplerate}，配置 {sample_rate}")
-        stat = path.stat()
-        cache[key] = {
-            "frames": int(info.frames), "sample_rate": int(info.samplerate), "channels": int(info.channels),
-            "size_bytes": int(stat.st_size), "mtime_ns": int(stat.st_mtime_ns),
-        }
-    return {"path": str(path), "relative_path": relative, **cache[key]}
+        after = path.stat()
+        if (after.st_size, after.st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
+            raise ValueError(f"读取音频头时文件发生变化：{path}")
+        header = {"frames": int(info.frames), "sample_rate": int(info.samplerate), "channels": int(info.channels),
+                  "size_bytes": int(stat.st_size), "mtime_ns": int(stat.st_mtime_ns)}
+        cache[key] = header
+    if header["frames"] <= 0 or header["channels"] <= 0:
+        raise ValueError(f"音频为空或通道数无效：{path}")
+    if header["sample_rate"] != sample_rate:
+        raise ValueError(f"采样率不匹配：{path}，实际 {header['sample_rate']}，配置 {sample_rate}")
+    return {"path": str(path), "relative_path": relative, **header}
 
 
 def _resolve_utterance(root, origin_path, subset):
@@ -168,42 +172,92 @@ def _partition_noise(config, cache, report):
         known.add(key)
         records.append(_audio_record(path, root, config["sample_rate"], cache))
         report(label, len(records), len(candidates))
-    ratios = config["noise_split_ratios"]
-    positive = [index for index, ratio in enumerate(ratios) if ratio > 0.0]
-    if len(records) < len(positive):
-        raise ValueError(f"噪声文件只有 {len(records)} 个，无法划分为 {len(positive)} 个非空互斥池")
-    expected = [len(records) * ratio for ratio in ratios]
-    counts = [math.floor(value) for value in expected]
-    order = sorted(range(3), key=lambda index: (-(expected[index] - counts[index]), index))
-    for index in order[:len(records) - sum(counts)]:
-        counts[index] += 1
-    # 小语料在比例舍入后仍为每个正比例划分保留至少一个独立文件。
-    for index in positive:
-        if counts[index] == 0:
-            donor = max(positive, key=lambda item: (counts[item], -item))
-            counts[donor] -= 1
+    cache.prune_noise(root, known)
+    dependencies = {"root": str(root), "records": _json_sha256([_record_identity(record) for record in records]),
+                    "seed": config["seed"], "ratios": list(config["noise_split_ratios"]),
+                    "random_rule_version": RANDOM_RULE_VERSION, "partition_rule": 1}
+
+    def build():
+        """保持原随机排列和最大余数划分规则，构建三个互斥噪声池。"""
+        ratios = config["noise_split_ratios"]
+        positive = [index for index, ratio in enumerate(ratios) if ratio > 0.0]
+        if len(records) < len(positive):
+            raise ValueError(f"噪声文件只有 {len(records)} 个，无法划分为 {len(positive)} 个非空互斥池")
+        expected = [len(records) * ratio for ratio in ratios]
+        counts = [math.floor(value) for value in expected]
+        order = sorted(range(3), key=lambda index: (-(expected[index] - counts[index]), index))
+        for index in order[:len(records) - sum(counts)]:
             counts[index] += 1
-    permutation = make_rng(config["seed"], "all", 0, "noise_corpus_partition").permutation(len(records))
-    pools = {}
-    start = 0
-    for split, count in zip(SPLITS, counts):
-        pools[split] = sorted((records[int(index)] for index in permutation[start:start + count]), key=lambda record: record["relative_path"])
-        start += count
-        if split in config["splits"] and not pools[split]:
+        # 小语料在比例舍入后仍为每个正比例划分保留至少一个独立文件。
+        for index in positive:
+            if counts[index] == 0:
+                donor = max(positive, key=lambda item: (counts[item], -item))
+                counts[donor] -= 1
+                counts[index] += 1
+        permutation = make_rng(config["seed"], "all", 0, "noise_corpus_partition").permutation(len(records))
+        pools = {}
+        start = 0
+        for split, count in zip(SPLITS, counts):
+            pools[split] = sorted((records[int(index)] for index in permutation[start:start + count]), key=lambda record: record["relative_path"])
+            start += count
+            if split in config["splits"] and not pools[split]:
+                raise ValueError(f"{split} 的噪声池为空，请调整 noise_split_ratios")
+        identity = {
+            "root": str(root), "partition_rule": "seeded_permutation_largest_remainder_nonempty_v1",
+            "partition_seed": stage_seed(config["seed"], "all", 0, "noise_corpus_partition"),
+            "requested_ratios": list(ratios), "file_count": len(records),
+            "index_sha256": _json_sha256([_record_identity(record) for record in records]),
+            "splits": {split: {"file_count": len(pool), "index_sha256": _json_sha256([_record_identity(record) for record in pool])} for split, pool in pools.items()},
+        }
+        return {"pools": pools, "identity": identity}
+
+    result = cache.derived("noise", dependencies, build)
+    for split in config["splits"]:
+        if not result["pools"][split]:
             raise ValueError(f"{split} 的噪声池为空，请调整 noise_split_ratios")
-    identity = {
-        "root": str(root), "partition_rule": "seeded_permutation_largest_remainder_nonempty_v1",
-        "partition_seed": stage_seed(config["seed"], "all", 0, "noise_corpus_partition"),
-        "requested_ratios": list(ratios), "file_count": len(records),
-        "index_sha256": _json_sha256([_record_identity(record) for record in records]),
-        "splits": {split: {"file_count": len(pool), "index_sha256": _json_sha256([_record_identity(record) for record in pool])} for split, pool in pools.items()},
-    }
-    return pools, identity
+    return result["pools"], result["identity"]
 
 
-def prepare_indexes(config, *, progress=None):
-    """只准备选中的语音划分，并校验文件、说话人及噪声划分身份。"""
-    cache = {}
+def _prepare_speech_pool(index, identity, effective, split, report):
+    """按现有词边界和注册互斥规则构建一个划分的完整候选池。"""
+    identity = dict(identity)
+    all_records = [record for records in index["files"].values() for record in records]
+    word_timestamps = scan_word_timestamps(
+        effective["word_timestamp_paths"][split], all_records, effective["sample_rate"], split,
+        progress=lambda count: report(f"{split} 词级时间戳", count),
+    )
+    try:
+        mix_files, ids_by_speaker, entries, mix_file_count = build_enrollment_pool(
+            index, word_timestamps, effective, _segment,
+            progress=lambda count: report(f"{split} 注册池预检", count, len(index["speaker_ids"])),
+        )
+    except ValueError as error:
+        raise ValueError(f"{error}；{split} 词级时间戳预检统计：{word_timestamps['statuses']}，"
+                         f"异常示例：{word_timestamps['unusable_examples']}") from error
+    index["files"] = mix_files
+    index["word_timestamps"] = word_timestamps
+    index["enrollment_ids"] = ids_by_speaker
+    identity.update({
+        "word_timestamps": word_timestamps,
+        "mix_file_count": mix_file_count,
+        "mix_index_sha256": _json_sha256([
+            {"speaker_id": speaker_id, **_record_identity(record)}
+            for speaker_id, records in mix_files.items() for record in records
+        ]),
+        "enrollment_file_count": len(entries),
+        "enrollment_index_sha256": _json_sha256([
+            {**{key: entry[key] for key in ("speaker_id", "enrollment_id", "utterance_id",
+                                            "start_sample", "num_samples", "words")},
+             "relative_path": entry["segments"][0]["relative_path"],
+             "waveform_sha256": entry["waveform_sha256"]}
+            for entry in entries
+        ]),
+    })
+    return {"index": index, "identity": identity, "enrollment": entries}
+
+
+def _prepare_indexes(config, cache, progress):
+    """复用基础音频头与派生池，校验文件、说话人及噪声划分身份。"""
     speech = {}
     speaker_owners = {}
     file_owners = {}
@@ -232,40 +286,16 @@ def prepare_indexes(config, *, progress=None):
             "root": index["root"], "csvs": index["csvs"], "speaker_count": len(index["speaker_ids"]),
             "file_count": len(ordered), "index_sha256": _json_sha256(ordered),
         }
-        all_records = [record for records in index["files"].values() for record in records]
-        word_timestamps = scan_word_timestamps(
-            effective["word_timestamp_paths"][split], all_records, effective["sample_rate"], split,
-            progress=lambda count: report(f"{split} 词级时间戳", count),
-        )
-        try:
-            mix_files, ids_by_speaker, entries, mix_file_count = build_enrollment_pool(
-                index, word_timestamps, effective, _segment,
-                progress=lambda count: report(f"{split} 注册池预检", count, len(index["speaker_ids"])),
-            )
-        except ValueError as error:
-            raise ValueError(f"{error}；{split} 词级时间戳预检统计：{word_timestamps['statuses']}，"
-                             f"异常示例：{word_timestamps['unusable_examples']}") from error
-        index["files"] = mix_files
-        index["word_timestamps"] = word_timestamps
-        index["enrollment_ids"] = ids_by_speaker
-        enrollment[split] = entries
-        speech_identity[split].update({
-            "word_timestamps": word_timestamps,
-            "mix_file_count": mix_file_count,
-            "mix_index_sha256": _json_sha256([
-                {"speaker_id": speaker_id, **_record_identity(record)}
-                for speaker_id, records in mix_files.items() for record in records
-            ]),
-            "enrollment_file_count": len(entries),
-            "enrollment_index_sha256": _json_sha256([
-                {**{key: entry[key] for key in ("speaker_id", "enrollment_id", "utterance_id",
-                                                "start_sample", "num_samples", "words")},
-                 "relative_path": entry["segments"][0]["relative_path"],
-                 "waveform_sha256": entry["waveform_sha256"]}
-                for entry in entries
-            ]),
-        })
-        speech[split] = index
+        options = ("sample_rate", "seed", "split", "duration", "enrollment_count", "enrollment_duration",
+                   "word_guard_ms", "target_tail_guard_ms", "max_tail_padding_ms", "speech_max_retries",
+                   "enrollment_max_retries", "wav_subtype")
+        dependencies = {"speech": speech_identity[split], "timestamp": file_fingerprint(effective["word_timestamp_paths"][split]),
+                        "options": {key: effective[key] for key in options}, "rules": speech_pool_rules()}
+        prepared = cache.derived("speech", dependencies, lambda: _prepare_speech_pool(
+            index, speech_identity[split], effective, split, report,
+        ))
+        speech[split], speech_identity[split] = prepared["index"], prepared["identity"]
+        enrollment[split] = prepared["enrollment"]
     noise, noise_identity = _partition_noise(config, cache, report)
     for pool in noise.values():
         for record in pool:
@@ -281,3 +311,11 @@ def prepare_indexes(config, *, progress=None):
             "speech_disjointness_checked_splits": list(config["splits"]),
         },
     }
+
+
+def prepare_indexes(config, *, progress=None):
+    """准备选中划分，跨任务复用缓存并单独返回命中统计。"""
+    with CorpusCache(config) as cache:
+        result = _prepare_indexes(config, cache, progress)
+    result["cache_statistics"] = dict(cache.statistics)
+    return result

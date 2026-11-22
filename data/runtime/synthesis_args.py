@@ -11,6 +11,7 @@ import yaml
 
 from data.mixing.target_signal import selected_target_types
 from data.scene.array_geometry import ARRAY_IDS, get_array_positions, validate_scene_feasibility
+from data.audio.corpus_cache import DEFAULT_CACHE_ROOT
 
 
 SPLITS = ("train", "valid", "test")
@@ -22,7 +23,8 @@ GLOBAL_FIELDS = {
     "sample_counts", "split_overrides", "dimension", "word_timestamp_paths",
     "array_id", "microphone_positions_m",
     "mixture_eval_enabled", "mixture_eval_min_free_vram_gib", "mixture_eval_resource_root",
-    "mixture_eval_asr", "mixture_eval_metric_batch_size",
+    "mixture_eval_asr", "mixture_eval_metric_batch_size", "mixture_eval_metric_cpu_workers",
+    "mixture_eval_metric_prefetch_batches", "corpus_cache_enabled", "corpus_cache_root", "corpus_cache_refresh",
 }
 CONFIG_SECTIONS = {
     "paths": {"librispeech_root", "noise_root", "save_root"},
@@ -38,10 +40,13 @@ CONFIG_SECTIONS = {
                    "noise_max_retries", "enrollment_max_retries"},
     "runtime": {"seed", "num_workers", "threads_per_worker", "scene_max_trials",
                 "direction_max_trials", "sample_max_retries", "diffuse_max_retries", "output_max_retries"},
-    "evaluation": {"enabled", "min_free_vram_gib", "resource_root", "asr", "metric_batch_size"},
+    "evaluation": {"enabled", "min_free_vram_gib", "resource_root", "asr", "metric_batch_size",
+                   "metric_cpu_workers", "metric_prefetch_batches"},
+    "cache": {"enabled", "root", "refresh"},
 }
 SPLIT_SECTIONS = {name: fields - GLOBAL_FIELDS for name, fields in CONFIG_SECTIONS.items()}
 SPLIT_SECTIONS.pop("evaluation")
+SPLIT_SECTIONS.pop("cache")
 SPLIT_SECTIONS["paths"] = {"speech_csvs", "word_timestamps"}
 SPLIT_SECTIONS["dataset"].update({"sample_count", "duration"})
 SPLIT_SECTIONS["scene"].remove("name")
@@ -100,6 +105,8 @@ def _defaults():
         "mixture_eval_enabled": True, "mixture_eval_min_free_vram_gib": DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB,
         "mixture_eval_resource_root": None,
         "mixture_eval_asr": None, "mixture_eval_metric_batch_size": 8,
+        "mixture_eval_metric_cpu_workers": 32, "mixture_eval_metric_prefetch_batches": 2,
+        "corpus_cache_enabled": True, "corpus_cache_root": None, "corpus_cache_refresh": False,
         "enrollment_count": 3, "enrollment_duration": 5.0, "word_guard_ms": 10.0,
         "target_tail_guard_ms": 50.0, "max_tail_padding_ms": 250.0, "speech_max_retries": 32,
         "noise_max_retries": 32, "enrollment_max_retries": 32,
@@ -395,6 +402,10 @@ def _validate_config(document, path_base):
     path_base = Path(path_base)
     for key in ("librispeech_root", "noise_root", "valid_csv", "test_csv"):
         config[key] = _path(config[key], key, path_base)
+    for key in ("enabled", "refresh"):
+        if type(config[f"corpus_cache_{key}"]) is not bool:
+            raise ValueError(f"cache.{key} 必须为布尔值")
+    config["corpus_cache_root"] = _path(config["corpus_cache_root"] or DEFAULT_CACHE_ROOT, "cache.root", path_base)
     if type(config["mixture_eval_enabled"]) is not bool:
         raise ValueError("evaluation.enabled 必须为布尔值")
     config["mixture_eval_min_free_vram_gib"] = _number(
@@ -410,6 +421,8 @@ def _validate_config(document, path_base):
     config["mixture_eval_metric_batch_size"] = _integer(
         config["mixture_eval_metric_batch_size"], "evaluation.metric_batch_size",
     )
+    for key in ("metric_cpu_workers", "metric_prefetch_batches"):
+        config[f"mixture_eval_{key}"] = _integer(config[f"mixture_eval_{key}"], f"evaluation.{key}")
     if not isinstance(config["train_csvs"], list) or ("train" in config["splits"] and not config["train_csvs"]):
         raise ValueError("train_csvs 必须为 CSV 路径列表，生成训练集时不能为空")
     config["train_csvs"] = [_path(value, "train_csvs", path_base) for value in config["train_csvs"]]
@@ -480,11 +493,15 @@ def _expand_save_root(value, scene_name):
 
 def _flatten_grouped_config(document):
     """将公共配置和独立划分展开为运行器使用的扁平配置。"""
-    common = {name: value for name, value in document.items() if name not in SPLITS}
+    common = {name: value for name, value in document.items() if name not in SPLITS and name != "cache"}
     supplied = _flatten_sections(common, "合成配置", CONFIG_SECTIONS)
     for key in CONFIG_SECTIONS["evaluation"]:
         if key in supplied:
             supplied[f"mixture_eval_{key}"] = supplied.pop(key)
+    cache = document.get("cache", {})
+    if not isinstance(cache, dict) or set(cache) - CONFIG_SECTIONS["cache"]:
+        raise ValueError("cache 只接受 enabled、root、refresh")
+    supplied.update({f"corpus_cache_{key}": value for key, value in cache.items()})
     scene_name = supplied.pop("name", None)
     if "save_root" in supplied:
         supplied["save_root"] = _expand_save_root(supplied["save_root"], scene_name)

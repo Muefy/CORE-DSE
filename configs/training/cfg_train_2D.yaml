@@ -1,5 +1,5 @@
 exp_info: |  # 可自由填写的多行实验描述
-  数据集：Easy_2D_ArrayA；模型：JNF_CORE_ablation。
+  数据集：Easy_2D_ArrayA；模型：JNF_CORE_ablation。标准配置。
 
 network: JNF_CORE_ablation  # 自定义模型或实验名称，用于输出目录及记录
 
@@ -21,7 +21,7 @@ network_config:
 
   # 方向编码与条件融合
   encoding_type: spherical_harmonic  # 可选 one_hot、complex_exp、fourier、spherical_harmonic
-  spherical_order: 5  # 球谐方向编码阶数
+  spherical_order: 7  # 球谐方向编码阶数
   one_hot_num_classes: 360  # one-hot 方向类别数
   fourier_order: 16  # Fourier 方向编码的最高展开阶数
   condition_fusion_type: tf_gca  # 可选 concat、multiply、scale、film、tf_gca
@@ -35,7 +35,7 @@ network_config:
   temporal_kernel_size: 5  # 时间卷积核大小
   frequency_kernel_size: 3  # 频率卷积核大小
   conv_groups: 16  # 时间卷积分组数
-  projection_groups: 1  # LGM 两个 1×1 投影的分组数
+  projection_groups: 2  # LGM 两个 1×1 投影的分组数
   use_channel_shuffle: false  # 是否在 LGM 分组投影前重排通道
   dropout: 0.0  # 模型随机丢弃概率
 
@@ -46,9 +46,9 @@ network_config:
   ftjnf_dropout: 0.0  # FE 两层 LSTM 输出后的丢弃概率
 
 data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Easy_2D_ArrayA  # 二维阵列 A 数据集根目录
-exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC  # 实验结果根目录，使用服务器硬盘绝对路径
+exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Easy_2D_ArrayA  # 实验结果根目录，使用服务器硬盘绝对路径
 
-target_type: null  # 训练和验证共用：early_reb 早期混响、direct 直达声、dry 对齐干声，null 读取 CSV 的目标
+target_type: early_reb  # 训练和验证共用：early_reb 早期混响、direct 直达声、dry 对齐干声，null 读取 CSV 的目标
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
@@ -83,7 +83,7 @@ trainer:
   samples_per_epoch: 10000  # 每个 epoch 抽取的 mixture 数，默认 10 轮覆盖训练集
   clip_grad_norm: 3.0  # 梯度范数裁剪上限
   keep_top_k: 3  # 各验证榜单保留前 3 名
-  checkpoint_interval_ratio: 0.1  # 按总 epoch 的比例保留周期权重，范围 (0,1]，默认 10%
+  checkpoint_interval_ratio: 0.2  # 按总 epoch 的比例保留周期权重，范围 (0,1]，默认 10%
 
 optimizer:
   type: Adam  # 优化器：Adam 或 AdamW
@@ -99,8 +99,8 @@ scheduler:
   min_lr: 1.0e-06  # 最低学习率
 
 runtime:
-  device: auto  # 运行设备：auto、cpu 或 cuda
-  gpu_ids: [0]  # 可见 GPU 编号列表
+  device: cuda  # 运行设备：auto、cpu 或 cuda
+  gpu_ids: [6,7]  # 可见 GPU 编号列表
   cpu_processes: 1  # CPU/Gloo 训练进程数
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 4  # 每个进程的数据读取 worker 数

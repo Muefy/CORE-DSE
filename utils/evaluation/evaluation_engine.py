@@ -1,6 +1,8 @@
-"""按测试集批量预计算神经指标并原位评估，报告进度并保留原始预测。"""
+"""有界预读评估波形，重叠 CPU 指标与 GPU 神经评分，并原位发布完整结果。"""
 
 import json
+import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -67,6 +69,8 @@ def metric_suite_options(config, datasets):
     return {"metrics": config["metrics"], "resource_root": config["resources"]["root"],
             "device": config["runtime"]["metric_device"], "dns_device": config["runtime"].get("metric_dns_device"),
             "asr": config.get("asr"), "metric_batch_size": config["runtime"].get("metric_batch_size", 8),
+            "metric_cpu_workers": config["runtime"].get("metric_cpu_workers", 32),
+            "metric_prefetch_batches": config["runtime"].get("metric_prefetch_batches", 2),
             "has_targets": has_targets,
             "has_multiple_targets": has_multiple,
             "has_enrollment": any(reference["enrollment"] for reference in references),
@@ -220,24 +224,42 @@ def evaluate_mixture_sample(dataset, sample, suite, *, prepared=None):
             "scene": annotate(scene), "speaker": annotate(speaker)}
 
 
-def evaluate_batch(task, dataset, items, suite):
-    """在有界样本块中跨样本组批，按原始样本顺序逐个发布完整结果。"""
-    prepared, requests = [], []
+def _prepare_evaluation_batch(task, dataset, items, suite):
+    """读取一个有限样本块，并先提交其 CPU 工作以重叠下一步 GPU 评分。"""
+    started = time.perf_counter()
+    prepared, requests, pairs, scenes = [], [], [], []
     for sample, rows in items:
         try:
             if rows is None:
                 values = _prepare_mixture_sample(dataset, sample)
-                requests.append((values[0][dataset["target_channel"]], sample["sample_rate"], sample["speaker_references"]))
+                waveform = values[0][dataset["target_channel"]]
+                requests.append((waveform, sample["sample_rate"], sample["speaker_references"]))
+                scenes.append((waveform, sample["sample_rate"]))
+                pairs.extend((waveform, target, sample["sample_rate"])
+                             for targets in values[1].values() for target in targets)
             else:
                 values = _prepare_sample(task, dataset, sample, rows)
                 references = sample.get("speaker_references", []) if values[-1] != "unmatched" else []
                 for index, waveform in enumerate(values[3]):
                     requests.append((waveform, sample["sample_rate"], [references[index]] if references else []))
+                    scenes.append((waveform, sample["sample_rate"]))
+                    if values[2] is not None:
+                        pairs.append((waveform, values[2][index], sample["sample_rate"]))
             prepared.append((sample, rows, values))
         except Exception as error:
             raise RuntimeError(f"sample_id={sample['sample_id']} 读取或配对失败：{error}") from error
+    reading = suite._timings.setdefault("read_audio", {"seconds": 0.0, "groups": 0, "waveforms": 0})
+    reading["seconds"] += time.perf_counter() - started
+    reading["groups"] += 1
+    reading["waveforms"] += len(items)
+    return prepared, requests, suite.prepare_cpu_batch(pairs, scenes)
+
+
+def _evaluate_prepared_batch(task, dataset, prepared, requests, ticket, suite):
+    """激活对应 CPU 票据并按原顺序发布已经预读的整块结果。"""
     try:
         suite.prepare_batch(requests)
+        suite.activate_cpu_batch(ticket)
         for sample, rows, values in prepared:
             if rows is None:
                 result = evaluate_mixture_sample(dataset, sample, suite, prepared=values)
@@ -247,6 +269,34 @@ def evaluate_batch(task, dataset, items, suite):
             yield {"sample_id": sample["sample_id"], "target_count": sample["target_count"], **result}
     finally:
         suite.clear_batch()
+
+
+def evaluate_batch(task, dataset, items, suite):
+    """保持单块调用兼容，同时复用 CPU 进程池与同块神经指标预计算。"""
+    yield from _evaluate_prepared_batch(task, dataset, *_prepare_evaluation_batch(task, dataset, items, suite), suite)
+
+
+def evaluate_batches(task, dataset, items, suite):
+    """最多预读指定块数，CPU 评分与 GPU 预热交叠且输出顺序保持不变。"""
+    chunks = iter(items[start:start + suite.metric_batch_size] for start in range(0, len(items), suite.metric_batch_size))
+    pending = deque()
+    started = time.perf_counter()
+    try:
+        for _ in range(suite.metric_prefetch_batches):
+            block = next(chunks, None)
+            if block is None:
+                break
+            pending.append(_prepare_evaluation_batch(task, dataset, block, suite))
+        while pending:
+            work = pending.popleft()
+            yield from _evaluate_prepared_batch(task, dataset, *work, suite)
+            block = next(chunks, None)
+            if block is not None:
+                pending.append(_prepare_evaluation_batch(task, dataset, block, suite))
+    finally:
+        entry = suite._timings.setdefault("evaluation_wall", {"seconds": 0.0, "groups": 0})
+        entry["seconds"] += time.perf_counter() - started
+        entry["groups"] += 1
 
 
 def write_evaluation(dataset_dir, output_name, mapping, metrics):
@@ -279,15 +329,14 @@ def evaluate_output(dataset_dir, output_name, task, dataset, samples, indexed, s
     mapping, metrics = [], []
     annotations = annotation_identity(samples)
     position = 0
-    for start in range(0, len(samples), suite.metric_batch_size):
-        items = [(sample, indexed[sample["sample_id"]]) for sample in samples[start:start + suite.metric_batch_size]]
-        for record in evaluate_batch(task, dataset, items, suite):
-            mapping.extend(record["mapping"])
-            metrics.extend(record["metrics"])
-            position += 1
-            if on_sample is not None:
-                on_sample()
-            else:
-                print(f"stage=evaluate output={output_name} dataset={dataset['name']} mixture={position}/{len(samples)} sample_id={record['sample_id']}", flush=True)
+    items = [(sample, indexed[sample["sample_id"]]) for sample in samples]
+    for record in evaluate_batches(task, dataset, items, suite):
+        mapping.extend(record["mapping"])
+        metrics.extend(record["metrics"])
+        position += 1
+        if on_sample is not None:
+            on_sample()
+        else:
+            print(f"stage=evaluate output={output_name} dataset={dataset['name']} mixture={position}/{len(samples)} sample_id={record['sample_id']}", flush=True)
     write_evaluation(dataset_dir, output_name, mapping, metrics)
     return annotations

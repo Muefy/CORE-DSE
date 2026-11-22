@@ -1,4 +1,4 @@
-"""监督逐卡或CPU评估进程，逐块发布耗时并按原顺序汇总批量神经指标。"""
+"""为各评估进程分摊整轮 CPU 预算，有界流水评分并逐块发布性能统计。"""
 
 import os
 import subprocess
@@ -12,7 +12,8 @@ import psutil
 import torch
 from threadpoolctl import threadpool_limits
 
-from utils.evaluation.evaluation_engine import evaluate_batch, metric_suite_options, write_evaluation
+from utils.evaluation.cpu_metrics import available_cpu_count
+from utils.evaluation.evaluation_engine import evaluate_batches, metric_suite_options, write_evaluation
 from utils.evaluation.metric_suite import MetricSuite
 from utils.inference.inference_config import read_json
 from utils.inference.inference_data import annotation_identity
@@ -47,15 +48,14 @@ def _run_worker(directory):
                 job = read_json(job_path)
                 records = []
                 with (directory / f"count_{sequence}").open("ab", buffering=0) as counter:
-                    for start in range(0, len(job["items"]), suite.metric_batch_size):
-                        items = job["items"][start:start + suite.metric_batch_size]
-                        try:
-                            for record in evaluate_batch(job["task"], job["dataset"], items, suite):
-                                records.append(record)
-                                counter.write(b"\x01")
-                            write_json(directory / "performance.json", suite.performance())
-                        except Exception as error:
-                            raise RuntimeError(f"{job['dataset']['name']}/{job['output_name']}：{error}") from error
+                    try:
+                        for record in evaluate_batches(job["task"], job["dataset"], job["items"], suite):
+                            records.append(record)
+                            counter.write(b"\x01")
+                            if len(records) % suite.metric_batch_size == 0:
+                                write_json(directory / "performance.json", suite.performance())
+                    except Exception as error:
+                        raise RuntimeError(f"{job['dataset']['name']}/{job['output_name']}：{error}") from error
                 write_json(directory / "performance.json", suite.performance())
                 write_json(directory / f"result_{sequence}.json", records)
                 sequence += 1
@@ -88,10 +88,14 @@ class EvaluationWorkers:
             BLIS_NUM_THREADS="1", VECLIB_MAXIMUM_THREADS="1", NUMEXPR_NUM_THREADS="1",
         )
         with self.log_path.open("a", encoding="utf-8") as log:
+            budget = min(options.get("metric_cpu_workers", 32), available_cpu_count())
             for rank, token in enumerate(device_tokens):
                 folder = self.directory / str(rank)
                 folder.mkdir()
-                write_json(folder / "metrics.json", options)
+                # 整轮预算按当前评估进程分配，ready 中只记录相同的总预算。
+                share = max(1, budget // len(device_tokens) + (rank < budget % len(device_tokens)))
+                worker_options = {**options, "metric_cpu_workers": share, "metric_cpu_worker_budget": budget}
+                write_json(folder / "metrics.json", worker_options)
                 child = subprocess.Popen(
                     [sys.executable, "-B", "-m", "utils.evaluation.evaluation_workers"],
                     cwd=code_root, env={**environment, "CUDA_VISIBLE_DEVICES": token, WORKER_ENV: str(folder)},
@@ -214,7 +218,8 @@ class EvaluationWorkers:
 def evaluation_workers(code_root, config, datasets, temporary_root=None, *, device_tokens=()):
     """复用 CPU 进程或按所分配的设备令牌创建 CUDA 进程。"""
     options = metric_suite_options(config, datasets)
-    count = min(config["runtime"]["metric_workers"], max(len(samples) for _, samples in datasets))
+    count = min(config["runtime"]["metric_workers"], max(len(samples) for _, samples in datasets),
+                options.get("metric_cpu_workers", 32), available_cpu_count())
     if options["device"] == "cuda":
         if isinstance(device_tokens, (str, bytes)) or not device_tokens:
             raise ValueError("CUDA 评估需要已分配的设备令牌序列")
@@ -223,6 +228,7 @@ def evaluation_workers(code_root, config, datasets, temporary_root=None, *, devi
             raise ValueError("CUDA 评估设备令牌必须非空、唯一且每项只对应一张卡")
         tokens = tokens[:count]
     else:
+        count = min(count, options.get("metric_cpu_workers", 32), available_cpu_count())
         tokens = ("",) * count
     with tempfile.TemporaryDirectory(prefix="core_dse_evaluation_", dir=temporary_root) as temporary:
         pool = EvaluationWorkers(Path(temporary))

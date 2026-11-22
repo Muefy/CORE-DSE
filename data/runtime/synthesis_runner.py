@@ -453,6 +453,7 @@ def _run_prepared_generation(config, scene_sampler, root, information, expected_
             timing["indexing_wall_seconds"] = time.perf_counter() - started
             if index_progress is not None:
                 index_progress.close()
+        timing["corpus_cache"] = indexes.get("cache_statistics", {})
         if expected_identity is not None and indexes["identity"] != expected_identity:
             raise ValueError("复现输入与快照记录的语料、词级时间戳或注册池身份不一致")
         information["input_identity"] = indexes["identity"]
@@ -556,6 +557,8 @@ def _evaluate_completed_test(root, config, information):
             resource_root=config["mixture_eval_resource_root"],
             asr=config.get("mixture_eval_asr"),
             metric_batch_size=config.get("mixture_eval_metric_batch_size", 8),
+            metric_cpu_workers=config.get("mixture_eval_metric_cpu_workers", 32),
+            metric_prefetch_batches=config.get("mixture_eval_metric_prefetch_batches", 2),
         )
     except Exception as error:
         directory = root / "test" / "metrics"

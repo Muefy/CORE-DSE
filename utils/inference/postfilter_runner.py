@@ -19,7 +19,7 @@ from utils.inference.inference_data import file_sha256, json_sha256, waveform_sh
 from utils.inference.inference_output import (
     PREDICTION_FIELDS, read_predictions, require_full_prediction_audio, validate_predictions, write_csv, write_json,
 )
-from utils.inference.postfilter_evaluation import evaluate_postfilter, prepare_postfilter_evaluation
+from utils.inference.postfilter_evaluation import evaluate_postfilter, migrated_postfilter_compatible, prepare_postfilter_evaluation
 from utils.inference.postfilter_models import load_postfilter, resolve_model_files
 
 
@@ -172,7 +172,13 @@ def _run_model(output, model, model_root, signature, source, manifest, indexed, 
         if state_path.exists():
             state = json.loads(state_path.read_text(encoding="utf-8"))
             if state.get("identity") != identity:
-                raise ValueError(f"已有结果的源清单、权重或评估配置不同：{output}")
+                previous = state.get("identity", {})
+                same_inputs = {key: value for key, value in previous.items() if key != "evaluation_fingerprint"} == {
+                    key: value for key, value in identity.items() if key != "evaluation_fingerprint"}
+                if not same_inputs or not migrated_postfilter_compatible(plan, output, state):
+                    raise ValueError(f"已有结果的源清单、权重或评估配置不同：{output}")
+                # 已验证的历史分数继续使用原计算身份，不将报表变换伪装成重新评分。
+                plan = {**plan, "fingerprint": previous["evaluation_fingerprint"]}
         else:
             if audio_output.exists() or (output / "evaluations").exists():
                 raise ValueError(f"已有结果缺少运行身份：{output}")

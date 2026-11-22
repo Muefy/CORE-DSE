@@ -35,10 +35,10 @@ network_config:
   padding: zeros  # 频率卷积的填充模式
   full_share: 0  # 全频带线性映射开始共享前的层索引
 
-# data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA
-data_root: /data/ssd1/yifei.yang/from_g12_ssd1/Datasets/SimMC/Hard_3D_ArrayA
-# exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayA
-exp_root: /data/ssd1/yifei.yang/from_g12_ssd1/EXP_Results/SimMC/Hard_3D_ArrayA
+data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA
+# data_root: /data/ssd1/yifei.yang/from_g12_ssd1/Datasets/SimMC/Hard_3D_ArrayA
+exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayA
+# exp_root: /data/ssd1/yifei.yang/from_g12_ssd1/EXP_Results/SimMC/Hard_3D_ArrayA
 
 target_type: early_reb  # 训练和验证共用的参考类型，可选 early_reb、direct、dry，null 使用主 CSV
 
@@ -92,7 +92,7 @@ scheduler:
 
 runtime:
   device: auto  # 运行设备：auto、cpu 或 cuda
-  gpu_ids: [4,5,6,7]  # 可见 GPU 编号列表
+  gpu_ids: [2,3,6,7]  # 可见 GPU 编号列表
   cpu_processes: 1  # CPU/Gloo 训练进程数
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 4  # 每个进程的数据读取 worker 数

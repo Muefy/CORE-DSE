@@ -44,7 +44,9 @@ def absolute_path(value, base):
     if not isinstance(value, (str, Path)) or not str(value).strip():
         raise ValueError("显式路径必须是非空字符串或 Path，缺省路径请使用 null")
     path = Path(value).expanduser()
-    return (path if path.is_absolute() else Path(base) / path).resolve()
+    from utils.runtime.results_maintenance import resolve_result_path
+
+    return resolve_result_path(path if path.is_absolute() else Path(base) / path)
 
 
 def write_yaml(path, configuration):
@@ -178,7 +180,8 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         raise ValueError("checkpoint.file 必须是文件路径字符串或 null")
     runtime = config["runtime"]
     runtime_keys = {"device", "gpu_ids", "cpu_threads", "metric_device", "seed", "deterministic"}
-    optional_runtime_keys = {"metric_workers", "metric_dns_device", "metric_batch_size"}
+    optional_runtime_keys = {"metric_workers", "metric_dns_device", "metric_batch_size",
+                             "metric_cpu_workers", "metric_prefetch_batches"}
     if not isinstance(runtime, dict) or runtime_keys - set(runtime) or set(runtime) - runtime_keys - optional_runtime_keys:
         raise ValueError(f"runtime 必须显式配置 {sorted(runtime_keys)}，并可选配置 {sorted(optional_runtime_keys)}")
     metric_workers = runtime.get("metric_workers", 4)
@@ -187,6 +190,10 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     metric_batch_size = runtime.setdefault("metric_batch_size", 8)
     if type(metric_batch_size) is not int or metric_batch_size < 1:
         raise ValueError("metric_batch_size 必须为正整数")
+    for name, default in (("metric_cpu_workers", 32), ("metric_prefetch_batches", 2)):
+        value = runtime.setdefault(name, default)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{name} 必须为正整数")
     if runtime["device"] not in {"auto", "cpu", "cuda"} or runtime["metric_device"] not in {"auto", "cpu", "cuda"}:
         raise ValueError("runtime.device 或 metric_device 不合法")
     if runtime.get("metric_dns_device") not in (None, "cpu", "cuda"):

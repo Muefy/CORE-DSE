@@ -70,6 +70,8 @@ def _evaluate_pending(job):
         num_channels=len(get_array_positions(config)), resource_root=config["mixture_eval_resource_root"],
         min_free_vram_gib=config["mixture_eval_min_free_vram_gib"],
         asr=config["mixture_eval_asr"], metric_batch_size=config["mixture_eval_metric_batch_size"],
+        metric_cpu_workers=config["mixture_eval_metric_cpu_workers"],
+        metric_prefetch_batches=config["mixture_eval_metric_prefetch_batches"],
     )
 
 

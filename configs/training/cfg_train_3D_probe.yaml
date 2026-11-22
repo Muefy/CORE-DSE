@@ -39,7 +39,7 @@ network_config:
   temporal_kernel_size: 5  # 时间卷积核大小
   frequency_kernel_size: 3  # 频率卷积核大小
   conv_groups: 16  # 卷积分组数量
-  projection_groups: 2  # LGM 输入和输出投影分组数
+  projection_groups: 1  # LGM 输入和输出投影分组数
   use_channel_shuffle: false  # 是否在 LGM 分组投影前重排通道
   dropout: 0.0  # 模型Dropout概率
 
@@ -58,9 +58,9 @@ network_config:
   spatialnet_dropout: [0.0, 0.0, 0.0]  # 主干自注意力、时间前馈和全频模块的丢弃概率
 
 data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA  # 三维阵列 A 数据集根目录
-exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC  # 实验结果根目录，使用服务器硬盘绝对路径
+exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayA  # 实验结果根目录，使用服务器硬盘绝对路径
 
-target_type: null  # 训练和验证共用：early_reb 早期混响、direct 直达声、dry 对齐干声，null 读取 CSV 的目标
+target_type: early_reb  # 训练和验证共用：early_reb 早期混响、direct 直达声、dry 对齐干声，null 读取 CSV 的目标
 
 train_dataset:
   csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
@@ -95,7 +95,7 @@ trainer:
   samples_per_epoch: 10000  # 每个 epoch 无放回抽取的 mixture 数
   clip_grad_norm: 3.0  # 梯度范数裁剪上限
   keep_top_k: 3  # 各验证榜单保留前 3 名
-  checkpoint_interval_ratio: 0.1  # 仅底座阶段：按总 epoch 的比例保留周期权重，范围 (0,1]，默认 10%
+  checkpoint_interval_ratio: 0.2  # 仅底座阶段：按总 epoch 的比例保留周期权重，范围 (0,1]，默认 10%
 
 optimizer:
   type: Adam  # 优化器：Adam 或 AdamW
@@ -111,8 +111,8 @@ scheduler:
   min_lr: 1.0e-06  # 最低学习率
 
 runtime:
-  device: auto  # 运行设备：auto、cpu 或 cuda
-  gpu_ids: [0]  # 可见 GPU 编号列表
+  device: cuda  # 运行设备：auto、cpu 或 cuda
+  gpu_ids: [2,3,4,5]  # 可见 GPU 编号列表
   cpu_processes: 1  # CPU/Gloo 训练进程数
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 4  # 每个进程的数据读取 worker 数
@@ -126,7 +126,7 @@ runtime:
 
 probe:
   train_on_partial_doa: false  # K 小于 6 时是否继续训练第二阶段的七个 Probe
-  epochs: 10  # 阶段二完整epoch数
+  epochs: 20  # 阶段二完整epoch数
   optimizer:
     type: Adam  # 优化器：Adam 或 AdamW
     lr: 0.001  # 预热结束后的峰值学习率

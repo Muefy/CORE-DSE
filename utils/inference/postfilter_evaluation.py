@@ -11,7 +11,7 @@ import yaml
 
 from utils.data.data_contract import read_metadata, read_reference_types
 from utils.evaluation.evaluation_engine import prepare_speaker_references
-from utils.evaluation.evaluation_output import read_metric_rows, rebuild_summary, write_transcripts
+from utils.evaluation.evaluation_output import read_metric_rows, rebuild_summary, text_metric_identity, text_metric_name, write_transcripts
 from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.evaluation.metric_suite import DEFAULT_METRICS, DNSMOS_NAMES, SIGNAL_NAMES
 from utils.inference.inference_config import TASK_ENTRIES, read_json
@@ -37,7 +37,9 @@ def _source_metrics(saved, state):
                 known[group][name] = flag
             elif flag:
                 raise ValueError(f"后处理评分不支持源结果已启用的指标：{group}.{name}")
-    return {group: {name: known[group].get(name, defaults[name]) for name in defaults}
+    policy = state.get("report_policy_metrics", {})
+    return {group: {name: known[group].get(name, defaults[name]) and policy.get(group, {}).get(name, True)
+                    for name in defaults}
             for group, defaults in DEFAULT_METRICS.items()}
 
 
@@ -123,7 +125,11 @@ def prepare_postfilter_evaluation(source_dir, sample_ids=None):
         _verify_source_targets(samples_by_reference[source_target_type], state)
     resource_root = saved["resources"]["root"] or (_CODE_ROOT / "utils" / "evaluation" / "pretrained")
     config = {"metrics": metrics, "resources": {"root": str(Path(resource_root).expanduser().resolve())},
+              "asr": saved.get("asr") or {"models": ["whisper"], "batch_size": 4, "max_batch_seconds": 40.0},
               "runtime": {"metric_workers": saved["runtime"].get("metric_workers", 4),
+                          "metric_cpu_workers": saved["runtime"].get("metric_cpu_workers", 32),
+                          "metric_prefetch_batches": saved["runtime"].get("metric_prefetch_batches", 2),
+                          "metric_batch_size": saved["runtime"].get("metric_batch_size", 8),
                           "seed": saved["runtime"].get("seed", 10)}}
     code = {path.name: file_sha256(path) for path in (_CODE_ROOT / "utils" / "evaluation").glob("*.py")}
     code[Path(__file__).name] = file_sha256(__file__)
@@ -135,7 +141,9 @@ def prepare_postfilter_evaluation(source_dir, sample_ids=None):
                                for reference, samples in samples_by_reference.items()},
     })
     return {"dataset": dataset, "task": task, "source_target_type": source_target_type, "config": config,
-            "samples_by_reference": samples_by_reference, "fingerprint": fingerprint}
+            "samples_by_reference": samples_by_reference, "fingerprint": fingerprint,
+            "source_metric_parameters": state.get("metric_metadata", {}).get("parameters", {}),
+            "asr_explicit": bool(saved.get("asr"))}
 
 
 def _runtime(config, devices, cpu_threads):
@@ -145,14 +153,14 @@ def _runtime(config, devices, cpu_threads):
     devices = tuple(devices)
     if devices == ("cpu",):
         worker_count = min(config["runtime"]["metric_workers"], cpu_threads)
-        return {"metric_device": "cpu", "metric_dns_device": "cpu", "metric_workers": worker_count}, ()
+        return {**config["runtime"], "metric_device": "cpu", "metric_dns_device": "cpu", "metric_workers": worker_count}, ()
     if not devices or any(not device.startswith("cuda:") or not device[5:].isdigit() for device in devices):
         raise ValueError("评估设备须为一个 cpu 或多个 cuda:N")
     tokens = map_device_tokens([int(device[5:]) for device in devices], os.environ.get("CUDA_VISIBLE_DEVICES"))
-    return {"metric_device": "cuda", "metric_dns_device": "cpu", "metric_workers": len(tokens)}, tuple(tokens)
+    return {**config["runtime"], "metric_device": "cuda", "metric_dns_device": "cpu", "metric_workers": len(tokens)}, tuple(tokens)
 
 
-def _metric_names(metrics):
+def _metric_names(metrics, asr_models=None):
     """从已启用的评分项展开实际逐目标报告的指标名称。"""
     labels = {**SIGNAL_NAMES, "pesq": "WB-PESQ", "spksim": "SpkSim",
               "dnsmos": tuple(f"DNSMOS_{key}" for key in DNSMOS_NAMES),
@@ -161,6 +169,9 @@ def _metric_names(metrics):
     for switches in metrics.values():
         for name, enabled in switches.items():
             if enabled:
+                if name in {"wer", "cer"}:
+                    result.update(text_metric_name(name, model) for model in asr_models or ("whisper",))
+                    continue
                 label = labels.get(name, name.upper())
                 result.update((label,) if isinstance(label, str) else label)
     return result
@@ -172,7 +183,7 @@ def _read_csv(path):
         return list(csv.DictReader(stream))
 
 
-def _verify_reports(folder, samples, indexed, metrics, task):
+def _verify_reports(folder, samples, indexed, metrics, task, *, asr_models=None, reported_metrics=None):
     """核验每份配对和指标覆盖预测槽位、参考和转录，再纳入总体汇总。"""
     by_id = {sample["sample_id"]: sample for sample in samples}
     expected = {(key, index) for key, sample in by_id.items() for index in range(sample["target_count"])}
@@ -193,17 +204,24 @@ def _verify_reports(folder, samples, indexed, metrics, task):
     if set(matched) != expected or {(key[0], prediction) for key, prediction in matched.items()} != expected:
         raise ValueError("后处理配对未覆盖每个样本的全部目标与预测")
     rows = read_metric_rows(folder / "metrics.csv")
-    names = _metric_names(metrics)
+    names = set(reported_metrics) if reported_metrics is not None else _metric_names(metrics, asr_models)
     expected_scores = {(sample_id, target, name) for sample_id, target in expected for name in names}
     actual_scores = {(row["sample_id"], row["target_index"], row["metric"]) for row in rows}
     if len(rows) != len(expected_scores) or actual_scores != expected_scores or any(
             row["prediction_index"] != matched[(row["sample_id"], row["target_index"])] for row in rows):
         raise ValueError("后处理指标未覆盖全部启用指标或引用错误的预测槽位")
-    text_scores = {(row["sample_id"], row["target_index"]) for row in rows
-                   if row["metric"] in {"WER", "CER"} and row["status"] == "ok"}
+    text_scores = {(row["sample_id"], row["target_index"], identity[1] or "whisper_large") for row in rows
+                   if row["status"] == "ok" and (identity := text_metric_identity(row["metric"])) is not None}
     transcript_path = folder / "transcripts.csv"
     transcripts = _read_csv(transcript_path) if transcript_path.is_file() else []
-    if len(transcripts) != len(text_scores) or {(row["sample_id"], int(row["target_index"])) for row in transcripts} != text_scores or any(
+    def transcript_key(row):
+        """按实际 ASR 模型关联转录，同一模型的 WER 和 CER 共用文本。"""
+        model = row.get("asr_model") or "whisper_large"
+        if model == "legacy_whisper_large_v3":
+            model = "whisper_large"
+        return row["sample_id"], int(row["target_index"]), model
+
+    if len(transcripts) != len(text_scores) or {transcript_key(row) for row in transcripts} != text_scores or any(
             int(row["prediction_index"]) != matched[(row["sample_id"], int(row["target_index"]))] for row in transcripts):
         raise ValueError("后处理转录与有效 WER/CER 的目标及预测槽位不一致")
     return {"samples": len(samples), "predictions": len(matched), "metric_rows": len(rows),
@@ -239,6 +257,38 @@ def _write_overall(directory, states, source_target_type, reference_types):
             temporary = Path(temporary_dir) / "overall.txt"
             temporary.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
             temporary.replace(directory / "overall.txt")
+
+
+def migrated_postfilter_compatible(plan, output, state):
+    """核验迁移报告的原计算条件，允许纯报表或调度代码变更后继续复用完成态。"""
+    references = tuple(plan["samples_by_reference"])
+    if (state.get("inference_status") != "completed"
+            or set(state.get("evaluations", {})) != set(references)):
+        return False
+    manifest_sha256 = file_sha256(Path(output) / "model_output/outputs.csv")
+    for reference in references:
+        identity = {"schema": 1, "reference_type": reference,
+                    "plan_fingerprint": state["identity"]["evaluation_fingerprint"],
+                    "manifest_sha256": manifest_sha256}
+        try:
+            published = _read_published(Path(output) / "evaluations" / reference, identity)
+        except (OSError, ValueError):
+            return False
+        if published.get("report_migration", {}).get("scoring_contract") != 1:
+            return False
+        if published.get("annotation_sha256") != json_sha256(annotation_identity(plan["samples_by_reference"][reference])):
+            return False
+        if published.get("metric_metadata", {}).get("parameters", {}) != plan["source_metric_parameters"]:
+            return False
+        names = published.get("reported_metrics", ())
+        asr_models = {identity[1] or "whisper_large" for name in names
+                      if (identity := text_metric_identity(name)) is not None}
+        requested = set(plan["config"].get("asr", {}).get("models", ()))
+        if plan.get("asr_explicit") and any(plan["config"]["metrics"].get("text", {}).values()) and not requested <= asr_models:
+            return False
+        if set(names) != _metric_names(plan["config"]["metrics"], asr_models=asr_models):
+            return False
+    return True
 
 
 def evaluate_postfilter(plan, indexed, output_dir, *, devices, cpu_threads, on_progress=None, on_published=None):
@@ -291,7 +341,8 @@ def evaluate_postfilter(plan, indexed, output_dir, *, devices, cpu_threads, on_p
                 annotations = workers.evaluate(staged, "model", task, dataset, samples, indexed, on_progress=progress)
                 if any(config["metrics"]["text"].values()) and not (folder / "transcripts.csv").exists():
                     write_transcripts(folder / "transcripts.csv", [])
-                totals = _verify_reports(folder, samples, indexed, config["metrics"], task)
+                totals = _verify_reports(folder, samples, indexed, config["metrics"], task,
+                                         asr_models=config.get("asr", {}).get("models", ["whisper"]))
                 rebuild_summary(staged, dataset["name"], {"model": {
                     "evaluation_status": "completed", "evaluation_samples": samples,
                 }})

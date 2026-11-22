@@ -77,10 +77,17 @@ runtime:
   diffuse_max_retries: 10  # 保留素材与场景，仅重试扩散噪声渲染
   output_max_retries: 10  # 量化或到达保护失败时重选对应说话人片段
 
+cache:
+  enabled: true  # 跨数据集合成复用已校验素材索引
+  root: null  # 默认 /data/ssd1/yifei.yang/Datasets/SimMC/.cache
+  refresh: false  # true 强制重新检查并更新本次使用的索引
+
 evaluation:
   enabled: true  # 合成包含 test 时，发布清单后评估 Mic 0 混合
   min_free_vram_gib: 12.0  # 每张评估 GPU 的最低剩余显存，最多使用四张
   resource_root: null  # null 使用项目的 utils/evaluation/pretrained
+  metric_cpu_workers: 32  # 整轮 CPU 指标进程总预算，受可用 CPU 数限制
+  metric_prefetch_batches: 2  # 每张评估 GPU 的在途样本块数
 
 train:
   paths:

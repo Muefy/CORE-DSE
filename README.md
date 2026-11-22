@@ -53,11 +53,17 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 
 [cfg_synthesis_test_snr.yaml](configs/data/cfg_synthesis_test_snr.yaml) 固定四人，依次生成 `SNR-10dB`、`SNR-5dB`、`SNR0dB`、`SNR10dB` 四个独立测试集；其他声学、素材和根种子设置沿用人数实验。该批仅使用 Whisper 计算 mixture WER；mixture 自动评估默认不计算 CER。
 
+合成配置中的 `cache.enabled/root/refresh` 控制跨任务素材索引，默认启用，服务器缓存位于 `/data/ssd1/yifei.yang/Datasets/SimMC/.cache/corpus_indexes`。基础音频头按文件大小和修改时间增量更新，噪声划分、注册池与混合候选按实际依赖分别复用；SNR、混响、人数和阵列变化不会重复打开整库音频头。改随机种子只更新相关派生池，实际读取仍校验音频身份。首次建立持久缓存仍需全量检查一次，缓存不进入冻结快照或输入身份。
+
+mixture 报告保持现有目录及逐条评分文件，汇总内部按每种参考类型分别展示 `speaker_all` 和 `speaker_0`，后者固定原说话人索引 0；SpkSim、WER 按相同说话人范围汇总并跨参考类型复用。无参考指标只展示一次，分节为 `[non_intrusive]`，汇总 CSV 的 `speaker_scope` 用于区分两套统计。独立批次仍逐集合成、逐集评估。
+
 新评估的 `asr.models` 可选择 `[whisper]`、`[qwen]` 或 `[whisper, qwen]`，分别对应固定版本的 Whisper large-v3-turbo 和 Qwen3-ASR-0.6B；合成配置位于 `evaluation.asr`。每个模型的 WER、CER 共用一次转录，输出名称为 `WER (%, Whisper)`、`WER (%, Qwen)` 等，逐条与汇总均为百分数。汇总按参考总词数、字符数加权，`transcripts.csv` 的 `asr_model` 区分转录来源。
 
 ASR 在独立 `Conda_AALab_asr` 环境的持久子进程中批量运行，依赖见 [requirements-asr.txt](requirements-asr.txt)；主训练环境无需升级。`asr.python_executable` 可显式设置解释器，null 默认寻找同级环境，也可使用 `CORE_DSE_ASR_PYTHON`。在 [prepare_asr_resources.py](scripts/inference/prepare_asr_resources.py) 中准备本地权重后，评估仅离线读取并校验选中模型的资源。旧 `pretrained/wer/` 继续供历史冻结入口使用。新多 ASR 不会自动替换正在运行的冻结训练队列。
 
 `runtime.metric_batch_size` 控制评估进程的样本预读块，`asr.batch_size` 和 `max_batch_seconds` 限制 ASR 的波形批量。SpkSim、UTMOS 仅对等长完整波形组批，NISQA 保留逐条特征并用真实窗口掩码组批；显存不足会缩小批次，计时与实际批量记录在评估运行信息中。
+
+`runtime.metric_cpu_workers` 是整轮 CPU 指标预算，服务器默认 32，并受进程可用 CPU 和 cgroup 限制；不是每张 GPU 各 32。每卡保留一个神经指标进程，CPU 子进程以单线程计算 PESQ、ESTOI 和 CPU DNSMOS。`metric_prefetch_batches` 默认 2，使有界样本块的 CPU 与 GPU 计算重叠，ASR 默认仍使用 4 条／40 秒。PESQ 参考资格沿用参考自比较定义，按波形内容、采样率和实现版本缓存于 `.cache/pesq_reference`，不以跳过检查改变统计口径。
 
 素材选择会检查实际读取窗口。噪声窗口静音时由 `annotation.noise_max_retries` 限制重选次数；混合语音在同一说话人内用 `speech_max_retries` 重选完整词窗口；注册窗口用 `enrollment_max_retries` 检查真实内容及所选 WAV 编码后的能量，仍保持注册录音与混合录音互斥。`runtime.sample_max_retries` 只处理既定场景的 RIR 渲染，`diffuse_max_retries` 独立处理扩散噪声渲染；`output_max_retries` 处理目标量化静音或末词到达越界，只重选对应说话人的片段。重试耗尽会明确失败，文件身份变化、解码错误、配置错误及写盘错误不会作为静音候选跳过。
 
@@ -118,6 +124,8 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 `model_output/transcripts.csv` 保存 WER 或 CER 成功计算时的参考文本和 ASR 转录，每条样本和目标占一行。配对字段沿用 `target_mapping.csv`，`speaker_index` 对应数据集中原始的说话人序号。CER 默认关闭，开启后复用同一 ASR 转写，以归一化后去掉空格的字符计数。
 
 逐目标指标与汇总按 PESQ、ESTOI、SDR 系列、SpkSim、WER、CER、SAR、SIR、DNSMOS 系列、UTMOS、NISQA、SRMR 排列。NISQA 仅报告总体 MOS，模型及其预处理保持不变。mixture 自动评估不报告 SDR、SDRi 和 CER，保留 SI-SDR 与 WER。WER 和 CER 分别按总编辑次数除以总参考词数或字符数汇总。`summary.txt` 保留四位小数，`overall.txt` 展示主模型总体结果，其中 ESTOI、WER 和 CER 使用百分数，带单位的信号指标标注 dB，数值保留两位小数。
+
+[maintain_results.py](scripts/maintenance/maintain_results.py) 使用 `args` 预检或执行旧实验改名、报告迁移和临时清理，默认 `dry_run: true`。报告按指定 YAML 的 `metrics` 开关整理已有记录，缺失项列清单而不补算；旧 Large-v3 记为 `WER (%, whisper_large)`，Turbo 为 `WER (%, Whisper)`，Qwen 为 `WER (%, Qwen)`，原转录文本与计算来源保留。报告校验、计数和后处理总体汇总同步更新，运行中的结果延后处理。旧实验改名只调整目录分类与可变路径记录，不改冻结模型模块、源码或权重。
 
 ### 定向模型与旧版本参数
 

@@ -1305,9 +1305,6 @@ class ConditionFusionBlock(nn.Module):
         return self.lgm(x) if self.lgm is not None else x
 
 
-
-
-
 class CoarseExtractorBranch(nn.Module):
     """将已编码方向条件注入多个独立 条件融合块。
 
@@ -1519,7 +1516,6 @@ class CORE(nn.Module):
         sample_rate: int = 16000,
         n_channels: int = 6,
         *,
-
         # 粗提取器（CE）分支
         use_spectral_branch: bool = True,
         spectral_input_type: str = "multi_ri",
@@ -1528,16 +1524,14 @@ class CORE(nn.Module):
         use_ipd_branch: bool = True,
         ipd_num_blocks: int = 1,
         ipd_ce_hidden_dim: int = 64,
-
         # 方向编码与条件融合
         encoding_type: str = "spherical_harmonic",
-        spherical_order: int = 5,
+        spherical_order: int = 7,
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
         condition_fusion_type: str = "tf_gca",
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
-
         # 局部门控模块（LGM）
         use_lgm: bool = True,
         ffn_multiplier: float = 1.0,
@@ -1545,10 +1539,9 @@ class CORE(nn.Module):
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         conv_groups: int | None = 16,
-        projection_groups: int = 1,
+        projection_groups: int = 2,
         use_channel_shuffle: bool = False,
         dropout: float = 0.0,
-
         # 精细增强器（FE）
         fe_projection_dim: int | None = None,
         ftjnf_n_lstm_hidden1: int = 256,

@@ -276,6 +276,28 @@ def _retain_completed_audio(run_dir, options, limit, *, legacy_layout=False):
             write_yaml(config_path, OmegaConf.to_container(saved, resolve=False))
 
 
+def _frozen_count_parameter(experiment):
+    """只读冻结 forward 声明，恢复分离模型是否接受显式目标数量。"""
+    information = read_json(Path(experiment) / "codes/experiment_info.json")
+    module, _, name = information["model_class"].rpartition(".")
+    source = Path(experiment) / "codes" / (module.replace(".", "/") + ".py")
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    for declaration in tree.body:
+        if isinstance(declaration, ast.ClassDef) and declaration.name == name:
+            forward = next((item for item in declaration.body
+                            if isinstance(item, ast.FunctionDef) and item.name == "forward"), None)
+            if forward is None:
+                raise ValueError("冻结分离模型未直接声明 forward，无法安全推断目标数量接口")
+            positional = list(forward.args.args)
+            defaults = [None] * (len(positional) - len(forward.args.defaults)) + list(forward.args.defaults)
+            for argument, default in zip(positional + list(forward.args.kwonlyargs),
+                                         defaults + list(forward.args.kw_defaults)):
+                if argument.arg == "target_count":
+                    return {"required": default is None}
+            return None
+    raise ValueError("冻结源码缺少记录中的分离模型类")
+
+
 def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replace_sections=None,
                         on_started=None, on_event=None, device_context=None, tool="inference", reuse_completed_predictions=False,
                         dse_doa_entry=None):
@@ -284,8 +306,13 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
     process, known, identity = None, {}, None
     display = ProgressDisplay() if tool == "inference" else None
     try:
-        experiment = Path(experiment_dir).expanduser().resolve()
+        experiment = absolute_path(experiment_dir, Path.cwd())
         entry, inference = _frozen_entry(experiment, kind=tool)
+        if tool == "inference" and dse_doa_entry is None and not inference.get("supports_parallel_metrics"):
+            current_entry = Path(__file__).resolve().parents[2] / "scripts/inference" / inference["entry"]
+            if not current_entry.is_file():
+                raise ValueError("当前项目缺少兼容的推理入口，无法使用新版评估协调器")
+            dse_doa_entry = current_entry
         path = Path(config_path).expanduser().resolve() if config_path is not None else experiment / "codes" / inference["config"]
         options = read_inference_options(path, overrides, replace_sections)
         legacy_retention = (tool == "inference" and dse_doa_entry is None
@@ -334,6 +361,13 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
                     "execution_device": execution, "reuse_completed_predictions": reuse_completed_predictions}
             if dse_doa_entry is not None:
                 spec["dse_worker_output"] = worker_output
+                training_task = read_json(experiment / "codes/experiment_info.json").get("task")
+                if training_task is None:
+                    import yaml
+
+                    training_task = yaml.safe_load((experiment / "config.yaml").read_text(encoding="utf-8"))["task"]
+                if training_task == "separation":
+                    spec["frozen_count_parameter"] = _frozen_count_parameter(experiment)
             if display is not None:
                 spec["progress_file"] = str(folder / "progress.jsonl")
             spec_path = folder / "job.json"
@@ -370,7 +404,12 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
                 from utils.evaluation.evaluation_output import normalize_nisqa_reports
 
                 for dataset in options["datasets"]:
-                    normalize_nisqa_reports(Path(result["run_dir"]) / dataset["name"])
+                    directory = Path(result["run_dir"]) / dataset["name"]
+                    normalize_nisqa_reports(directory)
+                    from utils.evaluation.report_migration import migrate_reports
+
+                    if options.get("mode") != "infer":
+                        migrate_reports(directory, OmegaConf.to_container(options["metrics"], resolve=True), dry_run=False)
     except KeyboardInterrupt:
         if identity is not None:
             collect_processes(identity, known)
@@ -420,7 +459,7 @@ def inference_entry_main(entry_path, model_class, expected_task, config_path, ov
 
         return execute_frozen_inference(entry, model_class, expected_task, job.get("config_path", config_path),
                                         overrides=overrides, replace_sections=replace_sections, job=job, probe_class=probe_class)
-    if expected_task in DSE_TASKS | {"doa_separation"} and "dse_worker_output" in job:
+    if "dse_worker_output" in job:
         from utils.inference.inference_engine import execute_frozen_inference
 
         recorded_entry, _ = _frozen_entry(Path(job["experiment_dir"]))
@@ -436,8 +475,10 @@ def inference_entry_main(entry_path, model_class, expected_task, config_path, ov
             return _launch_frozen_tool(experiment, config_path, overrides, replace_sections, dse_doa_entry=entry)
         if saved_task != expected_task:
             raise ValueError(f"项目推理入口任务 {expected_task} 与目标实验 {saved_task} 不一致")
+        information = read_json(experiment / "codes" / "experiment_info.json")
+        if not information.get("inference", {}).get("supports_parallel_metrics"):
+            return _launch_frozen_tool(experiment, config_path, overrides, replace_sections, dse_doa_entry=entry)
         if saved_task in DSE_TASKS:
-            information = read_json(experiment / "codes" / "experiment_info.json")
             needs_current_metrics = ("asr" in options or "metric_batch_size" in options.get("runtime", {}))
             if needs_current_metrics and not information.get("inference", {}).get("supports_multi_asr"):
                 return _launch_frozen_tool(experiment, config_path, overrides, replace_sections, dse_doa_entry=entry)

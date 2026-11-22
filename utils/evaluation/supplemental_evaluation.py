@@ -154,7 +154,14 @@ def _score_batch(dataset, samples, pairs, suite, task, batch_size):
             requests.extend((waveform, sample["sample_rate"], [sample["speaker_references"][index]])
                             for index, waveform in enumerate(prediction))
         try:
+            paired_requests = [(waveform, None if audio[1] is None else audio[1][index], sample["sample_rate"])
+                               for sample, audio in zip(chunk, prepared)
+                               for index, waveform in enumerate(audio[2])]
+            scene_requests = [(waveform, sample["sample_rate"])
+                              for sample, audio in zip(chunk, prepared) for waveform in audio[2]]
+            ticket = suite.prepare_cpu_batch(paired_requests, scene_requests)
             suite.prepare_batch(requests)
+            suite.activate_cpu_batch(ticket)
             for sample, audio in zip(chunk, prepared):
                 rows.extend(_score_sample(dataset, sample, pairs[sample["sample_id"]], suite, task, prepared=audio))
         finally:

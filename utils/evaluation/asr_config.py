@@ -38,15 +38,15 @@ def normalize_asr_config(options=None):
     unknown = set(supplied) - {"models", "batch_size", "max_batch_seconds", "python_executable"}
     if unknown:
         raise ValueError(f"未知 ASR 配置：{sorted(unknown)}")
-    models = supplied.get("models", ["whisper", "qwen"])
+    models = supplied.get("models", ["whisper"])
     if (not isinstance(models, Sequence) or isinstance(models, (str, bytes)) or not models
             or any(not isinstance(name, str) or name not in ASR_MODEL_SPECS for name in models)
             or len(set(models)) != len(models)):
         raise ValueError("asr.models 必须是 whisper、qwen 组成的非空无重复列表")
-    batch_size = supplied.get("batch_size", 8)
+    batch_size = supplied.get("batch_size", 4)
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("asr.batch_size 必须为正整数")
-    seconds = supplied.get("max_batch_seconds", 80.0)
+    seconds = supplied.get("max_batch_seconds", 40.0)
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds < float("inf"):
         raise ValueError("asr.max_batch_seconds 必须为有限正数")
     interpreter = supplied.get("python_executable")

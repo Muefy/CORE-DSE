@@ -1,4 +1,4 @@
-"""批量预计算神经指标并逐目标评分，NISQA 仅发布总体 MOS 及其失败状态。"""
+"""重叠 CPU 指标进程池与 GPU 神经评分，复用参考资格并统一逐目标记录。"""
 
 import copy
 import hashlib
@@ -11,7 +11,9 @@ import numpy as np
 import torch
 
 from utils.evaluation.asr_config import normalize_asr_config
+from utils.evaluation.cpu_metrics import CPUScoreError, CPUScorePool, calculate_cpu_pair, calculate_cpu_scene, paired_key
 from utils.evaluation.evaluation_output import text_metric_name
+from utils.evaluation.pesq_reference_cache import cached_reference_status
 from utils.evaluation.validation_metrics import match_predictions
 
 
@@ -56,8 +58,9 @@ class MetricSuite:
 
     def __init__(self, metrics, resource_root, device="cpu", has_targets=True,
                  has_multiple_targets=True, *, has_enrollment=True, has_transcript=True, cpu_threads=None, dns_device=None,
-                 asr=None, metric_batch_size=8):
-        """校验布尔开关、依赖和共享权重，提前构造需要复用的评估模型。"""
+                 asr=None, metric_batch_size=8, metric_cpu_workers=32, metric_prefetch_batches=2,
+                 metric_cpu_worker_budget=None):
+        """初始化常驻模型、当前 CPU 份额和预读上限，整轮预算单独用于一致性记录。"""
         self.metrics = copy.deepcopy(DEFAULT_METRICS)
         if metrics is not None:
             if not isinstance(metrics, dict) or set(metrics) - set(self.metrics):
@@ -84,6 +87,13 @@ class MetricSuite:
         if type(metric_batch_size) is not int or metric_batch_size < 1:
             raise ValueError("metric_batch_size 必须为正整数")
         self.metric_batch_size = metric_batch_size
+        if type(metric_prefetch_batches) is not int or metric_prefetch_batches < 1:
+            raise ValueError("metric_prefetch_batches 必须为正整数")
+        self.metric_prefetch_batches = metric_prefetch_batches
+        self.metric_cpu_worker_budget = metric_cpu_workers if metric_cpu_worker_budget is None else metric_cpu_worker_budget
+        self._cpu_pool = CPUScorePool(metric_cpu_workers)
+        self._cpu_active = {"pairs": {}, "references": {}, "scenes": {}}
+        self._cpu_dns = dns_device.type == "cpu"
         self._batch_results, self._timings = {}, {}
         self._pesq_eligibility = {}
         self.dependencies["torch"] = _version("torch")
@@ -162,10 +172,67 @@ class MetricSuite:
     def clear_batch(self):
         """释放当前块的预测与特征缓存，注册嵌入缓存继续跨块复用。"""
         self._batch_results.clear()
+        self._cpu_active = {"pairs": {}, "references": {}, "scenes": {}}
+
+    def prepare_cpu_batch(self, paired_requests, scene_requests=()):
+        """异步提交当前块的波形参考和场景 CPU 指标，返回可稍后激活的有界任务票据。"""
+        ticket = {"pairs": {}, "references": {}, "scenes": {}}
+        options = self.metrics["perceptual"]
+        if any(options.values()):
+            for estimate, reference, sample_rate in paired_requests:
+                if reference is None:
+                    continue
+                estimate = np.ascontiguousarray(estimate, dtype=np.float32)
+                reference = np.ascontiguousarray(reference, dtype=np.float32)
+                key = paired_key(estimate, reference, sample_rate)
+                if key not in ticket["pairs"]:
+                    future = self._cpu_pool.submit(calculate_cpu_pair, estimate, reference, sample_rate, options)
+                    ticket["pairs"][key] = future
+                    ticket["references"].setdefault(self._waveform_key(reference, sample_rate), future)
+        if self._cpu_dns and self.metrics["non_intrusive"]["dnsmos"]:
+            for waveform, sample_rate in scene_requests:
+                waveform = np.ascontiguousarray(waveform, dtype=np.float32)
+                key = self._waveform_key(waveform, sample_rate)
+                if key not in ticket["scenes"]:
+                    ticket["scenes"][key] = self._cpu_pool.submit(
+                        calculate_cpu_scene, waveform, sample_rate, str(self.resource_root))
+        return ticket
+
+    def activate_cpu_batch(self, ticket):
+        """在本块 GPU 预计算后切换对应的 CPU 任务，避免覆盖尚未消费的下一块。"""
+        self._cpu_active = ticket
+
+    def _cpu_payload(self, future):
+        """回收异步结果，每个任务的计算与等待时间只记一次。"""
+        started = time.perf_counter()
+        result = future.result()
+        if not getattr(future, "_core_timing_recorded", False):
+            future._core_timing_recorded = True
+            for name, seconds in result["timings"].items():
+                record = self._timings.setdefault(name, {"seconds": 0.0, "groups": 0, "waveforms": 0})
+                record["seconds"] += seconds
+                record["groups"] += 1
+                record["waveforms"] += 1
+            waiting = self._timings.setdefault("CPU_wait", {"seconds": 0.0, "groups": 0})
+            waiting["seconds"] += time.perf_counter() - started
+            waiting["groups"] += 1
+            eligibility = result["values"].get("eligibility", {}).get("value")
+            if eligibility is not None:
+                cache = self._timings.setdefault("PESQ_reference_cache", {"hits": 0, "misses": 0})
+                cache["hits" if eligibility[2] else "misses"] += 1
+        return result["values"]
+
+    @staticmethod
+    def _cpu_value(entry):
+        """将 CPU 指标错误恢复为可由统一评分接口记录的异常。"""
+        if entry["error"] is not None:
+            raise CPUScoreError(entry["error"])
+        return entry["value"]
 
     def performance(self):
         """返回累计阶段耗时、分模型加载时间及参与计算的波形数量。"""
         result = copy.deepcopy(self._timings)
+        result["CPU_workers"] = {"count": self._cpu_pool.workers}
         asr = self.speech_metrics.get("asr")
         statistics = getattr(asr, "statistics", {})
         for model in getattr(asr, "models", ()):
@@ -178,12 +245,15 @@ class MetricSuite:
 
     def _timed_batch(self, name, calculate, count):
         """记录含预处理和数据回传的批次耗时，不增加逐条终端输出。"""
-        started = time.perf_counter()
         if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
             torch.cuda.reset_peak_memory_stats(self.device)
+        started = time.perf_counter()
         try:
             return calculate()
         finally:
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
             record = self._timings.setdefault(name, {"seconds": 0.0, "groups": 0, "waveforms": 0, "peak_memory_bytes": 0})
             record["seconds"] += time.perf_counter() - started
             record["groups"] += 1
@@ -267,6 +337,7 @@ class MetricSuite:
         asr = self.speech_metrics.get("asr")
         if asr is not None:
             asr.close()
+        self._cpu_pool.close()
         self.clear_batch()
 
     def _resource(self, relative):
@@ -282,6 +353,8 @@ class MetricSuite:
         return copy.deepcopy({
             "metrics": self.metrics, "device": str(self.device), "resource_root": str(self.resource_root),
             "asr": self.asr_config, "metric_batch_size": self.metric_batch_size,
+            "metric_cpu_workers": self.metric_cpu_worker_budget,
+            "metric_prefetch_batches": self.metric_prefetch_batches,
             "resources": self.resources, "dependencies": self.dependencies,
             "speech_metrics": {name: implementation.metadata() for name, implementation in self.speech_metrics.items()},
             "dnsmos_device": self.dnsmos.device if self.metrics["non_intrusive"]["dnsmos"] else None,
@@ -312,8 +385,8 @@ class MetricSuite:
     def _signal(self, name, estimate, reference):
         """按固定参数计算一项信号指标，复用 improvement 的基础分数。"""
         if name == "sdr":
-            return self.functions[name](estimate, reference, **BSS_PARAMETERS)
-        return self.functions[name](estimate, reference, zero_mean=True)
+            return self._timed_batch("SDR", lambda: self.functions[name](estimate, reference, **BSS_PARAMETERS), 1)
+        return self._timed_batch("SI-SDR", lambda: self.functions[name](estimate, reference, zero_mean=True), 1)
 
     def _paired(self, name, estimate, reference, mixture_channel_waveform, sample_rate, *, enhanced_scores=None):
         """在同一目标内复用增强基础分数，PESQ 转采样仅用于该项。"""
@@ -325,6 +398,9 @@ class MetricSuite:
                 enhanced = self._signal(base, estimate, reference)
             return enhanced - self._signal(base, mixture_channel_waveform, reference) if improvement else enhanced
         if name == "pesq":
+            future = self._cpu_active["pairs"].get(paired_key(estimate.cpu().numpy(), reference.cpu().numpy(), sample_rate))
+            if future is not None:
+                return self._cpu_value(self._cpu_payload(future)["pesq"])
             if sample_rate not in {8000, 16000}:
                 if sample_rate < 16000:
                     raise ValueError("PESQ 仅支持8000Hz或不低于16000Hz的输入")
@@ -333,24 +409,43 @@ class MetricSuite:
                 estimate = torch.from_numpy(librosa.resample(estimate.cpu().numpy(), orig_sr=sample_rate, target_sr=16000))
                 reference = torch.from_numpy(librosa.resample(reference.cpu().numpy(), orig_sr=sample_rate, target_sr=16000))
                 sample_rate = 16000
-            return self.functions["pesq"](estimate, reference, sample_rate, "wb" if sample_rate == 16000 else "nb")
-        return self.functions["estoi"](estimate, reference, sample_rate, extended=True)
+            phase = "PESQ_reference" if getattr(self, "_pesq_check_active", False) else "PESQ"
+            return self._timed_batch(phase, lambda: self.functions["pesq"](
+                estimate, reference, sample_rate, "wb" if sample_rate == 16000 else "nb"), 1)
+        future = self._cpu_active["pairs"].get(paired_key(estimate.cpu().numpy(), reference.cpu().numpy(), sample_rate))
+        if future is not None:
+            return self._cpu_value(self._cpu_payload(future)["estoi"])
+        return self._timed_batch("ESTOI", lambda: self.functions["estoi"](estimate, reference, sample_rate, extended=True), 1)
 
     def _reference_pesq_status(self, target, sample_rate):
         """用同一 PESQ 数值实现预检参考资格，预测变化不改变资格集合。"""
         values = target.detach().cpu().numpy()
+        future = self._cpu_active["references"].get(self._waveform_key(values, sample_rate))
+        if future is not None:
+            entry = self._cpu_payload(future)["eligibility"]
+            if entry["error"] is not None:
+                raise RuntimeError(f"PESQ 参考资格预检失败：{entry['error']}")
+            eligible, reason, _ = entry["value"]
+            return eligible, reason
         key = sample_rate, values.size, hashlib.sha256(values.tobytes()).hexdigest()
         if key not in self._pesq_eligibility:
-            try:
-                value = float(self._paired("pesq", target, target, target, sample_rate))
-                if not np.isfinite(value):
-                    raise RuntimeError("PESQ 参考自比较返回非有限值")
-                status = True, ""
-            except self._pesq_reference_errors as error:
-                status = False, f"参考无 PESQ 资格：{type(error).__name__}: {error}"
-            except Exception as error:
-                raise RuntimeError(f"PESQ 参考资格预检失败：{error}") from error
-            self._pesq_eligibility[key] = status
+            def calculate():
+                """保持原始参考自比较规则，未知异常不进入持久缓存。"""
+                self._pesq_check_active = True
+                try:
+                    value = float(self._paired("pesq", target, target, target, sample_rate))
+                    if not np.isfinite(value):
+                        raise RuntimeError("PESQ 参考自比较返回非有限值")
+                    return True, ""
+                except self._pesq_reference_errors as error:
+                    return False, f"参考无 PESQ 资格：{type(error).__name__}: {error}"
+                except Exception as error:
+                    raise RuntimeError(f"PESQ 参考资格预检失败：{error}") from error
+                finally:
+                    self._pesq_check_active = False
+
+            eligible, reason, _ = cached_reference_status(values, sample_rate, calculate)
+            self._pesq_eligibility[key] = eligible, reason
         return self._pesq_eligibility[key]
 
     @staticmethod
@@ -474,7 +569,7 @@ class MetricSuite:
                         enhanced_scores[name] = value
                     records.append(record)
                 except Exception as error:
-                    records.append(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}"))
+                    records.append(self._record(target, label, status="failed", reason=getattr(error, "metric_reason", f"{type(error).__name__}: {error}")))
         return records
 
     def _non_intrusive_records(self, target, waveform, estimate, sample_rate):
@@ -492,7 +587,9 @@ class MetricSuite:
             try:
                 with torch.inference_mode():
                     if name == "dnsmos":
-                        result = self.dnsmos(waveform, sample_rate)
+                        future = self._cpu_active["scenes"].get(self._waveform_key(waveform, sample_rate))
+                        result = (self._cpu_value(self._cpu_payload(future)["dnsmos"]) if future is not None
+                                  else self._timed_batch("DNSMOS", lambda: self.dnsmos(waveform, sample_rate), 1))
                         values = [result[key] for key in DNSMOS_NAMES]
                     elif name == "nisqa":
                         result = self._batch_value(waveform, sample_rate, "nisqa", lambda: self.nisqa(waveform, sample_rate))
@@ -501,10 +598,11 @@ class MetricSuite:
                         values = [self._batch_value(waveform, sample_rate, "utmos",
                             lambda: self.speech_metrics["utmos"](waveform, sample_rate))]
                     else:
-                        values = [self.functions["srmr"](estimate.to(self.device), sample_rate, **SRMR_PARAMETERS)]
+                        values = [self._timed_batch("SRMR", lambda: self.functions["srmr"](
+                            estimate.to(self.device), sample_rate, **SRMR_PARAMETERS), 1)]
                 records.extend(self._record(target, label, value) for label, value in zip(labels, values))
             except Exception as error:
-                records.extend(self._record(target, label, status="failed", reason=f"{type(error).__name__}: {error}") for label in labels)
+                records.extend(self._record(target, label, status="failed", reason=getattr(error, "metric_reason", f"{type(error).__name__}: {error}")) for label in labels)
         return records
 
     def evaluate_mixture(self, mixture, targets_by_type, sample_rate, speaker_references):

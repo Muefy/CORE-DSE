@@ -1916,7 +1916,7 @@ class CORE(nn.Module):
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         conv_groups: int | None = 16,
-        projection_groups: int = 2,
+        projection_groups: int = 1,
         use_channel_shuffle: bool = False,
         dropout: float = 0.0,
 

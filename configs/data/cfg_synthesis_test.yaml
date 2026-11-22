@@ -77,16 +77,23 @@ runtime:
   diffuse_max_retries: 10  # 扩散噪声渲染重试上限
   output_max_retries: 10  # 音频发布前的素材重试上限
 
+cache:
+  enabled: true  # 跨数据集合成复用已校验素材索引
+  root: null  # 默认 /data/ssd1/yifei.yang/Datasets/SimMC/.cache
+  refresh: false  # true 强制重新检查并更新本次使用的索引
+
 evaluation:
   enabled: true  # 合成完成后评估 mixture
   min_free_vram_gib: 12.0  # 允许有计算进程，按剩余显存选最多四卡
   resource_root: null  # 使用项目共享评估资源
   metric_batch_size: 8  # 每个评估进程预读样本数
   asr:
-    models: [whisper, qwen]  # 分别计算两种 ASR 的 WER 与 CER
-    batch_size: 8  # 最大 ASR 音频路数
-    max_batch_seconds: 80.0  # 每批总音频时长上限
+    models: [whisper]  # 默认只计算 Whisper WER，可显式添加 qwen
+    batch_size: 4  # 最大 ASR 音频路数
+    max_batch_seconds: 40.0  # 每批总音频时长上限
     python_executable: null  # 默认独立 Conda_AALab_asr 解释器
+  metric_cpu_workers: 32  # 整轮 CPU 指标进程总预算，受可用 CPU 数限制
+  metric_prefetch_batches: 2  # 每张评估 GPU 的在途样本块数
 
 test:
   paths:

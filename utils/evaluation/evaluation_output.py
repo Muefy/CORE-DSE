@@ -35,7 +35,7 @@ METRIC_ORDER = (
 _METRIC_RANKS = {name.casefold(): index for index, name in enumerate(METRIC_ORDER)}
 _METRIC_RANKS.update({"wb-pesq": 0, "nb-pesq": 0})
 _DECIBEL_METRICS = {"SDR", "SDRi", "SI-SDR", "SI-SDRi", "SAR", "SIR"}
-_ASR_LABELS = {"whisper": "Whisper", "qwen": "Qwen"}
+_ASR_LABELS = {"whisper_large": "whisper_large", "whisper": "Whisper", "qwen": "Qwen"}
 _NISQA_DETAIL_METRICS = frozenset({
     "NISQA_NOISINESS", "NISQA_DISCONTINUITY", "NISQA_COLORATION", "NISQA_LOUDNESS",
 })
@@ -45,7 +45,7 @@ _NISQA_DETAIL_PATTERN = re.compile(
 )
 _NISQA_MOS_PATTERN = re.compile(r"(?<![A-Za-z0-9_])NISQA_MOS(?![A-Za-z0-9_])", re.IGNORECASE)
 _MIXTURE_EXCLUDED_METRIC = re.compile(
-    r"(?:SDRi?(?:\s*\(\s*dB\s*\))?|CER(?:\s*\(\s*%(?:\s*,\s*(?:Whisper|Qwen))?\s*\))?)",
+    r"(?:SDRi?(?:\s*\(\s*dB\s*\))?|CER(?:\s*\(\s*%(?:\s*,\s*(?:whisper_large|Whisper|Qwen))?\s*\))?)",
     re.IGNORECASE,
 )
 _MIXTURE_EXCLUDED_LINE = re.compile(
@@ -76,7 +76,7 @@ def text_metric_identity(metric):
     name = str(metric).strip()
     if name.casefold() in _REFERENCE_COUNTS:
         return name.casefold(), None, 1.0
-    match = re.fullmatch(r"(WER|CER)\s*\(\s*%\s*,\s*(Whisper|Qwen)\s*\)", name, re.IGNORECASE)
+    match = re.fullmatch(r"(WER|CER)\s*\(\s*%\s*,\s*(whisper_large|Whisper|Qwen)\s*\)", name, re.IGNORECASE)
     return None if match is None else (match[1].casefold(), match[2].casefold(), 100.0)
 
 
@@ -85,7 +85,7 @@ def _metric_sort_key(metric):
     name = str(metric).casefold()
     text = text_metric_identity(metric)
     if text is not None:
-        return _METRIC_RANKS[text[0]], {None: -1, "whisper": 0, "qwen": 1}[text[1]], name
+        return _METRIC_RANKS[text[0]], {None: -1, "whisper_large": 0, "whisper": 1, "qwen": 2}[text[1]], name
     return _METRIC_RANKS.get(name, len(METRIC_ORDER)), 0, name
 
 
@@ -117,8 +117,8 @@ def split_transcript_rows(rows):
         if any(not isinstance(row.get(name), str) for name in ("reference_transcript", "asr_transcript")):
             raise ValueError(f"{row['metric']} 原始转录字段不完整：{row['sample_id']}，目标 {row['target_index']}")
         transcript = {field: row.get(field) for field in TRANSCRIPT_FIELDS}
-        model = identity[1] or "legacy_whisper_large_v3"
-        if row.get("asr_model") not in (None, model):
+        model = identity[1] or "whisper_large"
+        if row.get("asr_model") not in (None, model, "legacy_whisper_large_v3" if model == "whisper_large" else model):
             raise ValueError(f"文本指标的模型标识不一致：{row['metric']}/{row['asr_model']}")
         transcript["asr_model"] = model
         key = row["sample_id"], int(row["target_index"]), model
@@ -133,7 +133,8 @@ def split_transcript_rows(rows):
 
 def write_transcripts(path, transcripts):
     """核对样本、目标及识别器组合唯一，并兼容旧转录的模型标识。"""
-    rows = [{**row, "asr_model": row.get("asr_model") or "legacy_whisper_large_v3"} for row in transcripts]
+    rows = [{**row, "asr_model": ("whisper_large" if row.get("asr_model") in (None, "", "legacy_whisper_large_v3")
+                                else row["asr_model"])} for row in transcripts]
     targets = {(row["sample_id"], int(row["target_index"]), row["asr_model"]) for row in rows}
     if len(targets) != len(rows):
         raise ValueError("逐目标转录包含重复的 sample_id、target_index 和 asr_model")
@@ -293,6 +294,67 @@ def rebuild_summary(dataset_dir, dataset_name, output_states):
         rows = read_metric_rows(path)
         summaries.extend({"output_name": name, **row} for row in summarize_metrics(dataset_name, samples, rows))
     write_summary(directory, summaries)
+
+
+def write_mixture_reports(directory, dataset_name, samples, paired, scene, speaker, transcripts):
+    """保持原目录，按参考类型及 speaker_all/speaker_0 生成完整混合报告。"""
+    directory = Path(directory)
+    shared = directory / "metrics" / "shared"
+    shared.mkdir(parents=True, exist_ok=True)
+    scene, speaker = ordered_metric_rows(scene), ordered_metric_rows(speaker)
+    write_csv(shared / "scene_metrics.csv", scene, METRIC_FIELDS)
+    write_csv(shared / "speaker_metrics.csv", speaker, METRIC_FIELDS)
+    write_transcripts(shared / "transcripts.csv", transcripts)
+    fields = (*SUMMARY_FIELDS, "scope", "speaker_scope")
+    sections, shared_rows = [], []
+
+    def summary(entries, source, output, scope, speaker_scope):
+        """维持原混合平均与文本微平均规则，补充报告分组标签。"""
+        return _ordered_summary_rows([
+            {"output_name": output, "scope": scope, "speaker_scope": speaker_scope, **row}
+            for row in summarize_metrics(dataset_name, source, entries)
+        ]) if entries else []
+
+    speaker_summaries = {}
+    for speaker_scope in ("speaker_all", "speaker_0"):
+        source = samples if speaker_scope == "speaker_all" else [dict(sample, target_count=1) for sample in samples]
+        selected = speaker if speaker_scope == "speaker_all" else [row for row in speaker if int(row["target_index"]) == 0]
+        speaker_summaries[speaker_scope] = summary(selected, source, "shared", "speaker_reference", speaker_scope)
+        shared_rows.extend(speaker_summaries[speaker_scope])
+    for kind, entries in paired.items():
+        folder = directory / "metrics" / kind
+        folder.mkdir(parents=True, exist_ok=True)
+        entries = ordered_metric_rows(entries)
+        write_csv(folder / "metrics.csv", entries, METRIC_FIELDS)
+        rows = []
+        for speaker_scope in ("speaker_all", "speaker_0"):
+            source = samples if speaker_scope == "speaker_all" else [dict(sample, target_count=1) for sample in samples]
+            selected = entries if speaker_scope == "speaker_all" else [row for row in entries if int(row["target_index"]) == 0]
+            combined = [*summary(selected, source, kind, "waveform_reference", speaker_scope),
+                        *[dict(row, output_name=kind) for row in speaker_summaries[speaker_scope]]]
+            combined = _ordered_summary_rows(combined)
+            rows.extend(combined)
+            sections.append((f"{kind} | {speaker_scope}", combined))
+        write_csv(folder / "summary.csv", rows, fields)
+    scene_samples = [dict(sample, target_count=1) for sample in samples]
+    scene_summary = summary(scene, scene_samples, "shared", "non_intrusive", "")
+    shared_rows.extend(scene_summary)
+    write_csv(shared / "summary.csv", shared_rows, fields)
+    sections.append(("non_intrusive", scene_summary))
+    detail, overall = [], []
+    for heading, rows in sections:
+        detail.append(f"[{heading}]")
+        overall.append(f"[{heading}]")
+        for row in rows:
+            detail.append(f"targets={row['target_count']} speakers={row['num_speakers']} | "
+                          f"{row['metric']}: {_format_metric_value(row['mean'], 4)}")
+            if str(row["target_count"]) == str(row["num_speakers"]) == "all":
+                label, scale = _overall_metric_label(row["metric"])
+                overall.append(f"{label}: {_format_metric_value(row['mean'], 2, scale)}")
+        detail.append("")
+        overall.append("")
+    (directory / "summary.txt").write_text("\n".join(detail).rstrip() + "\n", encoding="utf-8")
+    (directory / "overall.txt").write_text("\n".join(overall).rstrip() + "\n", encoding="utf-8")
 
 
 def normalize_nisqa_reports(dataset_dir, *, mixture=False):

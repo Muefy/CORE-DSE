@@ -364,6 +364,7 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
             "supports_cer": True,
             "supports_multi_asr": True,
             "supports_audio_retention": True,
+            "supports_parallel_metrics": True,
         },
         "environment": _environment_info(training_packages | inference_packages),
         "data_indices": _data_index_info(config),
