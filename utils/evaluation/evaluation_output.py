@@ -1,14 +1,17 @@
-"""统一评估指标顺序、多 ASR 百分数汇总和逐模型转录输出。"""
+"""统一评估顺序、多 ASR 转录与百分数汇总，并将 NISQA 报告限定为 MOS。"""
 
 import csv
+import hashlib
+import json
 import math
+import os
 import re
 from collections import defaultdict
 from numbers import Integral
 from pathlib import Path
 
 from utils.data.data_contract import get_target_count
-from utils.inference.inference_output import output_directory, write_csv
+from utils.inference.inference_output import output_directory, write_csv, write_json
 
 
 _EDIT_COUNT_FIELDS = ("substitutions", "deletions", "insertions")
@@ -26,13 +29,25 @@ SUMMARY_FIELDS = ("dataset", "output_name", "target_count", "num_speakers", "met
 METRIC_ORDER = (
     "PESQ", "ESTOI", "SDR", "SDRi", "SI-SDR", "SI-SDRi", "SpkSim", "WER", "CER", "SAR", "SIR",
     "DNSMOS_OVRL", "DNSMOS_SIG", "DNSMOS_BAK", "DNSMOS_P808_MOS", "UTMOS",
-    "NISQA_MOS", "NISQA_NOISINESS", "NISQA_DISCONTINUITY", "NISQA_COLORATION", "NISQA_LOUDNESS",
+    "NISQA_MOS",
     "SRMR",
 )
 _METRIC_RANKS = {name.casefold(): index for index, name in enumerate(METRIC_ORDER)}
 _METRIC_RANKS.update({"wb-pesq": 0, "nb-pesq": 0})
 _DECIBEL_METRICS = {"SDR", "SDRi", "SI-SDR", "SI-SDRi", "SAR", "SIR"}
 _ASR_LABELS = {"whisper": "Whisper", "qwen": "Qwen"}
+_NISQA_DETAIL_METRICS = frozenset({
+    "NISQA_NOISINESS", "NISQA_DISCONTINUITY", "NISQA_COLORATION", "NISQA_LOUDNESS",
+})
+_NISQA_DETAIL_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_])(?:" + "|".join(sorted(_NISQA_DETAIL_METRICS)) + r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _is_nisqa_detail(metric):
+    """只识别四项不再报告的 NISQA 细分指标，保留其他未知指标。"""
+    return str(metric).strip().upper() in _NISQA_DETAIL_METRICS
 
 
 def text_metric_name(kind, model):
@@ -65,6 +80,8 @@ def ordered_metric_rows(rows):
     """保留样本顺序，并按目标索引及公共指标顺序排列逐目标结果。"""
     samples = defaultdict(list)
     for row in rows:
+        if _is_nisqa_detail(row["metric"]):
+            continue
         samples[row["sample_id"]].append(row)
     return [
         row for entries in samples.values()
@@ -128,6 +145,8 @@ def _ordered_summary_rows(rows):
     """保留各统计分组的出现顺序，并在组内按指标顺序稳定排列。"""
     groups = defaultdict(list)
     for row in rows:
+        if _is_nisqa_detail(row["metric"]):
+            continue
         key = tuple(str(row[name]) for name in ("dataset", "output_name", "target_count", "num_speakers"))
         groups[key].append(row)
     result = []
@@ -261,3 +280,59 @@ def rebuild_summary(dataset_dir, dataset_name, output_states):
         rows = read_metric_rows(path)
         summaries.extend({"output_name": name, **row} for row in summarize_metrics(dataset_name, samples, rows))
     write_summary(directory, summaries)
+
+
+def normalize_nisqa_reports(dataset_dir):
+    """移除指定目录内报告的四项 NISQA 细分指标，并同步 mixture 报告校验值。"""
+    directory = Path(dataset_dir).expanduser().absolute()
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f"NISQA 报告目录必须是实际存在的目录：{directory}")
+    directory = directory.resolve()
+    csv_names = {"metrics.csv", "scene_metrics.csv", "speaker_metrics.csv", "summary.csv"}
+    text_names = {"summary.txt", "overall.txt"}
+    changed = []
+    for path in sorted(directory.rglob("*")):
+        if path.name not in csv_names | text_names or not path.is_file():
+            continue
+        if path.is_symlink() or not path.resolve().is_relative_to(directory):
+            raise ValueError(f"报告文件不能越过指定目录或使用符号链接：{path}")
+        if path.name in csv_names:
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                reader = csv.DictReader(stream)
+                fields = reader.fieldnames or []
+                if "metric" not in fields:
+                    continue
+                if len(fields) != len(set(fields)):
+                    raise ValueError(f"报告 CSV 包含重复表头：{path}")
+                rows = list(reader)
+            kept = [row for row in rows if not _is_nisqa_detail(row["metric"])]
+            if len(kept) == len(rows):
+                continue
+            write_csv(path, kept, fields)
+        else:
+            original = path.read_bytes()
+            kept = b"".join(line for line in original.splitlines(keepends=True)
+                            if not _NISQA_DETAIL_PATTERN.search(line.decode("utf-8")))
+            if kept == original:
+                continue
+            temporary = path.with_name(path.name + ".tmp")
+            temporary.write_bytes(kept)
+            os.replace(temporary, path)
+        changed.append(path.relative_to(directory).as_posix())
+
+    state_path = directory / "metrics" / "run.json"
+    if changed and state_path.is_file():
+        if state_path.is_symlink() or not state_path.resolve().is_relative_to(directory):
+            raise ValueError("mixture 报告状态不能越过指定目录或使用符号链接")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        reports = state.get("reports")
+        updated = False
+        if isinstance(reports, dict):
+            for name in changed:
+                if name in reports:
+                    reports[name] = hashlib.sha256((directory / name).read_bytes()).hexdigest()
+                    updated = True
+        if updated:
+            write_json(state_path, state)
+            changed.append(state_path.relative_to(directory).as_posix())
+    return {"status": "completed", "directory": str(directory), "changed_files": changed}

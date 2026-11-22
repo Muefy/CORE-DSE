@@ -1,4 +1,4 @@
-"""批量预计算神经评估指标，统一逐目标评分、缓存、失败记录和共享权重。"""
+"""批量预计算神经指标并逐目标评分，NISQA 仅发布总体 MOS 及其失败状态。"""
 
 import copy
 import hashlib
@@ -27,7 +27,8 @@ SIGNAL_NAMES = {
     "sdr": "SDR", "sdri": "SDRi", "si_sdr": "SI-SDR", "si_sdri": "SI-SDRi",
 }
 DNSMOS_NAMES = ("OVRL", "SIG", "BAK", "P808_MOS")
-NISQA_NAMES = ("MOS", "NOISINESS", "DISCONTINUITY", "COLORATION", "LOUDNESS")
+NISQA_MODEL_OUTPUT_NAMES = ("MOS", "NOISINESS", "DISCONTINUITY", "COLORATION", "LOUDNESS")
+NISQA_NAMES = ("MOS",)
 BSS_PARAMETERS = {"filter_length": 512, "zero_mean": True, "load_diag": 1e-8}
 SRMR_PARAMETERS = {"n_cochlear_filters": 23, "low_freq": 125, "min_cf": 4, "max_cf": 128, "norm": False, "fast": False}
 
@@ -291,7 +292,8 @@ class MetricSuite:
                            "pesq": "8000Hz:nb;16000Hz:wb;higher rates resampled to16000Hz",
                            "improvement": "same-target enhanced score minus mixture reference-channel score",
                            "dnsmos": {"sample_rate": 16000, "window_seconds": 9.01, "hop_seconds": 1, "personalized": False},
-                           "nisqa_output_order": list(NISQA_NAMES),
+                           "nisqa_output_order": list(NISQA_MODEL_OUTPUT_NAMES),
+                           "nisqa_reported_outputs": list(NISQA_NAMES),
                            "nisqa": {key: value for key, value in self.nisqa.args.items() if key.startswith(("ms_", "cnn_", "td_", "pool_"))}
                            if self.metrics["non_intrusive"]["nisqa"] else {}},
             "implementations": {"dnsmos": "ESPnet 202509 DNSMOS_local ONNX algorithm; Microsoft DNS-Challenge",
@@ -476,7 +478,7 @@ class MetricSuite:
         return records
 
     def _non_intrusive_records(self, target, waveform, estimate, sample_rate):
-        """评分一条待测语音的各项无波形参考指标。"""
+        """评分无波形参考指标，其中 NISQA 仅记录模型第一维总体 MOS。"""
         records = []
         for name, enabled in self.metrics["non_intrusive"].items():
             if not enabled:
@@ -493,7 +495,8 @@ class MetricSuite:
                         result = self.dnsmos(waveform, sample_rate)
                         values = [result[key] for key in DNSMOS_NAMES]
                     elif name == "nisqa":
-                        values = self._batch_value(waveform, sample_rate, "nisqa", lambda: self.nisqa(waveform, sample_rate))
+                        result = self._batch_value(waveform, sample_rate, "nisqa", lambda: self.nisqa(waveform, sample_rate))
+                        values = [result[0]]
                     elif name == "utmos":
                         values = [self._batch_value(waveform, sample_rate, "utmos",
                             lambda: self.speech_metrics["utmos"](waveform, sample_rate))]

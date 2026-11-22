@@ -366,6 +366,11 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
             if legacy_retention and result.get("status") == "completed":
                 _retain_completed_audio(result["run_dir"], options, audio_limit,
                                         legacy_layout=not _uses_output_suffix(experiment, inference))
+            if tool == "inference" and result.get("status") == "completed":
+                from utils.evaluation.evaluation_output import normalize_nisqa_reports
+
+                for dataset in options["datasets"]:
+                    normalize_nisqa_reports(Path(result["run_dir"]) / dataset["name"])
     except KeyboardInterrupt:
         if identity is not None:
             collect_processes(identity, known)
