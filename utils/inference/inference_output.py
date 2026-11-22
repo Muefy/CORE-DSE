@@ -1,4 +1,4 @@
-"""统一音频编号和参考顺序，原子发布清单并校验槽位及 PCM16 音频。"""
+"""统一音频编号、参考顺序和保留数量，原子发布清单并校验 PCM16 音频。"""
 
 import csv
 import json
@@ -172,6 +172,102 @@ def read_predictions(path, samples=None):
             raise ValueError(f"原始预测表头不完整或包含重复字段：{path}")
         rows = list(reader)
     return validate_predictions(rows, samples, path.parent)
+
+
+def require_full_prediction_audio(state, context):
+    """拒绝将已裁剪音频当作完整测试集用于补评或后处理。"""
+    retention = state.get("audio_retention", {})
+    if retention and retention["saved_samples"] < retention["total_samples"]:
+        raise ValueError(
+            f"{context}需要完整测试集音频，当前仅保留 {retention['saved_samples']}/"
+            f"{retention['total_samples']} 条；请重新运行 infer_evaluate，"
+            "并设置 save_audio_count: null 保存全部音频"
+        )
+
+
+def retain_prediction_audio(dataset_dir, output_name, samples, limit, *, legacy_layout=False):
+    """按完整清单顺序保留前若干样本的全部输出，评估和全量统计由调用方保留。"""
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("save_audio_count 必须为正整数或 null")
+    if (not isinstance(output_name, str) or not output_name or Path(output_name).name != output_name
+            or output_name in {".", ".."}):
+        raise ValueError("音频保留需要合法的单层输出名称")
+    dataset = Path(dataset_dir).expanduser().absolute()
+    directory = dataset / (output_name if legacy_layout else output_directory(output_name))
+    audio = directory / "audio"
+    manifest = directory / "outputs.csv"
+    if any(path.is_symlink() for path in (dataset, directory, audio, manifest)):
+        raise ValueError("音频保留目录和预测清单不允许使用符号链接")
+    if not audio.is_dir() or not manifest.is_file():
+        raise ValueError("音频保留需要已发布的 audio 目录和 outputs.csv")
+    directory, audio = directory.resolve(), audio.resolve()
+    sample_ids = [sample["sample_id"] for sample in samples]
+    if (not sample_ids or any(not isinstance(name, str) or not name for name in sample_ids)
+            or len(set(sample_ids)) != len(sample_ids)):
+        raise ValueError("音频保留需要非空且无重复的完整测试清单")
+    with manifest.open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        fields = reader.fieldnames or []
+        if len(fields) != len(set(fields)) or set(fields) != set(PREDICTION_FIELDS):
+            raise ValueError("音频保留需要完整的原始预测表头")
+        rows = list(reader)
+    paths = []
+    for row in rows:
+        path = Path(row["prediction_path"])
+        path = path if path.is_absolute() else directory / path
+        if path.is_symlink() or path.absolute().parent != audio or path.resolve().parent != audio:
+            raise ValueError("预测音频必须是当前 audio 目录直属的真实文件")
+        paths.append(path.resolve())
+    if len(set(paths)) != len(paths) or set(audio.iterdir()) != set(paths):
+        raise ValueError("audio 目录与预测清单不一致，拒绝裁剪未明确登记的文件")
+    indexed = validate_predictions(rows, base=directory)
+    current_ids = set(indexed)
+    prefix = sample_ids[:len(current_ids)]
+    if current_ids != set(prefix):
+        raise ValueError("已保存预测必须完整覆盖测试清单的连续前缀")
+    wanted = len(sample_ids) if limit is None else min(limit, len(sample_ids))
+    if wanted > len(prefix):
+        raise ValueError("部分推理音频已移除，无法提高保留数量；请重新运行推理恢复音频")
+    for sample in samples[:len(prefix)]:
+        first = indexed[sample["sample_id"]][0]
+        if any(sample.get(key) is not None and sample[key] != first[key]
+               for key in ("sample_rate", "num_samples")):
+            raise ValueError(f"预测音频与测试清单的声明不一致：{sample['sample_id']}")
+        if sample.get("target_count") not in (None, first["prediction_count"]):
+            raise ValueError(f"预测音频数量与测试清单不一致：{sample['sample_id']}")
+    counts = [sample.get("target_count") for sample in samples]
+    if all(type(count) is int and count > 0 for count in counts):
+        total_files = sum(counts)
+    elif len(prefix) == len(sample_ids):
+        total_files = len(rows)
+    else:
+        state_path = dataset / "run.json"
+        if state_path.is_symlink():
+            raise ValueError("音频保留的 run.json 不允许使用符号链接")
+        state = (json.loads(state_path.read_text(encoding="utf-8"))["outputs"][output_name]
+                 if state_path.is_file() else {})
+        predictions = state.get("prediction_counts", {})
+        prior = state.get("audio_retention", {})
+        if set(predictions) == set(sample_ids) and all(type(count) is int and count > 0 for count in predictions.values()):
+            total_files = sum(predictions.values())
+        elif prior.get("total_samples") == len(sample_ids) and type(prior.get("total_audio_files")) is int:
+            total_files = prior["total_audio_files"]
+        else:
+            raise ValueError("已裁剪清单缺少完整预测数量，无法核对全量音频统计")
+    keep_ids = sample_ids[:wanted]
+    kept = [row for sample_id in keep_ids for row in indexed[sample_id]]
+    removed = [row for sample_id in prefix[wanted:] for row in indexed[sample_id]]
+    if total_files < len(rows):
+        raise ValueError("全量音频数量小于已保存数量，拒绝修改不一致的记录")
+    if removed:
+        write_csv(manifest, kept, PREDICTION_FIELDS)
+        for row in removed:
+            path = Path(row["prediction_path"])
+            if path.is_symlink() or path.parent != audio or path.resolve().parent != audio:
+                raise ValueError("删除前预测音频路径发生变化，已停止裁剪")
+            path.unlink()
+    return {"limit": limit, "total_samples": len(sample_ids), "saved_samples": wanted,
+            "total_audio_files": total_files, "saved_audio_files": len(kept), "sample_ids": keep_ids}
 
 
 def publish_output(staged, destination, rows, samples):

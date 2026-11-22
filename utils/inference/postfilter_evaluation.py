@@ -1,4 +1,4 @@
-"""预检后处理所用参考，复用 CORE_DSE 逐卡评分并分别发布完整报告。"""
+"""预检后处理参考与实际保留音频范围，复用逐卡评分并分别发布完整报告。"""
 
 import csv
 import os
@@ -17,7 +17,7 @@ from utils.evaluation.metric_suite import DEFAULT_METRICS, DNSMOS_NAMES, NISQA_N
 from utils.inference.inference_config import TASK_ENTRIES, read_json
 from utils.inference.inference_data import annotation_identity, build_samples, file_sha256, input_identity, json_sha256
 from utils.inference.inference_launcher import map_device_tokens
-from utils.inference.inference_output import write_json
+from utils.inference.inference_output import require_full_prediction_audio, write_json
 
 
 _CODE_ROOT = Path(__file__).resolve().parents[2]
@@ -70,7 +70,7 @@ def _verify_source_targets(samples, state):
 
 
 def prepare_postfilter_evaluation(source_dir, sample_ids=None):
-    """读取已发布结果，校验源预测身份和各参考，生成可复用的评分计划。"""
+    """校验源预测身份及音频覆盖，允许显式选择仍有音频的小样本评分。"""
     source = Path(source_dir).expanduser().resolve(strict=True)
     info = read_json(source / "run.json")
     if info.get("schema") != 1 or info.get("dataset") != source.name:
@@ -78,6 +78,14 @@ def prepare_postfilter_evaluation(source_dir, sample_ids=None):
     state = info.get("outputs", {}).get("model", {})
     if state.get("inference_status") != "completed":
         raise ValueError(f"源模型的推理尚未发布：{source}")
+    sample_ids = None if sample_ids is None else tuple(sample_ids)
+    if sample_ids is None:
+        require_full_prediction_audio(state, "全量后处理评估")
+    elif state.get("audio_retention"):
+        with (source / "model_output" / "outputs.csv").open(encoding="utf-8-sig", newline="") as stream:
+            available = {row["sample_id"] for row in csv.DictReader(stream)}
+        if not set(sample_ids) <= available:
+            raise ValueError("所选后处理样本包含未保留的音频；请重新推理并设置 save_audio_count: null")
     manifest_sha256 = file_sha256(source / "model_output" / "outputs.csv")
     if manifest_sha256 != state.get("manifest_sha256"):
         raise ValueError(f"源预测清单和运行记录的 SHA256 不一致：{source}")
@@ -90,7 +98,6 @@ def prepare_postfilter_evaluation(source_dir, sample_ids=None):
     source_target_type = state.get("evaluation_target_type", saved.get("target_type"))
     if dataset["sample_rate"] != 16000:
         raise ValueError("后处理评分需要 16 kHz 的源结果")
-    sample_ids = None if sample_ids is None else tuple(sample_ids)
     reference_types = read_reference_types(dataset["csv_path"], sample_ids)
     if source_target_type is not None and source_target_type not in reference_types:
         raise ValueError(f"测试集缺少源参考类型：{source_target_type}")

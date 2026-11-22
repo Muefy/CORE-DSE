@@ -1,4 +1,4 @@
-"""核验语音分离的配对与音频，按所选 ASR 补算百分数指标及逐模型转录。"""
+"""核验语音分离的完整音频与配对，按所选 ASR 补算指标及逐模型转录。"""
 
 import csv
 import json
@@ -22,7 +22,7 @@ from utils.evaluation.evaluation_output import (
 from utils.evaluation.metric_suite import DEFAULT_METRICS, MetricSuite
 from utils.inference.inference_config import read_json
 from utils.inference.inference_data import build_samples, file_sha256, input_identity, json_sha256, read_sample, waveform_sha256
-from utils.inference.inference_output import output_directory, read_predictions, write_csv, write_json
+from utils.inference.inference_output import output_directory, read_predictions, require_full_prediction_audio, write_csv, write_json
 from utils.training.automatic_evaluation import _automatic_lock
 
 
@@ -48,6 +48,7 @@ def _load_run(directory, snapshot):
     if info.get("schema") != 1 or info.get("dataset") != directory.name or set(info.get("outputs", {})) != {"model"}:
         raise ValueError("补评目录必须是已发布的单模型测试集目录")
     state = info["outputs"]["model"]
+    require_full_prediction_audio(state, "补评")
     definition = state["prediction_definition"]
     task = definition["task"]
     if task not in _MATCHING_BY_TASK or any(

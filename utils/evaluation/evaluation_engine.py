@@ -9,7 +9,7 @@ import soundfile as sf
 from utils.evaluation.evaluation_output import METRIC_FIELDS, ordered_metric_rows, split_transcript_rows, write_transcripts
 from utils.inference.inference_config import read_json
 from utils.inference.inference_data import annotation_identity, audio_identity, file_sha256, json_sha256, read_sample
-from utils.inference.inference_output import output_directory, read_predictions, write_csv
+from utils.inference.inference_output import output_directory, read_predictions, require_full_prediction_audio, write_csv
 
 MAPPING_FIELDS = ("sample_id", "target_index", "prediction_index", "target_count", "target_path",
                   "prediction_path", "speaker_doa_deg", "matching")
@@ -39,6 +39,7 @@ def prepare_evaluation(config, datasets, definitions, identities, expected_root)
         result[name] = {}
         for output in config["output_names"]:
             state = info["outputs"].get(output, {})
+            require_full_prediction_audio(state, f"评估 {name}/{output}")
             if state.get("inference_status") != "completed" or state.get("prediction_definition") != definitions[output]:
                 raise ValueError(f"已有输出 {name}/{output} 没有完整发布或其预测定义已改变")
             current = identities[name]

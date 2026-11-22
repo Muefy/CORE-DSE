@@ -1,4 +1,4 @@
-"""启动冻结模型推理，兼容历史 DSE 的新版评估并管理设备、进度和子进程树。"""
+"""启动冻结推理评估并应用音频保留策略，兼容历史模型、设备和子进程树。"""
 
 import ast
 import hashlib
@@ -15,7 +15,7 @@ from omegaconf import OmegaConf
 
 from utils.inference.inference_config import (
     absolute_path, read_inference_options, read_json, resolve_auto_test_csv, resolve_metric_runtime,
-    supply_legacy_metric_switches, write_yaml,
+    supply_legacy_metric_switches, validate_save_audio_count, write_yaml,
 )
 from utils.inference.inference_progress import consume_progress
 from utils.runtime.processes import collect_processes, live_process, process_identity, terminate_processes
@@ -245,6 +245,37 @@ def _only_control_processes(identities):
     return bool(identities)
 
 
+def _retain_completed_audio(run_dir, options, limit, *, legacy_layout=False):
+    """在冻结流程成功退出后应用保留策略，完整指标及输入记录保持不变。"""
+    from utils.inference.inference_output import retain_prediction_audio, write_json
+
+    run = Path(run_dir).resolve()
+    for dataset in options["datasets"]:
+        folder = run / dataset["name"]
+        path = folder / "run.json"
+        info = read_json(path)
+        for output in options["output_names"]:
+            state = info["outputs"][output]
+            if state.get("status") != "completed" or (options.get("mode") != "infer"
+                    and state.get("evaluation_status") != "completed"):
+                raise ValueError(f"输出尚未完成，不能裁剪音频：{folder}/{output}")
+            samples = [{**sample, "target_count": state.get("prediction_counts", {}).get(sample["sample_id"])}
+                       for sample in state["input_identity"]["samples"]]
+            state["audio_retention"] = retain_prediction_audio(folder, output, samples, limit, legacy_layout=legacy_layout)
+            directory = output if legacy_layout else f"{output}_output"
+            state["manifest_sha256"] = hashlib.sha256((folder / directory / "outputs.csv").read_bytes()).hexdigest()
+        write_json(path, info)
+        config_path = folder / "config.yaml"
+        if config_path.is_file():
+            saved = OmegaConf.load(config_path)
+            for output in options["output_names"]:
+                if "outputs" in saved:
+                    saved["outputs"][output]["save_audio_count"] = limit
+                else:
+                    saved["save_audio_count"] = limit
+            write_yaml(config_path, OmegaConf.to_container(saved, resolve=False))
+
+
 def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replace_sections=None,
                         on_started=None, on_event=None, device_context=None, tool="inference", reuse_completed_predictions=False,
                         dse_doa_entry=None):
@@ -257,6 +288,11 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
         entry, inference = _frozen_entry(experiment, kind=tool)
         path = Path(config_path).expanduser().resolve() if config_path is not None else experiment / "codes" / inference["config"]
         options = read_inference_options(path, overrides, replace_sections)
+        legacy_retention = (tool == "inference" and dse_doa_entry is None
+                            and not inference.get("supports_audio_retention"))
+        audio_limit = validate_save_audio_count(options.get("save_audio_count", 100)) if tool == "inference" else None
+        if legacy_retention:
+            options.pop("save_audio_count", None)
         if type(reuse_completed_predictions) is not bool:
             raise ValueError("reuse_completed_predictions 必须为布尔值")
         if reuse_completed_predictions and (tool != "inference" or options.get("mode") != "infer_evaluate" or list(options.get("output_names", [])) != ["model"]):
@@ -327,6 +363,9 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
                 raise RuntimeError(f"冻结入口退出码={process.returncode}，没有完整运行结果：\n{tail}")
             if process.returncode != 0 and result.get("status") == "completed":
                 raise RuntimeError(f"冻结入口异常退出，退出码={process.returncode}")
+            if legacy_retention and result.get("status") == "completed":
+                _retain_completed_audio(result["run_dir"], options, audio_limit,
+                                        legacy_layout=not _uses_output_suffix(experiment, inference))
     except KeyboardInterrupt:
         if identity is not None:
             collect_processes(identity, known)

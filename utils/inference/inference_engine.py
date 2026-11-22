@@ -1,4 +1,4 @@
-"""按测试集编号和参考顺序发布音频，沿用推理设备评估并汇总运行进度。"""
+"""全量推理评估后按样本顺序保留音频，沿用推理设备并汇总运行进度。"""
 
 import inspect
 import copy
@@ -28,7 +28,7 @@ from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_out
 from utils.evaluation.evaluation_output import rebuild_summary
 from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
-from utils.inference.inference_output import audio_sample_stems, output_directory, prediction_filenames, publish_output, save_prediction_audio, write_json
+from utils.inference.inference_output import audio_sample_stems, output_directory, prediction_filenames, publish_output, retain_prediction_audio, save_prediction_audio, write_json
 from utils.inference.inference_progress import InferenceProgress
 from utils.runtime.processes import collect_processes, process_identity, terminate_processes
 
@@ -380,6 +380,8 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                 "input_identity": identities[dataset["name"]], "execution_runtime": config["runtime"],
                 "execution_device": job.get("execution_device"),
                 "started_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+            if config["mode"] != "evaluate" and dataset["name"] not in reused:
+                info["outputs"][name].pop("audio_retention", None)
             # 本次运行重新建立评估身份，旧的补评和注册记录不适用于新结果。
             for field in ("supplemental_evaluation", "speaker_reference_sha256"):
                 info["outputs"][name].pop(field, None)
@@ -450,10 +452,14 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                             prediction_counts={sample_id: entries[0]["prediction_count"] for sample_id, entries in indexed.items()})
                 publish("prediction_complete")
         if config["mode"] == "infer":
-            for info in states.values():
+            for dataset, samples in datasets:
+                info = states[dataset["name"]]
                 for output in config["output_names"]:
+                    retention = retain_prediction_audio(run / dataset["name"], output, samples, config["save_audio_count"])
                     info["outputs"][output].update(
                         status="completed", finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                        audio_retention=retention,
+                        manifest_sha256=file_sha256(run / dataset["name"] / output_directory(output) / "outputs.csv"),
                     )
         else:
             first_dataset, first_samples = datasets[0]
@@ -495,7 +501,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                         if suite is not None:
                             metadata["performance"] = suite.performance()
                         state.update(
-                            status="completed", evaluation_status="completed", annotations=annotations,
+                            status="running", evaluation_status="completed", annotations=annotations,
                             evaluation_target_type=target_type, metric_metadata=metadata,
                             finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
                             evaluation_samples=[
@@ -507,6 +513,11 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                             state["speaker_reference_sha256"] = json_sha256([
                                 [sample["sample_id"], sample["speaker_references"]] for sample in samples
                             ])
+                        state["audio_retention"] = retain_prediction_audio(
+                            dataset_dir, output, samples, config["save_audio_count"],
+                        )
+                        state["manifest_sha256"] = file_sha256(dataset_dir / output_directory(output) / "outputs.csv")
+                        state["status"] = "completed"
                         publish()
                         if workers is not None:
                             workers.release_branch()

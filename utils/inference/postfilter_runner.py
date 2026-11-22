@@ -1,4 +1,4 @@
-"""校验已有预测，分片运行语音后处理并管理增强音频和双参考报告的发布。"""
+"""校验已有预测及音频保留范围，分片运行后处理并发布增强音频和参考报告。"""
 
 import csv
 import hashlib
@@ -16,7 +16,9 @@ import soundfile as sf
 from filelock import FileLock
 
 from utils.inference.inference_data import file_sha256, json_sha256, waveform_sha256
-from utils.inference.inference_output import PREDICTION_FIELDS, read_predictions, validate_predictions, write_csv, write_json
+from utils.inference.inference_output import (
+    PREDICTION_FIELDS, read_predictions, require_full_prediction_audio, validate_predictions, write_csv, write_json,
+)
 from utils.inference.postfilter_evaluation import evaluate_postfilter, prepare_postfilter_evaluation
 from utils.inference.postfilter_models import load_postfilter, resolve_model_files
 
@@ -25,9 +27,17 @@ _enhance = None
 
 
 def _read_source(audio_dir, limit):
-    """按已有清单选择混合样本，重定位旧路径并确认 WAV 仍在源目录内。"""
+    """按显式限额选择已保存的混合样本，拒绝将裁剪清单误作完整测试集。"""
     if audio_dir.name != "audio" or audio_dir.parent.name != "model_output":
         raise ValueError(f"应指定已有的 model_output/audio 目录：{audio_dir}")
+    state = json.loads((audio_dir.parents[1] / "run.json").read_text(encoding="utf-8"))["outputs"]["model"]
+    if limit is None:
+        require_full_prediction_audio(state, "全量后处理")
+    retention = state.get("audio_retention", {})
+    saved, total = retention.get("saved_samples"), retention.get("total_samples")
+    if limit is not None and saved is not None and total is not None and saved < total and limit > saved:
+        raise ValueError(f"源结果仅保留 {saved}/{total} 条样本音频，后处理 limit 不能超过 {saved}；"
+                         "全量后处理请重新执行 infer_evaluate 并设置 save_audio_count: null")
     path = audio_dir.parent / "outputs.csv"
     with path.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)

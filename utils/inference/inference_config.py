@@ -1,4 +1,4 @@
-"""读取推理 YAML，解析测试集与跟随推理设备的评估配置，并补齐训练参数。"""
+"""读取推理 YAML，校验音频保留数量、测试集与评估设备，并补齐训练参数。"""
 
 import copy
 import json
@@ -59,6 +59,13 @@ def read_inference_options(path, overrides=None, replace_sections=None):
         raise FileNotFoundError(f"推理 YAML 不存在：{options_path}")
     configuration = OmegaConf.load(options_path)
     return apply_config_overrides(configuration, overrides=overrides, replace_sections=replace_sections)
+
+
+def validate_save_audio_count(value):
+    """校验最终保留的测试样本数量，null 表示保留全部输出音频。"""
+    if value is not None and (type(value) is not int or value < 1):
+        raise ValueError("save_audio_count 必须为正整数或 null（保留全部），不影响参与推理评估的样本数")
+    return value
 
 
 def resolve_metric_runtime(runtime, device, gpu_count):
@@ -142,9 +149,10 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     config = OmegaConf.to_container(loaded, resolve=True, throw_on_missing=True)
     required = {"experiment_dir", "mode", "output_names", "prediction_run", "checkpoint", "datasets", "runtime", "metrics", "resources"}
     missing = required - set(config)
-    unknown = set(config) - required - {"target_type", "asr"}
+    unknown = set(config) - required - {"target_type", "asr", "save_audio_count"}
     if missing or unknown:
         raise ValueError(f"推理配置大类不符，缺少={sorted(missing)}，未知={sorted(unknown)}")
+    validate_save_audio_count(config.setdefault("save_audio_count", 100))
     target_type = config.setdefault("target_type", None)
     if target_type is not None and target_type not in REFERENCE_TYPES:
         raise ValueError("推理 target_type 必须为 early_reb、direct、dry 或 null")
