@@ -1,4 +1,4 @@
-"""展开独立测试集任务，保存批次状态并串行复用冻结合成与混合评估流程。"""
+"""展开独立测试集任务，预检多份配置后按批次完成合成及混合评估。"""
 
 import copy
 import json
@@ -139,5 +139,82 @@ def run_test_datasets(config_path, *, state_dir=None, dry_run=False, pending_pol
                      error=f"{type(error).__name__}: {error}")
         raise
     finally:
+        write_json(state_path, state)
+    return state
+
+
+def run_test_dataset_batches(config_paths, *, state_dir=None, dry_run=False, pending_poll_seconds=60.0):
+    """统一预检所有配置及目录，前一批合成和评估完成后才启动下一批。"""
+    if not isinstance(config_paths, (list, tuple)) or not config_paths:
+        raise ValueError("config_paths 必须为非空配置路径列表")
+    if type(dry_run) is not bool or not math.isfinite(pending_poll_seconds) or pending_poll_seconds <= 0:
+        raise ValueError("dry_run 须为布尔值，pending_poll_seconds 须为正数")
+    paths, batches, outputs = [], [], []
+    for supplied in config_paths:
+        if not isinstance(supplied, (str, Path)) or not str(supplied).strip():
+            raise ValueError("config_paths 的每一项必须是非空路径")
+        path = Path(supplied).expanduser().resolve()
+        if path in paths:
+            raise ValueError(f"独立测试配置重复：{path}")
+        paths.append(path)
+        jobs = prepare_test_jobs(path)
+        roots = []
+        for job in jobs:
+            root = Path(job["config"]["save_root"]).expanduser().resolve()
+            if any(root == previous or root.is_relative_to(previous) or previous.is_relative_to(root)
+                   for previous in outputs):
+                raise ValueError(f"独立测试输出目录重复或互相包含：{root}")
+            original = Path(job["config"]["save_root"]).expanduser()
+            if original.exists() or original.is_symlink():
+                raise FileExistsError(f"测试集目录已存在，拒绝覆盖：{original}")
+            outputs.append(root)
+            roots.append(str(root))
+        batches.append({"config_path": str(path), "status": "pending", "dataset_roots": roots})
+    if state_dir is None:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        state_dir = Path("/data/ssd1/yifei.yang/EXP_Results/schedules/test_synthesis") / stamp
+    directory = Path(state_dir).expanduser().resolve()
+    if directory.exists() or Path(state_dir).expanduser().is_symlink():
+        raise FileExistsError(f"测试批次状态目录已存在：{directory}")
+    if any(directory == root or directory.is_relative_to(root) or root.is_relative_to(directory)
+           for root in outputs):
+        raise ValueError("状态目录不能与测试集输出目录重叠")
+    for position, batch in enumerate(batches, 1):
+        batch["state_dir"] = str(directory / f"{position:02d}_{paths[position - 1].stem}")
+        print(f"[独立测试队列] {position}/{len(batches)}：{batch['config_path']} "
+              f"| 测试集数={len(batch['dataset_roots'])}", flush=True)
+    state = {"status": "dry_run" if dry_run else "running", "config_paths": [str(path) for path in paths],
+             "batches": batches, "started_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    if dry_run:
+        return state
+    directory.mkdir(parents=True, exist_ok=False)
+    state_path = directory / "batch_state.json"
+    current = None
+    try:
+        write_json(state_path, state)
+        for position, batch in enumerate(batches, 1):
+            current = batch
+            state["current_batch"] = position
+            batch["status"] = "running"
+            write_json(state_path, state)
+            result = run_test_datasets(
+                batch["config_path"], state_dir=batch["state_dir"], dry_run=False,
+                pending_poll_seconds=pending_poll_seconds,
+            )
+            if result.get("status") != "completed":
+                raise RuntimeError(f"独立测试批次未完成：{batch['config_path']}，状态={result.get('status')}")
+            batch["status"] = "completed"
+            batch["completed_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+            write_json(state_path, state)
+        state["status"] = "completed"
+    except BaseException as error:
+        status = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+        message = f"{type(error).__name__}: {error}"
+        state.update(status=status, error=message)
+        if current is not None:
+            current.update(status=status, error=message)
+        raise
+    finally:
+        state["updated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
         write_json(state_path, state)
     return state

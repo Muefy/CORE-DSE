@@ -1,0 +1,138 @@
+# 独立 RT60 控制变量测试：固定四人、SNR -5 dB、逐干扰人 SIR 0 dB，只改变混响时间。
+paths:
+  librispeech_root: /data/ssd1/wentao.hua/DataSet/LibriSpeech  # 语音素材根目录
+  noise_root: /data/hdd0/wentao.hua/DataSets/DNS3_Noise  # 原 Hard A 使用的噪声素材
+  save_root: /data/ssd1/yifei.yang/Datasets/SimMC/${scene.name}  # 名称由入口按测试特点展开
+
+dataset:
+  splits: [test]  # 独立入口仅允许 test
+  sample_rate: 16000  # 音频采样率
+  wav_subtype: PCM_16  # WAV 编码
+  noise_split_ratios: [0.8, 0.1, 0.1]  # 保留原素材划分
+
+array:
+  array_id: A  # 六麦阵列 A
+  microphone_positions_m: null  # 使用预设坐标与通道顺序
+  array_height: [0.5, 2.0]  # 参考原点高度范围，米
+
+scene:
+  name: Test  # 独立测试集名称前缀
+  dimension: 3D  # 三维球面面积采样
+  room_dimensions: null  # 使用原三房型尺寸
+  rt60: null  # 各房型单独固定 RT60
+  room_profiles:
+    small:
+      probability: 0.3333333333333333  # 小房型概率
+      dimensions: [[3.0, 6.0], [3.0, 5.0], [2.4, 3.5]]  # 长宽高范围，米
+      rt60: [0.5, 0.5]  # 固定请求混响时间，秒
+      rir_mode: ism  # 保留镜像源法
+    medium:
+      probability: 0.3333333333333333  # 中房型概率
+      dimensions: [[5.0, 10.0], [4.0, 8.0], [2.5, 4.0]]  # 长宽高范围，米
+      rt60: [0.5, 0.5]  # 固定请求混响时间，秒
+      rir_mode: ism  # 保留镜像源法
+    large:
+      probability: 0.3333333333333333  # 大房型概率
+      dimensions: [[8.0, 15.0], [6.0, 10.0], [3.0, 6.0]]  # 长宽高范围，米
+      rt60: [0.5, 0.5]  # 固定请求混响时间，秒
+      rir_mode: hybrid  # 保留混合渲染
+  min_wall_distance: 0.5  # 声源与麦克风的最小墙距，米
+  speaker_count: 4  # 本批固定四位说话人
+  speaker_probabilities: null  # 固定人数，不使用人数概率
+  speaker_distance: [0.5, 5.0]  # 说话人与阵列参考原点的距离范围，米
+  noise_distance: [0.5, 5.0]  # 点噪声距离范围，米
+  min_speaker_angle_deg: 5.0  # 说话人最小球面角距，度
+  elevation_deg: [-90.0, 90.0]  # 原俯仰范围
+  diffuse_probability: 0.1  # 原弥散噪声概率
+
+acoustics:
+  rir_mode: null  # 由房型选择渲染后端
+  target_type: [early_reb]  # 本批只生成早期混响参考
+  early_ms: 50.0  # 早期混响窗口，毫秒
+  significant_threshold: 0.0001  # 首个显著 RIR 采样点阈值
+  sound_speed: 343.0  # 声速，米每秒
+  hybrid_max_order: 3  # 混合渲染镜像源阶数
+
+mixing:
+  snr_db: -5.0  # 固定 Mic 0 第一位说话人与噪声的能量比
+  sir_db: 0.0  # 独立测试集默认 SIR，单人场景不适用
+  peak_limit: 0.9  # 共同峰值保护上限
+
+annotation:
+  enrollment_count: 3  # 每人独立注册语音数量
+  enrollment_duration: 5.0  # 注册语音时长，秒
+  word_guard_ms: 10.0  # 词边界保护量
+  target_tail_guard_ms: 50.0  # 末词后的保护量
+  max_tail_padding_ms: 250.0  # 尾部补零上限
+  speech_max_retries: 32  # 语音素材重试次数
+  noise_max_retries: 32  # 噪声素材重试次数
+  enrollment_max_retries: 32  # 注册素材重试次数
+
+runtime:
+  seed: 10  # 保留原根种子
+  num_workers: 32  # 合成并行进程数
+  threads_per_worker: 1  # 每进程 CPU 线程数
+  scene_max_trials: 25  # 场景重试上限
+  direction_max_trials: 2000  # 合法方向采样上限
+  sample_max_retries: 10  # RIR 渲染重试上限
+  diffuse_max_retries: 10  # 扩散噪声渲染重试上限
+  output_max_retries: 10  # 音频发布前的素材重试上限
+
+cache:
+  enabled: true  # 跨数据集合成复用已校验素材索引
+  root: null  # 默认 /data/ssd1/yifei.yang/Datasets/SimMC/.cache
+  refresh: false  # true 强制重新检查并更新本次使用的索引
+
+evaluation:
+  enabled: true  # 合成完成后评估 mixture
+  min_free_vram_gib: 12.0  # 允许有计算进程，按剩余显存选最多四卡
+  resource_root: null  # 使用项目共享评估资源
+  metric_batch_size: 8  # 每个评估进程预读样本数
+  asr:
+    models: [whisper]  # 仅计算 Whisper WER，mixture 评估默认关闭 CER
+    batch_size: 4  # 最大 ASR 音频路数
+    max_batch_seconds: 40.0  # 每批总音频时长上限
+    python_executable: null  # 默认独立 Conda_AALab_asr 解释器
+  metric_cpu_workers: 32  # 整轮 CPU 指标进程总预算，受可用 CPU 数限制
+  metric_prefetch_batches: 2  # 每张评估 GPU 的在途样本块数
+
+test:
+  paths:
+    speech_csvs:
+      - /data/ssd1/wentao.hua/DataSet/LibriSpeech/metadata/LibriSpeech/test-clean.csv
+    word_timestamps: /data/ssd1/yifei.yang/Datasets/SimMC/word_timestamps/test.words.jsonl
+  dataset:
+    sample_count: 1000  # 每个独立测试集的样本数
+    duration: 10.0  # 混合与参考的时长，秒
+  mixing:
+    rms_dbfs: -25.0  # 保留测试混合响度
+
+tests:
+  - name: RT0.3s  # 请求 RT60 固定为 0.3 秒
+    overrides:
+      scene:
+        room_profiles:
+          small: {rt60: [0.3, 0.3]}
+          medium: {rt60: [0.3, 0.3]}
+          large: {rt60: [0.3, 0.3]}
+  - name: RT0.5s  # 请求 RT60 固定为 0.5 秒
+    overrides:
+      scene:
+        room_profiles:
+          small: {rt60: [0.5, 0.5]}
+          medium: {rt60: [0.5, 0.5]}
+          large: {rt60: [0.5, 0.5]}
+  - name: RT0.8s  # 请求 RT60 固定为 0.8 秒
+    overrides:
+      scene:
+        room_profiles:
+          small: {rt60: [0.8, 0.8]}
+          medium: {rt60: [0.8, 0.8]}
+          large: {rt60: [0.8, 0.8]}
+  - name: RT1.3s  # 请求 RT60 固定为 1.3 秒
+    overrides:
+      scene:
+        room_profiles:
+          small: {rt60: [1.3, 1.3]}
+          medium: {rt60: [1.3, 1.3]}
+          large: {rt60: [1.3, 1.3]}
