@@ -1,4 +1,4 @@
-"""统一评估顺序、多 ASR 转录与百分数汇总，并将 NISQA 报告限定为 MOS。"""
+"""统一评估顺序和 ASR 汇总，将 MOS 命名为 NISQA，并支持整理混合指标报告。"""
 
 import csv
 import hashlib
@@ -29,7 +29,7 @@ SUMMARY_FIELDS = ("dataset", "output_name", "target_count", "num_speakers", "met
 METRIC_ORDER = (
     "PESQ", "ESTOI", "SDR", "SDRi", "SI-SDR", "SI-SDRi", "SpkSim", "WER", "CER", "SAR", "SIR",
     "DNSMOS_OVRL", "DNSMOS_SIG", "DNSMOS_BAK", "DNSMOS_P808_MOS", "UTMOS",
-    "NISQA_MOS",
+    "NISQA",
     "SRMR",
 )
 _METRIC_RANKS = {name.casefold(): index for index, name in enumerate(METRIC_ORDER)}
@@ -43,11 +43,24 @@ _NISQA_DETAIL_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_])(?:" + "|".join(sorted(_NISQA_DETAIL_METRICS)) + r")(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
+_NISQA_MOS_PATTERN = re.compile(r"(?<![A-Za-z0-9_])NISQA_MOS(?![A-Za-z0-9_])", re.IGNORECASE)
+_MIXTURE_EXCLUDED_METRIC = re.compile(
+    r"(?:SDRi?(?:\s*\(\s*dB\s*\))?|CER(?:\s*\(\s*%(?:\s*,\s*(?:Whisper|Qwen))?\s*\))?)",
+    re.IGNORECASE,
+)
+_MIXTURE_EXCLUDED_LINE = re.compile(
+    r"(?<![A-Za-z0-9_-])" + _MIXTURE_EXCLUDED_METRIC.pattern + r"(?=\s*:)", re.IGNORECASE,
+)
 
 
 def _is_nisqa_detail(metric):
     """只识别四项不再报告的 NISQA 细分指标，保留其他未知指标。"""
     return str(metric).strip().upper() in _NISQA_DETAIL_METRICS
+
+
+def _canonical_metric_row(row):
+    """将历史 NISQA_MOS 统一命名为 NISQA，保留原始数值及其余字段。"""
+    return {**row, "metric": "NISQA"} if str(row["metric"]).strip().upper() == "NISQA_MOS" else row
 
 
 def text_metric_name(kind, model):
@@ -82,7 +95,7 @@ def ordered_metric_rows(rows):
     for row in rows:
         if _is_nisqa_detail(row["metric"]):
             continue
-        samples[row["sample_id"]].append(row)
+        samples[row["sample_id"]].append(_canonical_metric_row(row))
     return [
         row for entries in samples.values()
         for row in sorted(entries, key=lambda row: (int(row["target_index"]), _metric_sort_key(row["metric"])))
@@ -148,7 +161,7 @@ def _ordered_summary_rows(rows):
         if _is_nisqa_detail(row["metric"]):
             continue
         key = tuple(str(row[name]) for name in ("dataset", "output_name", "target_count", "num_speakers"))
-        groups[key].append(row)
+        groups[key].append(_canonical_metric_row(row))
     result = []
     for group in groups.values():
         result.extend(sorted(group, key=lambda row: _metric_sort_key(row["metric"])))
@@ -282,8 +295,10 @@ def rebuild_summary(dataset_dir, dataset_name, output_states):
     write_summary(directory, summaries)
 
 
-def normalize_nisqa_reports(dataset_dir):
-    """移除指定目录内报告的四项 NISQA 细分指标，并同步 mixture 报告校验值。"""
+def normalize_nisqa_reports(dataset_dir, *, mixture=False):
+    """统一 NISQA 名称，按需移除混合报告的 SDR、SDRi、CER，并同步报告校验值。"""
+    if type(mixture) is not bool:
+        raise ValueError("mixture 必须为布尔值")
     directory = Path(dataset_dir).expanduser().absolute()
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError(f"NISQA 报告目录必须是实际存在的目录：{directory}")
@@ -305,14 +320,22 @@ def normalize_nisqa_reports(dataset_dir):
                 if len(fields) != len(set(fields)):
                     raise ValueError(f"报告 CSV 包含重复表头：{path}")
                 rows = list(reader)
-            kept = [row for row in rows if not _is_nisqa_detail(row["metric"])]
-            if len(kept) == len(rows):
+            kept = [_canonical_metric_row(row) for row in rows
+                    if not _is_nisqa_detail(row["metric"])
+                    and not (mixture and _MIXTURE_EXCLUDED_METRIC.fullmatch(str(row["metric"]).strip()))]
+            if kept == rows:
                 continue
             write_csv(path, kept, fields)
         else:
             original = path.read_bytes()
-            kept = b"".join(line for line in original.splitlines(keepends=True)
-                            if not _NISQA_DETAIL_PATTERN.search(line.decode("utf-8")))
+            kept = []
+            for line in original.splitlines(keepends=True):
+                text = line.decode("utf-8")
+                if (_NISQA_DETAIL_PATTERN.search(text)
+                        or mixture and _MIXTURE_EXCLUDED_LINE.search(text)):
+                    continue
+                kept.append(_NISQA_MOS_PATTERN.sub("NISQA", text).encode("utf-8"))
+            kept = b"".join(kept)
             if kept == original:
                 continue
             temporary = path.with_name(path.name + ".tmp")

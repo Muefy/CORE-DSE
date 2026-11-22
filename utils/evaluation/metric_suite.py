@@ -486,7 +486,7 @@ class MetricSuite:
             if name == "dnsmos":
                 labels = [f"DNSMOS_{key}" for key in DNSMOS_NAMES]
             elif name == "nisqa":
-                labels = [f"NISQA_{key}" for key in NISQA_NAMES]
+                labels = ["NISQA"]
             else:
                 labels = [name.upper()]
             try:

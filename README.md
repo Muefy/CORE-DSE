@@ -117,7 +117,7 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 `model_output/transcripts.csv` 保存 WER 或 CER 成功计算时的参考文本和 ASR 转录，每条样本和目标占一行。配对字段沿用 `target_mapping.csv`，`speaker_index` 对应数据集中原始的说话人序号。CER 默认关闭，开启后复用同一 ASR 转写，以归一化后去掉空格的字符计数。
 
-逐目标指标与汇总按 PESQ、ESTOI、SDR 系列、SpkSim、WER、CER、SAR、SIR、DNSMOS 系列、UTMOS、NISQA_MOS、SRMR 排列。NISQA 仅报告总体 MOS，模型及其预处理保持不变。WER 和 CER 分别按总编辑次数除以总参考词数或字符数汇总。`summary.txt` 保留四位小数，`overall.txt` 展示主模型总体结果，其中 ESTOI、WER 和 CER 使用百分数，带单位的信号指标标注 dB，数值保留两位小数。
+逐目标指标与汇总按 PESQ、ESTOI、SDR 系列、SpkSim、WER、CER、SAR、SIR、DNSMOS 系列、UTMOS、NISQA、SRMR 排列。NISQA 仅报告总体 MOS，模型及其预处理保持不变。mixture 自动评估不报告 SDR、SDRi 和 CER，保留 SI-SDR 与 WER。WER 和 CER 分别按总编辑次数除以总参考词数或字符数汇总。`summary.txt` 保留四位小数，`overall.txt` 展示主模型总体结果，其中 ESTOI、WER 和 CER 使用百分数，带单位的信号指标标注 dB，数值保留两位小数。
 
 ### 定向模型与旧版本参数
 

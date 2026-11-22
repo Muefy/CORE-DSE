@@ -13,7 +13,7 @@ from utils.data.data_contract import read_metadata, read_reference_types
 from utils.evaluation.evaluation_engine import prepare_speaker_references
 from utils.evaluation.evaluation_output import read_metric_rows, rebuild_summary, write_transcripts
 from utils.evaluation.evaluation_workers import evaluation_workers
-from utils.evaluation.metric_suite import DEFAULT_METRICS, DNSMOS_NAMES, NISQA_NAMES, SIGNAL_NAMES
+from utils.evaluation.metric_suite import DEFAULT_METRICS, DNSMOS_NAMES, SIGNAL_NAMES
 from utils.inference.inference_config import TASK_ENTRIES, read_json
 from utils.inference.inference_data import annotation_identity, build_samples, file_sha256, input_identity, json_sha256
 from utils.inference.inference_launcher import map_device_tokens
@@ -156,7 +156,7 @@ def _metric_names(metrics):
     """从已启用的评分项展开实际逐目标报告的指标名称。"""
     labels = {**SIGNAL_NAMES, "pesq": "WB-PESQ", "spksim": "SpkSim",
               "dnsmos": tuple(f"DNSMOS_{key}" for key in DNSMOS_NAMES),
-              "nisqa": tuple(f"NISQA_{key}" for key in NISQA_NAMES)}
+              "nisqa": "NISQA"}
     result = set()
     for switches in metrics.values():
         for name, enabled in switches.items():

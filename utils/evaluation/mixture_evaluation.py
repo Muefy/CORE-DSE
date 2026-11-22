@@ -1,4 +1,4 @@
-"""按所选 ASR 计算 WER 并批量评估神经指标，将混合的共享与逐参考结果发布至 metrics。"""
+"""评估测试混合的 SI-SDR、WER 及神经指标，NISQA 仅报告总体 MOS。"""
 
 import csv
 import hashlib
@@ -20,7 +20,7 @@ from utils.evaluation.asr_config import asr_resource_identity, normalize_asr_con
 
 _METRICS = {
     "perceptual": {"pesq": True, "estoi": True},
-    "signal": {"sdr": True, "sdri": False, "si_sdr": True, "si_sdri": False},
+    "signal": {"sdr": False, "sdri": False, "si_sdr": True, "si_sdri": False},
     "speaker": {"spksim": True},
     "text": {"wer": True, "cer": False},
     "separation": {"sir": False, "sar": False},

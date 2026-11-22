@@ -61,7 +61,7 @@ metrics:
   non_intrusive:
     dnsmos: true  # DNSMOS 的 OVRL、SIG、BAK、P808 四项
     utmos: true  # UTMOS22 Strong 自然度预测
-    nisqa: true  # 仅报告 NISQA_MOS
+    nisqa: true  # 仅报告总体 MOS，指标名为 NISQA
     srmr: true  # SRMR
 
 asr:
