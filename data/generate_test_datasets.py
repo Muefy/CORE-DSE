@@ -13,7 +13,7 @@ from data.runtime.test_synthesis import run_test_datasets
 args = {
     "config_path": PROJECT_ROOT / "configs/data/cfg_synthesis_test.yaml",  # 独立测试集完整配置。
     "state_dir": None,  # None 在实验调度目录新建带时间戳的批次记录。
-    "dry_run": False,  # True 仅校验六项配置，不创建目录或合成音频。
+    "dry_run": False,  # True 仅校验各项配置，不创建目录或合成音频。
     "pending_poll_seconds": 60.0,  # 全部合成后，等待显存满足条件的补评间隔。
 }
 

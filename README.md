@@ -51,6 +51,8 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 
 独立控制变量测试使用 [cfg_synthesis_test.yaml](configs/data/cfg_synthesis_test.yaml) 和 [generate_test_datasets.py](data/generate_test_datasets.py)。YAML 的公共设置只作用于独立测试；`tests` 依次给出特点名称和分组参数覆盖，生成 `Test_3D_ArrayA_Spk1` 等目录，不启用 train、valid。默认六项人数为 1、2、3、4、5、7，SIR 为 0 dB、SNR 为 −5 dB、各房型 RT60 为 0.5 秒，仅生成 `early_reb`。原 Easy/Hard 配套规则保持各自配置。
 
+[cfg_synthesis_test_snr.yaml](configs/data/cfg_synthesis_test_snr.yaml) 固定四人，依次生成 `SNR-10dB`、`SNR-5dB`、`SNR0dB`、`SNR10dB` 四个独立测试集；其他声学、素材和根种子设置沿用人数实验。该批仅使用 Whisper 计算 mixture WER；mixture 自动评估默认不计算 CER。
+
 新评估的 `asr.models` 可选择 `[whisper]`、`[qwen]` 或 `[whisper, qwen]`，分别对应固定版本的 Whisper large-v3-turbo 和 Qwen3-ASR-0.6B；合成配置位于 `evaluation.asr`。每个模型的 WER、CER 共用一次转录，输出名称为 `WER (%, Whisper)`、`WER (%, Qwen)` 等，逐条与汇总均为百分数。汇总按参考总词数、字符数加权，`transcripts.csv` 的 `asr_model` 区分转录来源。
 
 ASR 在独立 `Conda_AALab_asr` 环境的持久子进程中批量运行，依赖见 [requirements-asr.txt](requirements-asr.txt)；主训练环境无需升级。`asr.python_executable` 可显式设置解释器，null 默认寻找同级环境，也可使用 `CORE_DSE_ASR_PYTHON`。在 [prepare_asr_resources.py](scripts/inference/prepare_asr_resources.py) 中准备本地权重后，评估仅离线读取并校验选中模型的资源。旧 `pretrained/wer/` 继续供历史冻结入口使用。新多 ASR 不会自动替换正在运行的冻结训练队列。

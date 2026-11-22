@@ -1,4 +1,4 @@
-"""按多 ASR 与神经指标批量配置评估测试混合，将逐参考及共享结果发布至 metrics。"""
+"""按所选 ASR 计算 WER 并批量评估神经指标，将混合的共享与逐参考结果发布至 metrics。"""
 
 import csv
 import hashlib
@@ -22,7 +22,7 @@ _METRICS = {
     "perceptual": {"pesq": True, "estoi": True},
     "signal": {"sdr": True, "sdri": False, "si_sdr": True, "si_sdri": False},
     "speaker": {"spksim": True},
-    "text": {"wer": True, "cer": True},
+    "text": {"wer": True, "cer": False},
     "separation": {"sir": False, "sar": False},
     "non_intrusive": {"dnsmos": True, "utmos": True, "nisqa": True, "srmr": True},
 }
