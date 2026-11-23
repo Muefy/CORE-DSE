@@ -29,7 +29,10 @@ from utils.evaluation.evaluation_engine import create_metric_suite, evaluate_out
 from utils.evaluation.evaluation_output import rebuild_summary
 from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
-from utils.inference.inference_output import audio_sample_stems, output_directory, prediction_filenames, publish_output, retain_prediction_audio, save_prediction_audio, write_json
+from utils.inference.inference_output import (
+    audio_sample_stems, output_directory, prediction_filenames, publish_output, retain_prediction_audio,
+    save_prediction_audio, transcode_prediction_to_flac, write_json,
+)
 from utils.inference.inference_progress import InferenceProgress
 from utils.runtime.processes import collect_processes, process_identity, terminate_processes
 
@@ -192,10 +195,12 @@ def _run_worker(entry, model_class, probe_class, expected_task, spec):
     return {key: result[key] for key in ("status", "run_dir", "error")}
 
 
-def _run_workers(entry, model_class, probe_class, task, datasets, config, train, artifacts, devices, run, progress):
-    """隔离 worker 并汇总实际完成数，失败时结束已启动进程。"""
+def _run_workers(entry, model_class, probe_class, task, datasets, config, train, artifacts, devices, run, progress,
+                 *, audio_stems=None):
+    """隔离 worker 并汇总完成数，补推理可沿用完整测试集的编号。"""
     processes, known, counters = [], {}, []
-    audio_stems = {dataset["name"]: audio_sample_stems(samples) for dataset, samples in datasets}
+    if audio_stems is None:
+        audio_stems = {dataset["name"]: audio_sample_stems(samples) for dataset, samples in datasets}
     current = 0
     progress.start("infer", datasets[0][0], len(datasets[0][1]))
 
@@ -288,7 +293,7 @@ def _prepare_labels(datasets):
 
 
 def _staged_dse_output(directory, worker_output, rows, samples, *, task=None, dataset=None):
-    """统一冻结 worker 的暂存目录和音频编号，分离输出按参考重新确认槽位。"""
+    """将冻结 worker 的历史 WAV 无损转成 FLAC，并按参考确认分离槽位。"""
     staged = directory / worker_output
     if any(Path(row["prediction_path"]).parent != staged / "audio" for row in rows):
         raise ValueError("冻结 worker 的音频越过暂存目录")
@@ -325,7 +330,12 @@ def _staged_dse_output(directory, worker_output, rows, samples, *, task=None, da
     audio.mkdir(parents=True)
     for row, (source, name) in zip(rows, names):
         destination = audio / name
-        source.rename(destination)
+        if source.suffix.lower() == ".wav":
+            transcode_prediction_to_flac(source, destination)
+        elif source.suffix.lower() == ".flac":
+            source.rename(destination)
+        else:
+            raise ValueError(f"冻结 worker 返回了未知音频格式：{source}")
         row["prediction_path"] = str(destination)
     return normalized
 
@@ -341,11 +351,12 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                 or dse_worker_output not in {"model", "model_output"}):
             raise ValueError("当前协调器只支持同任务冻结模型，或 DSE 模型的逐 DOA 推理")
     config, train, information = load_inference_config(experiment, config_path, training_task, overrides, replacements)
-    if dse_worker_output is not None and task == "doa_separation" and config["output_names"] != ["model"]:
+    extraction_to_doa = task == "doa_separation" and training_task in DSE_TASKS
+    if extraction_to_doa and config["output_names"] != ["model"]:
         raise ValueError("兼容 DSE 协调器只支持 output_names: [model]")
     artifacts = resolve_artifacts(experiment, train, config)
     base = artifacts["base"]
-    suffix = "_doa_separation_outputs" if dse_worker_output is not None and task == "doa_separation" else "_outputs"
+    suffix = "_doa_separation_outputs" if extraction_to_doa else "_outputs"
     run = experiment / "inference" / (Path(base["file"]).stem + suffix)
     run.mkdir(parents=True, exist_ok=True)
     if config["mode"] != "evaluate" and model_class is None and dse_worker_output is None:
@@ -365,7 +376,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
     definitions = {name: {"task": task, "model_class": information["model_class"], "network_config": train["network_config"],
         "artifacts": branch_artifacts(artifacts, name), "count_conditioned": conditioned,
         "runtime": {key: config["runtime"][key] for key in ("seed", "deterministic")}} for name in config["output_names"]}
-    if dse_worker_output is not None and task == "doa_separation":
+    if extraction_to_doa:
         definitions["model"]["training_task"] = training_task
     identities = {dataset["name"]: input_identity(dataset, samples, task, conditioned) for dataset, samples in datasets}
     previous = prepare_evaluation(config, datasets, definitions, identities, run)
@@ -448,7 +459,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                 try:
                     # 多方向提取直接前向底座，冻结 worker 继续校验原训练任务和模型。
                     worker_artifacts = ({**artifacts, "workflow_kind": "normal"}
-                                        if dse_worker_output is not None and config["output_names"] == ["model"]
+                                        if extraction_to_doa
                                         else artifacts)
                     outcomes = _run_workers(entry, model_class, probe_class, task, pending_datasets,
                                             config, train, worker_artifacts, devices, staging, progress)

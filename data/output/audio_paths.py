@@ -23,5 +23,5 @@ def reference_relative_path(sample_id, target_type, speaker_index):
 
 
 def estimate_filename(sample_id, speaker_index):
-    """按零基参考或模型槽位生成一基编号的估计音频文件名。"""
-    return f"{sample_id}_est_{speaker_index + 1:02d}.wav"
+    """按零基参考或模型槽位生成一基编号的 FLAC 估计音频文件名。"""
+    return f"{sample_id}_est_{speaker_index + 1:02d}.flac"

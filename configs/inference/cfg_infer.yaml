@@ -8,7 +8,7 @@ output_names: [model]  # 普通实验仅 model；Probe 工作流可选 probe_ce�
 
 prediction_run: null  # evaluate 时填写已有 <底座权重stem>_outputs 根目录，原位更新评估
 
-save_audio_count: 100  # 最终保留前 N 条测试样本的全部输出音频；null 全保留，推理评估始终使用全测试集
+save_audio_count: null  # FLAC 输出默认全保留；正整数仅保留前 N 条，评估始终使用全测试集
 
 checkpoint:
   metric: loss  # 默认按 LOSS 榜选择权重，可选 loss、pesq、si_sdr

@@ -1,4 +1,4 @@
-"""校验已有预测及音频保留范围，分片运行后处理并发布增强音频和参考报告。"""
+"""读取 WAV 或 FLAC 预测，分片运行后处理并发布 FLAC 增强音频和参考报告。"""
 
 import csv
 import hashlib
@@ -17,7 +17,8 @@ from filelock import FileLock
 
 from utils.inference.inference_data import file_sha256, json_sha256, waveform_sha256
 from utils.inference.inference_output import (
-    PREDICTION_FIELDS, read_predictions, require_full_prediction_audio, validate_predictions, write_csv, write_json,
+    PREDICTION_AUDIO_FORMATS, PREDICTION_FIELDS, read_predictions, require_full_prediction_audio,
+    validate_predictions, write_csv, write_json, write_pcm16_flac,
 )
 from utils.inference.postfilter_evaluation import evaluate_postfilter, migrated_postfilter_compatible, prepare_postfilter_evaluation
 from utils.inference.postfilter_models import load_postfilter, resolve_model_files
@@ -46,16 +47,17 @@ def _read_source(audio_dir, limit):
         rows = list(reader)
     selected = set(list(dict.fromkeys(row["sample_id"] for row in rows))[:limit])
     rows = [row for row in rows if row["sample_id"] in selected]
-    names = set()
+    stems = set()
     for row in rows:
         name = Path(row["prediction_path"].replace("\\", "/")).name
-        wav = (audio_dir / name).resolve()
-        if wav.parent != audio_dir or wav.name != name or wav.suffix.lower() != ".wav" or name in names:
+        audio_path = (audio_dir / name).resolve()
+        if (audio_path.parent != audio_dir or audio_path.name != name
+                or audio_path.suffix.lower() not in PREDICTION_AUDIO_FORMATS or audio_path.stem in stems):
             raise ValueError(f"源预测文件名重复或路径无效：{row['prediction_path']}")
         if int(row["sample_rate"]) != 16000:
-            raise ValueError(f"后处理要求 16 kHz 单声道：{wav}")
-        names.add(name)
-        row["prediction_path"] = str(wav)
+            raise ValueError(f"后处理要求 16 kHz 单声道：{audio_path}")
+        stems.add(audio_path.stem)
+        row["prediction_path"] = str(audio_path)
     return path, rows, selected
 
 
@@ -66,7 +68,7 @@ def _init_worker(model_root, model_name, device, cpu_threads):
 
 
 def _enhance_samples(samples, folder, seed):
-    """处理一组混合样本的全部输出路，回读 PCM16 后记录文件和校验值。"""
+    """处理一组混合样本的全部输出路，回读 PCM16 FLAC 后记录校验值。"""
     import torch
 
     rows = []
@@ -83,8 +85,8 @@ def _enhance_samples(samples, folder, seed):
             enhanced = _enhance(waveform)
             if enhanced.shape != waveform.shape or not np.isfinite(enhanced).all():
                 raise ValueError(f"增强音频出现非法样本或长度改变：{path}")
-            destination = folder / path.name
-            sf.write(destination, enhanced, sample_rate, subtype="PCM_16")
+            destination = folder / path.with_suffix(".flac").name
+            write_pcm16_flac(destination, enhanced, sample_rate)
             decoded, rate = sf.read(destination, dtype="float32")
             if decoded.shape != waveform.shape or rate != sample_rate:
                 raise ValueError(f"增强音频回读失败：{destination}")
@@ -199,8 +201,8 @@ def _run_model(output, model, model_root, signature, source, manifest, indexed, 
                 if state.get("manifest_sha256", digest) != digest:
                     raise ValueError(f"增强音频清单在发布后发生变化：{audio_manifest}")
                 predictions = read_predictions(audio_manifest, sample_list)
-                if {key: [Path(row["prediction_path"]).name for row in rows] for key, rows in predictions.items()} != {
-                        key: [Path(row["prediction_path"]).name for row in rows] for key, rows in indexed.items()}:
+                if {key: [Path(row["prediction_path"]).stem for row in rows] for key, rows in predictions.items()} != {
+                        key: [Path(row["prediction_path"]).stem for row in rows] for key, rows in indexed.items()}:
                     raise ValueError(f"增强音频文件名或槽位与源清单不符：{audio_manifest}")
                 log("校验通过，复用已发布的增强音频")
             else:

@@ -154,7 +154,7 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     unknown = set(config) - required - {"target_type", "asr", "save_audio_count"}
     if missing or unknown:
         raise ValueError(f"推理配置大类不符，缺少={sorted(missing)}，未知={sorted(unknown)}")
-    validate_save_audio_count(config.setdefault("save_audio_count", 100))
+    validate_save_audio_count(config.setdefault("save_audio_count", None))
     target_type = config.setdefault("target_type", None)
     if target_type is not None and target_type not in REFERENCE_TYPES:
         raise ValueError("推理 target_type 必须为 early_reb、direct、dry 或 null")

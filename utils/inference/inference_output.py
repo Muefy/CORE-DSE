@@ -1,4 +1,4 @@
-"""统一音频编号、参考顺序和保留数量，原子发布清单并校验 PCM16 音频。"""
+"""保存标准 PCM16 FLAC，兼容历史 WAV 清单并校验编号、波形与保留数量。"""
 
 import csv
 import json
@@ -6,6 +6,7 @@ import os
 import shutil
 import time
 from collections import defaultdict
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,7 @@ from utils.inference.inference_data import waveform_sha256
 PREDICTION_FIELDS = ("sample_id", "prediction_index", "prediction_count", "mixture_path",
                      "prediction_path", "sample_rate", "num_samples", "waveform_sha256",
                      "output_peak", "clipped_samples")
+PREDICTION_AUDIO_FORMATS = {".wav": "WAV", ".flac": "FLAC"}
 
 
 def output_directory(output_name):
@@ -53,15 +55,51 @@ def _replace(temporary, path):
             time.sleep(0.02)
 
 
+def write_pcm16_flac(path, waveform, sample_rate):
+    """写入 PCM16 FLAC，浮点输出沿用历史 PCM16 WAV 的量化结果。"""
+    samples = np.asarray(waveform)
+    if samples.ndim != 1 or not samples.size:
+        raise ValueError("PCM16 FLAC 输出需要非空的单路波形")
+    if samples.dtype != np.int16:
+        if not np.issubdtype(samples.dtype, np.floating) or not np.isfinite(samples).all():
+            raise ValueError("PCM16 FLAC 输出需要有限的浮点波形或 PCM16 采样")
+        # libsndfile 对浮点 WAV 与 FLAC 的量化舍入不同，先按原流程得到整数采样。
+        with BytesIO() as buffer:
+            sf.write(buffer, samples, sample_rate, subtype="PCM_16", format="WAV")
+            buffer.seek(0)
+            samples, _ = sf.read(buffer, dtype="int16")
+    sf.write(path, samples, sample_rate, subtype="PCM_16", format="FLAC", compression_level=1.0)
+
+
+def transcode_prediction_to_flac(source, destination):
+    """将历史单路 PCM16 WAV 无损写为 FLAC，逐点校验后发布。"""
+    source, destination = Path(source), Path(destination)
+    if source.resolve() == destination.resolve():
+        raise ValueError("WAV 来源和 FLAC 目标不能使用同一路径")
+    info = sf.info(source)
+    if info.format != "WAV" or info.subtype != "PCM_16" or info.channels != 1:
+        raise ValueError(f"历史预测必须为单路 PCM16 WAV：{source}")
+    samples, rate = sf.read(source, dtype="int16")
+    temporary = destination.with_name(f".{destination.name}.tmp")
+    try:
+        write_pcm16_flac(temporary, samples, rate)
+        decoded, restored_rate = sf.read(temporary, dtype="int16")
+        if rate != restored_rate or not np.array_equal(samples, decoded):
+            raise ValueError(f"转码后的 PCM16 采样与原始预测不同：{source}")
+        _replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def save_prediction_audio(folder, stem, sample, prediction, targets=None):
-    """暂存并回读 PCM16 输出，按可用参考的 SI-SDR 配对命名，保留原始槽位记录。"""
+    """暂存并回读 PCM16 FLAC，按可用参考的 SI-SDR 配对命名，保留原始槽位记录。"""
     count = len(prediction)
     folder.mkdir(parents=True, exist_ok=True)
     paths = [folder / name for name in prediction_filenames(stem, sample, count)]
     temporary_paths = [path.with_name(f".{path.name}.tmp") for path in paths]
     rows, pcm = [], []
     for index, (temporary, waveform) in enumerate(zip(temporary_paths, prediction)):
-        sf.write(temporary, waveform, sample["sample_rate"], subtype="PCM_16", format="WAV")
+        write_pcm16_flac(temporary, waveform, sample["sample_rate"])
         decoded, rate = sf.read(temporary, dtype="float32", always_2d=True)
         if (decoded.shape != (sample["num_samples"], 1) or rate != sample["sample_rate"]
                 or not np.isfinite(decoded).all()):
@@ -137,7 +175,8 @@ def validate_predictions(rows, samples=None, base=None):
             raise FileNotFoundError(f"原始预测不存在：{audio_path}")
         info = sf.info(audio_path)
         audio, rate = sf.read(audio_path, dtype="float32", always_2d=True)
-        if (info.format != "WAV" or info.channels != 1 or info.subtype != "PCM_16" or rate != row["sample_rate"]
+        if (info.format != PREDICTION_AUDIO_FORMATS.get(audio_path.suffix.lower())
+                or info.channels != 1 or info.subtype != "PCM_16" or rate != row["sample_rate"]
                 or audio.shape != (row["num_samples"], 1) or not np.isfinite(audio).all()
                 or waveform_sha256(audio[:, 0]) != row["waveform_sha256"]):
             raise ValueError(f"原始预测的声明、格式或内容不一致：{audio_path}")

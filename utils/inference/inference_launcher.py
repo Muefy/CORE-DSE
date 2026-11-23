@@ -308,16 +308,23 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
     try:
         experiment = absolute_path(experiment_dir, Path.cwd())
         entry, inference = _frozen_entry(experiment, kind=tool)
-        if tool == "inference" and dse_doa_entry is None and not inference.get("supports_parallel_metrics"):
+        supports_flac = inference.get("supports_flac_output", False)
+        if (tool == "inference" and dse_doa_entry is None
+                and (not supports_flac or not inference.get("supports_parallel_metrics"))):
             current_entry = Path(__file__).resolve().parents[2] / "scripts/inference" / inference["entry"]
             if not current_entry.is_file():
-                raise ValueError("当前项目缺少兼容的推理入口，无法使用新版评估协调器")
+                raise ValueError("当前项目缺少兼容的推理入口，无法发布 FLAC 或使用新版评估协调器")
             dse_doa_entry = current_entry
         path = Path(config_path).expanduser().resolve() if config_path is not None else experiment / "codes" / inference["config"]
         options = read_inference_options(path, overrides, replace_sections)
+        if (tool == "inference" and config_path is None and not supports_flac
+                and options.get("save_audio_count") == 100
+                and "save_audio_count" not in (overrides or {}) and "save_audio_count" not in (replace_sections or {})):
+            # 沿用旧快照作为缺省配置时，以当前全量保留缺省值替换旧缺省值。
+            options["save_audio_count"] = None
         legacy_retention = (tool == "inference" and dse_doa_entry is None
                             and not inference.get("supports_audio_retention"))
-        audio_limit = validate_save_audio_count(options.get("save_audio_count", 100)) if tool == "inference" else None
+        audio_limit = validate_save_audio_count(options.get("save_audio_count")) if tool == "inference" else None
         if legacy_retention:
             options.pop("save_audio_count", None)
         if type(reuse_completed_predictions) is not bool:
