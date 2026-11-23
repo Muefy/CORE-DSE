@@ -1,4 +1,4 @@
-"""按原JNF面板、掩码色阶与候选配色绘制现场 CRM Probe，不增加隐藏特征图。"""
+"""按独立样式绘制 JNF 的 CRM Probe 分图、语谱图总览和论文合图。"""
 
 from __future__ import annotations
 from pathlib import Path
@@ -96,9 +96,74 @@ def _draw_figure(
     return figure
 
 
+def _split_styles(config):
+    """解析新版独立样式，旧配置沿用固定的合图格式与裁剪规则。"""
+    if "individual" in config:
+        individual, paper = config["individual"], config["paper"]
+        return individual["plots"], individual["style"], paper["style"] if paper["enabled"] else None
+    options, common = config["plots"], config["style"]
+    paper = None
+    if options["comparison"]:
+        paper = {name: common[name] for name in (
+            "dpi", "spectrogram_cmap", "spectrogram_db_range", "mask_percentile", "feature_cmaps",
+            "gate_branches", "gate_head_index",
+        )}
+        paper.update(output_formats=["png", "pdf"], figure_size_inches=common["comparison_figure_size"],
+                     padding_inches=common["comparison_padding_inches"])
+    return options, common, paper
+
+
+def _shared_spectrum_db(spectrum, reference, db_range):
+    """把时频幅值变换到以共同峰值为零点的指定色阶。"""
+    lower = db_range[0]
+    ratio = np.abs(spectrum) / max(reference, 1e-8)
+    return np.clip(20 * np.log10(np.maximum(ratio, 10 ** (lower / 20))), lower, 0)
+
+
+def _plot_paper(model, spectra, masks, captured, root, style):
+    """用独立论文样式生成五面板或六面板 JNF 合图。"""
+    if not {"model", "probe_ce"} <= masks.keys():
+        raise ValueError("JNF 对比合图必须同时捕获 model 与 probe_ce 掩码")
+    gates = {name: record["gates"][0].detach().cpu().numpy() for name, record in captured.get("gates", {}).items()}
+    selected = style["gate_branches"]
+    branches = list(gates) if selected is None else ([selected] if isinstance(selected, str) else list(selected))
+    if any(name not in gates for name in branches):
+        raise ValueError("JNF 合图指定了不存在的 gate")
+    shared = max(float(np.abs(spectra[name]).max()) for name in ("mixture", "target", "model"))
+    db_range = style["spectrogram_db_range"]
+    matrices = [_shared_spectrum_db(spectra[name], shared, db_range) for name in ("mixture", "target", "model")]
+    mask_limit = max(float(np.percentile(np.concatenate([masks[name].ravel() for name in ("model", "probe_ce")]),
+                                         style["mask_percentile"])), 1e-8)
+    extent = (0, (matrices[0].shape[1] - 1) * model.stft_shift / model.sample_rate, 0, model.sample_rate / 2000)
+    images = []
+    for branch in branches or [None]:
+        panels, limits = list(matrices), [tuple(db_range)] * 3
+        if branch is not None:
+            gate = gates[branch]
+            head = style["gate_head_index"]
+            if head is not None and not 0 <= head < len(gate):
+                raise ValueError("合图 gate head 越界")
+            panels.append(gate.mean(axis=0) if head is None else gate[head])
+            limits.append((0, 1))
+        panels.extend([masks["probe_ce"], masks["model"]])
+        limits.extend([(0, mask_limit)] * 2)
+        label = "no_gate" if branch is None else branch.replace(".", "__")
+        for cmap in style["feature_cmaps"]:
+            cmaps = [style["spectrogram_cmap"]] * 3 + [resolve_cmap(cmap)] * (len(panels) - 3)
+            with plt.rc_context(COMPARISON_STYLE):
+                figure = _draw_figure(panels, limits, cmaps, extent, tuple(style["figure_size_inches"]))
+                try:
+                    images.extend(save_figure(figure, root / (label + "_" + cmap), style,
+                                              padding_inches=style["padding_inches"]))
+                finally:
+                    plt.close(figure)
+    return images
+
+
 def plot_jnf_sample(model, mixture, target, outputs, captures, directory, config):
     """绘制JNF独立图与原5/6面板论文合图，返回图片与尺度元数据。"""
-    root, style, options = Path(directory), config["style"], config["plots"]
+    root = Path(directory)
+    options, style, paper = _split_styles(config)
     length = mixture.shape[-1]
     spectra = {"mixture": waveform_stft(mixture[:, 0], model), "target": waveform_stft(target, model)}
     spectra.update({name: waveform_stft(value, model) for name, value in outputs.items()})
@@ -110,14 +175,15 @@ def plot_jnf_sample(model, mixture, target, outputs, captures, directory, config
             gate_shapes[name] = shapes
         masked = captured.get("masks", {})
         if "complex_mask" in masked:
-            mask = masked["complex_mask"][0].detach().cpu().numpy()
-            masks[name] = np.abs(mask)
+            mask = np.abs(masked["complex_mask"][0].detach().cpu().numpy())
+            masks[name] = mask
             if options["masks"]:
-                limit = max(float(np.percentile(np.abs(mask), style["mask_percentile"])), 1e-8)
-                images.extend(plot_matrix(np.abs(mask), root / "masks" / name / "complex_mask_magnitude", model, length, style["gate_cmap"], (0, limit), style))
+                limit = max(float(np.percentile(mask, style["mask_percentile"])), 1e-8)
+                images.extend(plot_matrix(mask, root / "masks" / name / "complex_mask_magnitude", model, length, style["gate_cmap"], (0, limit), style))
                 if name == "probe_ce":
                     compressed = masked["compressed_mask"][0].detach().cpu().numpy()
-                    limit = max(float(np.percentile(np.abs(compressed), 99)), 1e-8)
+                    percentile = style["mask_percentile"] if "individual" in config else 99.0
+                    limit = max(float(np.percentile(np.abs(compressed), percentile)), 1e-8)
                     for part, value in zip(("real", "imag"), compressed):
                         images.extend(plot_matrix(value, root / "masks" / name / ("compressed_crm_" + part), model, length, "coolwarm", (-limit, limit), style))
     db_range = style["spectrogram_db_range"]
@@ -127,38 +193,11 @@ def plot_jnf_sample(model, mixture, target, outputs, captures, directory, config
             matrix -= matrix.max()
             images.extend(plot_matrix(matrix, root / "spectrograms" / name, model, length, style["spectrogram_cmap"], db_range, style))
     reference = max(float(np.abs(value).max()) for value in spectra.values())
-    overview = {name: np.clip(20*np.log10(np.maximum(np.abs(value)/max(reference, 1e-8), 10**(db_range[0]/20))), db_range[0], 0) for name, value in spectra.items()}
     if options["overview"]:
+        overview = {name: _shared_spectrum_db(value, reference, db_range) for name, value in spectra.items()}
         images.extend(plot_overview(overview, root / "overview", model, length, style))
-    if options["comparison"]:
+    if paper is not None:
         if not {"model", "probe_ce"} <= set(outputs):
             raise ValueError("JNF对比合图必须同时选择 model 与 probe_ce")
-        gates = {name: record["gates"][0].detach().cpu().numpy() for name, record in captures["model"].get("gates", {}).items()}
-        selected = style["gate_branches"]
-        branches = list(gates) if selected is None else ([selected] if isinstance(selected, str) else list(selected))
-        if any(name not in gates for name in branches):
-            raise ValueError("JNF合图指定了不存在的gate")
-        shared = max(float(np.abs(spectra[name]).max()) for name in ("mixture", "target", "model"))
-        matrices = [np.clip(20*np.log10(np.maximum(np.abs(spectra[name])/max(shared, 1e-8), 10**(db_range[0]/20))), db_range[0], 0) for name in ("mixture", "target", "model")]
-        mask_limit = max(float(np.percentile(np.concatenate([masks[name].ravel() for name in ("model", "probe_ce")]), style["mask_percentile"])), 1e-8)
-        for branch in branches or [None]:
-            panels, limits = list(matrices), [tuple(db_range)]*3
-            if branch is not None:
-                gate = gates[branch]
-                head = style["gate_head_index"]
-                if head is not None and not 0 <= head < len(gate):
-                    raise ValueError("合图gate head越界")
-                panels.append(gate.mean(axis=0) if head is None else gate[head])
-                limits.append((0, 1))
-            panels.extend([masks["probe_ce"], masks["model"]])
-            limits.extend([(0, mask_limit)]*2)
-            label = "no_gate" if branch is None else branch.replace(".", "__")
-            for cmap in style["feature_cmaps"]:
-                cmaps = [style["spectrogram_cmap"]]*3 + [resolve_cmap(cmap)]*(len(panels)-3)
-                with plt.rc_context(COMPARISON_STYLE):
-                    figure = _draw_figure(panels, limits, cmaps, (0, (panels[0].shape[1]-1)*model.stft_shift/model.sample_rate, 0, model.sample_rate/2000), tuple(style["comparison_figure_size"]))
-                    try:
-                        images.extend(save_figure(figure, root / "comparison" / (label + "_" + cmap), style, comparison=True))
-                    finally:
-                        plt.close(figure)
+        images.extend(_plot_paper(model, spectra, masks, captures["model"], root / "comparison", paper))
     return {"images": images, "gate_shapes": gate_shapes, "mask_shapes": {name:list(value.shape) for name,value in masks.items()}, "spectrogram_reference": reference}

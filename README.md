@@ -173,4 +173,10 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 ### Probe 可视化
 
-在 [cfg_visualize_probe.yaml](configs/analysis/cfg_visualize_probe.yaml) 填写 Probe 实验目录、带参考的测试集 CSV 和 `sample_ids`，再运行 [二维入口](scripts/analysis/visualize_2D_probe.py) 或 [三维入口](scripts/analysis/visualize_3D_probe.py)。
+JNF 使用 [cfg_visualize_jnf_probe.yaml](configs/analysis/cfg_visualize_jnf_probe.yaml) 和 [二维入口](scripts/analysis/visualize_2D_probe.py)，SpatialNet 使用 [cfg_visualize_spatialnet_probe.yaml](configs/analysis/cfg_visualize_spatialnet_probe.yaml) 和 [三维入口](scripts/analysis/visualize_3D_probe.py)。填写实验目录、带参考的测试集 CSV 和字符串 `sample_ids`，编号须与当前 CSV 完全一致。
+
+JNF 的 `individual.plots` 控制 gate、语谱图、掩码和总览，`paper.enabled/style` 单独控制论文合图。SpatialNet 的 `individual.plots` 控制 gate、语谱图和复谱误差，`overview.reconstruction` 与 `overview.gate_means` 分别控制所选重建输出和各块 gate 均值的总览。四头 TF-GCA 每块保存一张 2×2 逐头图和一张均值图。
+
+在未设置 `CUDA_VISIBLE_DEVICES` 的环境中，将 `runtime.device` 设为 `cuda`、`gpu_ids` 设为 `[6, 7]`，可按样本原顺序连续分片到两张卡。绘图现场恢复同一底座和 Probe，不依赖已有的 Probe 音频或指标文件。
+
+旧版 `cfg_visualize_probe.yaml` 仍可显式传入入口的 `config_path`。旧配置沿用历史绘图路径；新版配置遇到旧快照时使用当前绘图工具和冻结模型，带版本标记的新快照使用其冻结工具。新训练快照按 `workflow_kind` 保存对应 YAML 并登记可视化版本；实验目录、样本列表、CSV 和设备选择恢复为空白预设，避免继承本次手动运行设置。

@@ -1,0 +1,50 @@
+# 现场绘制二维 JNF 底座与 CRM Probe，分图和论文合图各用自己的样式。
+experiment_dir: /data/ssd1/yifei.yang/EXP_Results/SimMC/Easy_2D_ArrayA/JNF_CORE_probe_2026-11-14-15h04m04s  # 冻结入口自动定位所属实验。
+output_names: [model, probe_ce]  # 底座输出和 CE Probe；论文合图要求两者齐全。
+sample_ids: ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010"]  # 保留 CSV 样本编号的前导零。
+
+datasets:
+  - name: Easy_2D_ArrayA  # 结果使用的测试集目录名。
+    root: null  # 相对 CSV 路径的基准，null 表示实验目录。
+    csv_path: /data/ssd1/yifei.yang/Datasets/SimMC/Easy_2D_ArrayA/test/test.csv  # 需含目标参考与查询方向。
+    dimension: null  # 沿用训练方向维度。
+    sample_rate: null  # 沿用训练采样率。
+    num_channels: null  # 沿用模型通道数。
+    target_channel: null  # 沿用训练目标通道。
+    target_count: null  # 单目标提取由任务读取器检查。
+
+runtime:
+  device: cuda  # 可选 auto、cpu 或 cuda。
+  gpu_ids: [6, 7]  # 多张卡按样本分配绘图工作。
+  cpu_threads: 4  # 每个绘图进程的 CPU 线程数。
+  seed: 10  # 随机种子。
+  deterministic: false  # 是否启用严格确定性算子。
+
+individual:
+  plots:
+    gates: true  # 各融合块的原生 sigmoid 门控，绘制头均值及每个头。
+    spectrograms: true  # 混合、目标和所选输出的重建语谱图。
+    masks: true  # 复掩码幅值及 Probe 压缩 CRM 实虚部。
+    overview: true  # 共用幅值参考的语谱图总览。
+  style:
+    dpi: 300  # 分图及总览的分辨率。
+    output_formats: [png]  # 可选 png、pdf、svg。
+    figure_size_inches: [15.0, 10.0]  # 独立热力图画布，单位为英寸。
+    gate_cmap: inferno  # 门控及复掩码幅值的配色。
+    spectrogram_cmap: magma  # 语谱图及语谱总览的配色。
+    spectrogram_db_range: [-80.0, 0.0]  # 分图和总览的语谱显示范围，单位 dB。
+    mask_percentile: 99.0  # 各掩码分图显示上限的百分位数。
+
+paper:
+  enabled: true  # 生成底座与 Probe 的五面板或六面板对照图。
+  style:
+    dpi: 300  # 论文合图分辨率。
+    output_formats: [png, pdf]  # 独立于分图的保存格式。
+    figure_size_inches: [3.35, 1.75]  # 论文单栏画布，单位为英寸。
+    padding_inches: 0.02  # 裁剪后的留白，单位为英寸。
+    spectrogram_cmap: magma  # 混合、目标和底座语谱图的配色。
+    spectrogram_db_range: [-80.0, 0.0]  # 三个语谱图共用的显示范围，单位 dB。
+    mask_percentile: 99.0  # 底座与 Probe 掩码共用色阶的百分位数。
+    feature_cmaps: [cividis, inferno, viridis, plasma, turbo, paper_palette]  # 门控与掩码面板的候选配色。
+    gate_branches: null  # null 逐融合块画合图，列表选择模块，空列表省略门控面板。
+    gate_head_index: null  # null 绘制头均值，整数选择零基 head。

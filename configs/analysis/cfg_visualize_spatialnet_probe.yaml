@@ -1,0 +1,54 @@
+experiment_dir: null  # 填写训练实验目录；直接运行冻结入口时自动定位
+output_names: [model, probe_ce]  # 未训练读出头时设为 [model]，也可额外选择 probe_layer_1 至 probe_layer_6
+sample_ids: []  # 填写保留前导零的样本编号字符串，如 ["0001", "0008"]
+
+datasets:
+  - name: test  # 测试集名称，用作输出子目录
+    root: null  # 相对 CSV 路径的基准，null 表示实验目录
+    csv_path: null  # 指向带目标参考的标准 CSV
+    dimension: null  # null 沿用训练方向维度
+    sample_rate: null  # null 沿用训练采样率
+    num_channels: null  # null 沿用模型通道数
+    target_channel: null  # null 沿用训练目标通道
+    target_count: null  # 仅支持一个选定目标，由任务读取器核对
+
+runtime:
+  device: auto  # auto、cpu 或 cuda
+  gpu_ids: [0]  # 选择父进程可见的 GPU 编号
+  cpu_threads: 4  # 每个观测进程的 PyTorch CPU 线程数
+  seed: 10  # 推理随机种子
+  deterministic: false  # 是否启用严格确定性算子
+
+individual:
+  plots:
+    gates: true  # 每个实际捕获的门控块输出逐头合图和均值单图
+    spectrograms: false  # 另存输入、目标和各选定输出的独立语谱图
+    complex_errors: true  # 将各选定输出与目标的复谱误差绘在一幅合图内
+  style:
+    dpi: 300  # 单块图与误差合图分辨率
+    output_formats: [png]  # 支持 png、pdf、svg
+    figure_size_inches: [15.0, 10.0]  # 单块图与误差合图画布，单位英寸
+    gate_cmap: inferno  # 门控图色图，门控值固定为 0 至 1
+    spectrogram_cmap: magma  # 独立语谱图色图
+    error_cmap: magma  # 复谱误差合图色图
+    spectrogram_db_range: [-80.0, 0.0]  # 语谱图共同参考下的显示范围，单位 dB
+    error_db_range: [-80.0, 0.0]  # 复谱误差共同参考下的显示范围，单位 dB
+
+overview:
+  reconstruction:
+    enabled: true  # 将参考麦、目标与所有选定输出绘在一幅语谱总览内
+    style:
+      dpi: 300  # 重建总览分辨率
+      output_formats: [png]  # 支持 png、pdf、svg
+      figure_size_inches: [14.0, 10.0]  # 重建总览画布，单位英寸
+      columns: 2  # 每行的语谱面板数
+      spectrogram_cmap: magma  # 重建总览语谱色图
+      spectrogram_db_range: [-80.0, 0.0]  # 所有重建面板共享的 dB 色阶
+  gate_means:
+    enabled: true  # 将实际捕获块的逐头均值绘在一幅门控总览内
+    style:
+      dpi: 300  # 门控总览分辨率
+      output_formats: [png]  # 支持 png、pdf、svg
+      figure_size_inches: [16.0, 8.0]  # 门控总览画布，单位英寸
+      columns: 4  # 每行的门控面板数
+      gate_cmap: inferno  # 门控总览色图，所有面板固定为 0 至 1

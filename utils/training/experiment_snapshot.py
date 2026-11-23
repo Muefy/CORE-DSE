@@ -1,4 +1,4 @@
-"""冻结训练与匹配推理工具，记录源码校验、日志布局及原项目共享资源位置。"""
+"""冻结训练与匹配推理工具，按 Probe 模型族保存独立可视化配置及兼容身份。"""
 
 import ast
 import csv
@@ -265,6 +265,56 @@ def _prepare_inference_snapshot(config, code_root, model_class, probe_class=None
     return entry, inference_config, generated
 
 
+def _prepare_visualization_snapshot(config, code_root, model_class, probe_class):
+    """按 Probe 模型族选择配置，已有冻结源码沿用登记的入口和版本。"""
+    config_names = {
+        "jnf_probe": "cfg_visualize_jnf_probe.yaml",
+        "spatial_probe": "cfg_visualize_spatialnet_probe.yaml",
+    }
+    kind = config.get("workflow_kind")
+    if kind not in config_names:
+        raise ValueError(f"未知的 Probe 可视化工作流：{kind!r}")
+    frozen_source = code_root.name == "codes"
+    if frozen_source:
+        previous = read_json(code_root / "experiment_info.json").get("visualization", {})
+        if not previous.get("entry") or not previous.get("config"):
+            raise ValueError("冻结源码缺少已登记的 Probe 可视化入口或配置")
+        entry = (code_root / previous["entry"]).resolve()
+        relative_config = Path(previous["config"])
+        path = (code_root / relative_config).resolve()
+        if (relative_config.is_absolute() or ".." in relative_config.parts
+                or not entry.is_relative_to(code_root) or not path.is_relative_to(code_root)):
+            raise ValueError("冻结 Probe 可视化入口或配置路径越界")
+        schema_version = previous.get("schema_version")
+    else:
+        name = "visualize_2D_probe.py" if config["task"] == "extraction_2d" else "visualize_3D_probe.py"
+        entry = code_root / "scripts" / "analysis" / name
+        path = code_root / "configs" / "analysis" / config_names[kind]
+        relative_config = Path("configs") / config_names[kind]
+        schema_version = 2
+    if not entry.is_file() or not path.is_file():
+        raise FileNotFoundError(f"Probe workflow 缺少可视化入口或配置：{entry}，{path}")
+    generated = entry.read_text(encoding="utf-8-sig") if frozen_source else _bind_probe_template(entry, model_class, probe_class)
+    return entry, path, generated, relative_config, schema_version
+
+
+def _write_visualization_snapshot(source, destination):
+    """保存模型族绘图预设，清除一次运行的实验、样本和设备选择。"""
+    options = yaml.safe_load(source.read_text(encoding="utf-8-sig"))
+    options["experiment_dir"] = None
+    options["sample_ids"] = []
+    options["datasets"] = [{
+        "name": "test", "root": None, "csv_path": None,
+        "dimension": None, "sample_rate": None, "num_channels": None,
+        "target_channel": None, "target_count": None,
+    }]
+    options["runtime"].update(device="auto", gpu_ids=[0])
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(
+        yaml.safe_dump(options, allow_unicode=True, sort_keys=False), encoding="utf-8", newline="\n",
+    )
+
+
 def _origin_resource_location(code_root):
     """原项目运行时记录来源，从冻结源码另建实验时继承最初资源目录。"""
     information_path = code_root / "experiment_info.json"
@@ -304,17 +354,13 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
         inference_initial.extend((utility_root / component).rglob("*.py"))
     inference_code, inference_packages = _code_dependencies(inference_initial, code_root, {inference_entry: generated_entry})
     visual_entry, visual_config, generated_visual, visual_code = None, None, None, set()
+    visual_relative_config, visual_schema_version = None, None
     if probe_class is not None:
-        frozen_source = code_root.name == "codes"
-        visual_folder = code_root if frozen_source else code_root / "scripts" / "analysis"
-        visual_name = "visualize_2D_probe.py" if config["task"] == "extraction_2d" else "visualize_3D_probe.py"
-        visual_entry = visual_folder / visual_name
-        visual_config = code_root / ("configs" if frozen_source else "configs/analysis") / "cfg_visualize_probe.yaml"
-        if not visual_entry.is_file() or not visual_config.is_file():
-            raise FileNotFoundError("Probe workflow 必须在启动时冻结共享绘图入口和 YAML")
-        generated_visual = _bind_probe_template(visual_entry, model_class, probe_class)
+        visual_entry, visual_config, generated_visual, visual_relative_config, visual_schema_version = _prepare_visualization_snapshot(
+            config, code_root, model_class, probe_class,
+        )
         visual_code, _ = _code_dependencies([visual_entry], code_root, {visual_entry: generated_visual})
-        unselected = "plot_spatialnet_probe.py" if config["task"] == "extraction_2d" else "plot_jnf_probe.py"
+        unselected = "plot_spatialnet_probe.py" if config["workflow_kind"] == "jnf_probe" else "plot_jnf_probe.py"
         visual_code = {path for path in visual_code if path.name != unselected}
     code_files = training_code | inference_code | visual_code
     manifest, inference_manifest, visual_manifest = {}, {}, {}
@@ -373,9 +419,11 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
     }
     if probe_class is not None:
         info["workflow_kind"] = config["workflow_kind"]
-        info["visualization"] = {"entry": visual_entry.name, "config": "configs/cfg_visualize_probe.yaml",
+        info["visualization"] = {"entry": visual_entry.name, "config": visual_relative_config.as_posix(),
                                  "code_root": str(codes), "code_sha256": visual_manifest}
-        shutil.copy2(visual_config, codes / "configs" / "cfg_visualize_probe.yaml")
+        if visual_schema_version is not None:
+            info["visualization"]["schema_version"] = visual_schema_version
+        _write_visualization_snapshot(visual_config, codes / visual_relative_config)
     _write_json_atomic(codes / "experiment_info.json", info)
     # 完整配置可独立读取，不再依赖原项目内分散的 YAML 预设。
     with config_path.open("x", encoding="utf-8", newline="\n") as stream:

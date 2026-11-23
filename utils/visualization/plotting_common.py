@@ -22,14 +22,16 @@ def resolve_cmap(name):
     return LinearSegmentedColormap.from_list("core_paper_palette", PAPER_PALETTE_COLORS, N=256) if name == "paper_palette" else matplotlib.colormaps[name]
 
 
-def save_figure(figure, stem, style, comparison=False):
-    """保存独立图的所选格式，JNF 论文合图保持 PNG 与 PDF 两份。"""
+def save_figure(figure, stem, style, comparison=False, *, padding_inches=None):
+    """按各图样式保存，可裁剪留白并兼容旧 JNF 合图的固定格式。"""
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     paths = []
+    if comparison:
+        padding_inches = style["comparison_padding_inches"]
+    options = {"bbox_inches": "tight", "pad_inches": padding_inches} if padding_inches is not None else {}
     for suffix in (["png", "pdf"] if comparison else style["output_formats"]):
         path = stem.with_suffix("." + suffix)
-        options = {"bbox_inches": "tight", "pad_inches": style["comparison_padding_inches"]} if comparison else {}
         figure.savefig(path, dpi=style["dpi"], facecolor="white", **options)
         paths.append(str(path))
     return paths
@@ -98,5 +100,39 @@ def plot_overview(matrices, directory, model, length, style):
                 axis.set_visible(False)
             figure.colorbar(image, ax=list(axes.flat)[:len(matrices)], label="Magnitude (dB re. shared reference)", shrink=.7)
             return save_figure(figure, Path(directory) / "reconstruction_overview", style)
+        finally:
+            plt.close(figure)
+
+
+def plot_grid(matrices, stem, model, length, style, *, cmap, limits, columns=2, unit_label=None):
+    """在共用时频坐标及色阶下绘制多个面板，支持只绘一个面板。"""
+    if not matrices:
+        return []
+    if type(columns) is not int or columns < 1:
+        raise ValueError("时频网格列数必须是正整数")
+    columns = min(columns, len(matrices))
+    rows = math.ceil(len(matrices) / columns)
+    color_map = resolve_cmap(cmap)
+    extent = (0, length / model.sample_rate, 0, model.sample_rate / 2000)
+    with plt.rc_context({"font.family": "serif", "pdf.fonttype": 42, "ps.fonttype": 42}):
+        figure, axes = plt.subplots(rows, columns, figsize=style["figure_size_inches"],
+                                    sharex=True, sharey=True, squeeze=False, constrained_layout=True)
+        try:
+            panels = list(axes.flat)
+            used = panels[:len(matrices)]
+            for axis, (label, matrix) in zip(used, matrices.items(), strict=True):
+                matrix = np.asarray(matrix)
+                if matrix.ndim != 2 or not matrix.size or not np.isfinite(matrix).all():
+                    raise ValueError(f"绘图矩阵必须为非空且有限的 [F,T]：{label}")
+                image = axis.imshow(matrix, origin="lower", aspect="auto", extent=extent,
+                                    cmap=color_map, vmin=limits[0], vmax=limits[1], interpolation="nearest")
+                axis.set_title(label)
+            for axis in panels[len(matrices):]:
+                axis.set_visible(False)
+            figure.supxlabel("Time (s)")
+            figure.supylabel("Frequency (kHz)")
+            if unit_label is not None:
+                figure.colorbar(image, ax=used, label=unit_label, shrink=0.7)
+            return save_figure(figure, stem, style)
         finally:
             plt.close(figure)

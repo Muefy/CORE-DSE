@@ -1,5 +1,6 @@
-"""使用冻结3D底座与 Probe 现场捕获并绘制选定样本，不保存中间张量或音频。"""
+"""读取 SpatialNet Probe 专用配置，使用冻结3D模型现场绘制所选样本。"""
 
+import json
 import sys
 from pathlib import Path
 
@@ -18,7 +19,10 @@ Model = None  # FROZEN_MODEL_IMPORT
 Probe = None  # FROZEN_PROBE_IMPORT
 
 args = {
-    "config_path": str(CONFIG_DIR / "cfg_visualize_probe.yaml"),  # 独立可视化配置路径。
+    "config_path": str(
+        CODE_ROOT / json.loads((CODE_ROOT / "experiment_info.json").read_text(encoding="utf-8"))["visualization"]["config"]
+        if IS_FROZEN else CONFIG_DIR / "cfg_visualize_spatialnet_probe.yaml"
+    ),  # 项目使用 SpatialNet 配置，冻结入口沿用登记的配置文件。
 }
 
 

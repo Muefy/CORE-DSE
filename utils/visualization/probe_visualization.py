@@ -29,11 +29,6 @@ def load_visualization_config(experiment, path, task, overrides=None, replace_se
     fields = {"experiment_dir", "output_names", "sample_ids", "datasets", "runtime", "plots", "style"}
     if set(config) != fields:
         raise ValueError("可视化配置大类不完整或存在未知字段")
-    ids = config["sample_ids"]
-    if not isinstance(ids, list) or not ids or any(not isinstance(item, str) or not item for item in ids) or len(ids) != len(set(ids)):
-        raise ValueError("sample_ids 必须是显式非空、无重复的字符串列表")
-    if set(config["runtime"]) != {"device", "gpu_ids", "cpu_threads", "seed", "deterministic"}:
-        raise ValueError("可视化 runtime 参数不完整或存在未知项")
     if config["runtime"]["device"] != "cpu" and len(config["runtime"]["gpu_ids"]) != 1:
         raise ValueError("手动可视化必须只指定一个 GPU")
     plot_fields = {"gates", "spectrograms", "masks", "complex_errors", "comparison", "overview"}
@@ -55,6 +50,19 @@ def load_visualization_config(experiment, path, task, overrides=None, replace_se
         raise ValueError("mask_percentile 或 comparison_padding_inches 不合法")
     if style["gate_head_index"] is not None and (type(style["gate_head_index"]) is not int or style["gate_head_index"] < 0):
         raise ValueError("gate_head_index 必须为零基整数或 null")
+    config, checked, train, information = check_visualization_data(experiment, config, task)
+    if train["workflow_kind"] == "jnf_probe" and config["plots"]["comparison"] and not {"model", "probe_ce"} <= set(config["output_names"]):
+        raise ValueError("JNF对比合图要求同时选择 model 和 probe_ce")
+    return config, checked, train, information
+
+
+def check_visualization_data(experiment, config, task):
+    """校验样本编号和设备，并按冻结训练参数补齐数据配置。"""
+    ids = config["sample_ids"]
+    if not isinstance(ids, list) or not ids or any(not isinstance(item, str) or not item for item in ids) or len(ids) != len(set(ids)):
+        raise ValueError("sample_ids 必须是显式非空、无重复的字符串列表")
+    if set(config["runtime"]) != {"device", "gpu_ids", "cpu_threads", "seed", "deterministic"}:
+        raise ValueError("可视化 runtime 参数不完整或存在未知项")
     proxy = {key: copy.deepcopy(config[key]) for key in ("experiment_dir", "output_names", "datasets", "runtime")}
     proxy.update(mode="infer", prediction_run=None, checkpoint={"metric": "loss", "rank": 1, "file": None},
         metrics={group: {name: False for name in names} for group, names in METRIC_GROUPS.items()}, resources={"root": None})
@@ -65,10 +73,39 @@ def load_visualization_config(experiment, path, task, overrides=None, replace_se
         checked, train, information = load_inference_config(experiment, normal, task)
     if train.get("workflow_kind") not in {"jnf_probe", "spatial_probe"}:
         raise ValueError("Probe 可视化只接入显式的 Probe 两阶段实验")
-    if train["workflow_kind"] == "jnf_probe" and config["plots"]["comparison"] and not {"model", "probe_ce"} <= set(config["output_names"]):
-        raise ValueError("JNF对比合图要求同时选择 model 和 probe_ce")
     config["datasets"] = checked["datasets"]
     return config, checked, train, information
+
+
+def render_probe_sample(adapter, sample, dataset, device, directory, config, train):
+    """执行现场推理并由相应工作流绘图，释放波形和门控缓存。"""
+    model = adapter.model
+    jnf = train["workflow_kind"] == "jnf_probe"
+    plots = config.get("individual", config)["plots"]
+    if jnf:
+        from utils.visualization.plot_jnf_probe import plot_jnf_sample
+
+        paper = config["paper"]["enabled"] if "paper" in config else plots["comparison"]
+        model.set_capture(capture_gates=plots["gates"] or paper, capture_masks=plots["masks"] or paper)
+    else:
+        from utils.visualization.plot_spatialnet_probe import plot_spatialnet_sample
+
+        gate_overview = config.get("overview", {}).get("gate_means", {}).get("enabled", False)
+        model.set_capture(capture_gates=plots["gates"] or gate_overview)
+    try:
+        mixture, targets = read_sample(sample, dataset)
+        waveform = torch.from_numpy(mixture).unsqueeze(0).to(device)
+        target = torch.from_numpy(targets).to(device)
+        direction = sample["query_doas_deg"][0]
+        query = torch.tensor([direction[0]] if len(direction) == 1 else [direction], dtype=torch.float32, device=device)
+        with torch.inference_mode():
+            outputs, captures = adapter.forward_outputs(waveform, query, config["output_names"], capture=True)
+            if jnf:
+                return plot_jnf_sample(model, waveform, target, outputs, captures, directory, config)
+            return plot_spatialnet_sample(model, waveform, target, outputs, captures, directory, config,
+                                          network_config=train["network_config"])
+    finally:
+        model.set_capture(capture_gates=False, **({"capture_masks": False} if jnf else {}))
 
 
 def execute_visualization(entry, model_class, probe_class, task, path, overrides=None, replace_sections=None, job=None):
@@ -171,7 +208,17 @@ def visualization_entry_main(entry_path, model_class, probe_class, task, config_
         if frozen != entry:
             raise ValueError("直接运行的可视化入口未在当前实验登记")
         job = read_json(os.environ["CORE_DSE_INFERENCE_JOB"]) if os.environ.get("CORE_DSE_INFERENCE_JOB") else {}
-        return execute_visualization(entry, model_class, probe_class, task, job.get("config_path", config_path), overrides, replace_sections, job)
+        config_path = job.get("config_path", config_path)
+        options = read_inference_options(config_path, overrides, replace_sections)
+        if "individual" not in options:
+            return execute_visualization(entry, model_class, probe_class, task, config_path, overrides, replace_sections, job)
+        from utils.visualization.probe_visualization_runner import run_visualization
+
+        result = run_visualization(entry.parent.parent, options, task, entry.parent)
+        for key in ("event_file", "result_file"):
+            if job.get(key):
+                write_json(job[key], result)
+        return result
     try:
         options = read_inference_options(config_path, overrides, replace_sections)
         if not options.get("experiment_dir"):
@@ -179,6 +226,10 @@ def visualization_entry_main(entry_path, model_class, probe_class, task, config_
         experiment = absolute_path(options.experiment_dir, entry.parents[2])
         if OmegaConf.load(experiment / "config.yaml").get("task") != task:
             raise ValueError("可视化入口与实验任务不一致")
-        return launch_frozen_visualization(experiment, config_path, overrides, replace_sections)
+        if "individual" not in options:
+            return launch_frozen_visualization(experiment, config_path, overrides, replace_sections)
+        from utils.visualization.probe_visualization_runner import run_visualization
+
+        return run_visualization(experiment, options, task, entry.parents[2])
     except Exception as error:
         return {"status": "failed", "run_dir": None, "error": f"{type(error).__name__}: {error}"}
