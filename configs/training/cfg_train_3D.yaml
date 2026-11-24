@@ -1,39 +1,45 @@
 exp_info: |  # 可自由填写的多行实验描述
-  数据集：Hard_3D_ArrayA；模型：DSENet_3D。
+  数据集：Hard_3D_ArrayA；模型：SpatialNet_CORE_layerwise。
 
-network: DSENet_3D  # 自定义模型或实验名称，用于输出目录及记录
+network: SpatialNet_CORE_layerwise  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
   # 音频输入与 STFT
+  stft_length: 512  # STFT 窗长及 FFT 点数
+  stft_shift: 256  # STFT 帧移采样点数
+  sample_rate: 16000  # 输入音频采样率，单位 Hz
   n_channels: 6  # 输入麦克风通道数
-  dim_input: 12  # 多麦频谱实部和虚部的总特征数，等于 2 × n_channels
-  dim_output: 2  # 单个目标的复频谱，实部和虚部各占一维
-  n_fft: 512  # FFT 点数
-  n_hop: 256  # STFT 帧移采样点数
-  win_len: 512  # STFT 窗长采样点数
-  win: hann_window  # STFT 和逆变换的窗函数
-  num_freqs: 257  # 单边频点数，等于 n_fft // 2 + 1
-  ref_channel: 0  # 用于频谱归一化的参考麦克风编号
-  norm_mode: frequency  # 参考麦克风频谱归一化模式
-  norm_online: true  # 归一化是否使用在线统计
+  use_input_normalization: true  # 参考麦逐时频幅度归一化，输出时恢复尺度
 
-  # 三维方向线索
-  d_embedding: 40  # 方位角和仰角各自的循环编码维度
-  d_alpha: 20  # 循环方向编码的尺度系数
+  # 粗提取器（CE）分支
+  spectral_num_blocks: 1  # 频谱分支的条件融合块数
+  spectral_ce_hidden_dim: 64  # 频谱分支隐藏通道数
+  ipd_num_blocks: 1  # IPD 分支的条件融合块数
+  ipd_ce_hidden_dim: 64  # IPD 分支隐藏通道数
 
-  # SpatialNet 主干
-  num_layers: 6  # 主干层数
-  dim_hidden: 128  # 主干隐藏特征维度
-  dim_ffn: 256  # 时间卷积前馈层的中间维度
-  dim_squeeze: 4  # 全频带线性模块的压缩通道数
-  num_heads: 4  # 窄带自注意力头数
-  encoder_kernel_size: 5  # 输入时间卷积的核大小
-  kernel_size: [5, 3]  # 频率卷积和时间卷积的核大小
-  conv_groups: [8, 8]  # 频率卷积和时间卷积的分组数
-  dropout: [0.0, 0.0, 0.0]  # 注意力、前馈和全频带模块的丢弃概率
-  norms: [LN, LN, GN, LN, LN, LN]  # SpatialNet 层内各位置的归一化类型
-  padding: zeros  # 频率卷积的填充模式
-  full_share: 0  # 全频带线性映射开始共享前的层索引
+  # 方向编码与条件融合
+  spherical_order: 7  # 球谐方向编码的最高阶数
+  num_heads: 4  # 条件融合注意力头数
+
+  # 局部门控模块（LGM）
+  ffn_multiplier: 1.0  # LGM 隐藏通道扩张倍数
+  temporal_kernel_size: 5  # LGM 时间卷积核大小
+  conv_groups: 16  # LGM 局部卷积分组数；null 表示深度卷积
+  projection_groups: 2  # LGM 输入和输出投影分组数
+  dropout: 0.0  # 条件融合层与 LGM 的丢弃概率
+
+  # 精细增强器（FE）
+  spatialnet_num_layers: 6  # SpatialNet 主干层数
+  spatialnet_dim_hidden: 128  # 主干隐藏特征维度
+  spatialnet_dim_ffn: 256  # 主干时间卷积前馈层的中间维度
+  spatialnet_dim_squeeze: 4  # 全频线性模块的压缩通道数
+  spatialnet_num_heads: 4  # 主干自注意力头数
+  spatialnet_encoder_kernel_size: 5  # 主干输入时间卷积核大小
+  spatialnet_kernel_size: [5, 3]  # 主干频率卷积和时间卷积的核大小
+  spatialnet_conv_groups: [8, 8]  # 主干频率卷积和时间卷积的分组数
+  spatialnet_full_share: 0  # 编号大于该值的层共享前层全频线性参数，层编号从 0 开始
+  spatialnet_padding: zeros  # 主干频率卷积的边界填充模式
+  spatialnet_dropout: [0, 0, 0]  # 主干自注意力、时间前馈和全频模块的丢弃概率
 
 data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA
 # data_root: /data/ssd1/yifei.yang/from_g12_ssd1/Datasets/SimMC/Hard_3D_ArrayA
