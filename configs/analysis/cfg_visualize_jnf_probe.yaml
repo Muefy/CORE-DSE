@@ -36,7 +36,7 @@ individual:
     mask_percentile: 99.0  # 各掩码分图显示上限的百分位数。
 
 paper:
-  enabled: true  # 生成底座与 Probe 的五面板或六面板对照图。
+  enabled: false  # 生成底座与 Probe 的五面板或六面板对照图。
   style:
     dpi: 300  # 论文合图分辨率。
     output_formats: [png, pdf]  # 独立于分图的保存格式。

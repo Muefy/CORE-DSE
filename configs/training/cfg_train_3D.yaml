@@ -9,7 +9,7 @@ network_config:
   stft_shift: 256  # STFT 帧移采样点数
   sample_rate: 16000  # 输入音频采样率，单位 Hz
   n_channels: 6  # 输入麦克风通道数
-  use_input_normalization: true  # 参考麦逐时频幅度归一化，输出时恢复尺度
+  use_input_normalization: false  # 参考麦逐时频幅度归一化，输出时恢复尺度
 
   # 粗提取器（CE）分支
   spectral_num_blocks: 1  # 频谱分支的条件融合块数
@@ -98,7 +98,7 @@ scheduler:
 
 runtime:
   device: auto  # 运行设备：auto、cpu 或 cuda
-  gpu_ids: [2,3,6,7]  # 可见 GPU 编号列表
+  gpu_ids: [2,3,4,5]  # 可见 GPU 编号列表
   cpu_processes: 1  # CPU/Gloo 训练进程数
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 4  # 每个进程的数据读取 worker 数

@@ -11,7 +11,7 @@ network_config:
   stft_shift: 256  # STFT帧移采样点数
   sample_rate: 16000  # 模型实际音频采样率Hz
   n_channels: 6  # 输入麦克风通道数
-  use_input_normalization: true  # 按参考麦时频幅度归一化，重建时恢复幅度尺度
+  use_input_normalization: false  # 按参考麦时频幅度归一化，重建时恢复幅度尺度
 
   # 粗提取器（CE）分支
   use_spectral_branch: true  # 启用频谱CE分支
