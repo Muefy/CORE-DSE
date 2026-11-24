@@ -11,7 +11,7 @@ from itertools import islice
 from numbers import Integral
 from pathlib import Path, PureWindowsPath
 
-from data.output.audio_paths import REFERENCE_TYPES, reference_relative_path
+from data.output.audio_paths import REFERENCE_TYPES, matches_reference_path
 
 
 TASKS = {"enhancement", "extraction_2d", "extraction_3d", "separation", "doa_separation"}
@@ -306,8 +306,7 @@ def _select_annotated_targets(row, csv_path, target_type, targets, path_cache):
         raise ValueError(f"样本 {sample_id!r} 的 {target_type!r} 目标数量与主 CSV 不一致")
     for index, value in enumerate(paths):
         path = _relative_audio_path(value, csv_path, f"target_paths_by_type.{target_type}", path_cache)
-        expected = csv_path.parent / reference_relative_path(sample_id, target_type, index)
-        if path != expected:
+        if not matches_reference_path(path, sample_id, target_type, index, csv_path.parent):
             raise ValueError(f"样本 {sample_id!r} 的 {target_type!r} 目标路径与说话人槽位 {index} 不一致：{path}")
     row["target_paths"] = paths
 

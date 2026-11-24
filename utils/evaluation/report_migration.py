@@ -12,9 +12,9 @@ from datetime import datetime
 from pathlib import Path
 
 from utils.evaluation.evaluation_output import (
-    METRIC_FIELDS, TRANSCRIPT_FIELDS, ordered_metric_rows, read_metric_rows, rebuild_summary,
-    text_metric_identity, text_metric_name, write_mixture_reports, write_summary,
-    summarize_metrics,
+    METRIC_FIELDS, TRANSCRIPT_FIELDS, evaluation_heading, model_evaluation_headings,
+    ordered_metric_rows, read_metric_rows, summarize_metrics, text_metric_identity, text_metric_name,
+    with_evaluation_headings, write_mixture_reports, write_summary,
 )
 
 
@@ -262,7 +262,7 @@ def _model_plan(directory, info, metrics):
         summaries.extend({"output_name": output, **row} for row in summarize_metrics(info["dataset"], source, rows))
     with tempfile.TemporaryDirectory(prefix="core_report_summary_") as temporary:
         stage = Path(temporary)
-        write_summary(stage, summaries)
+        write_summary(stage, summaries, headings=model_evaluation_headings(directory, info["outputs"]))
         payload.update(_copy_reports(stage))
     return payload, changes
 
@@ -313,7 +313,9 @@ def _postfilter_plan(directory, info, metrics):
         stage = Path(temporary)
         original_summary = _csv_rows(directory / "summary.csv") if (directory / "summary.csv").is_file() else []
         name = original_summary[0]["dataset"] if original_summary else info.get("dataset", directory.name)
-        write_summary(stage, [{"output_name": "model", **row} for row in summarize_metrics(name, samples, rows)])
+        heading = evaluation_heading(info, directory / "target_mapping.csv")
+        write_summary(stage, [{"output_name": "model", **row} for row in summarize_metrics(name, samples, rows)],
+                      headings={"model": heading})
         payload.update(_copy_reports(stage))
     reports = dict(info.get("report_sha256", {}))
     for name, content in payload.items():
@@ -390,30 +392,78 @@ def _publish(directory, payload, original):
 def _sync_postfilter_parent(directory, info):
     """同步后处理模型根中的参考状态副本和合并总体报告。"""
     model = directory.parent.parent
-    path = model / "run.json"
+    path, overall_path = model / "run.json", model / "overall.txt"
     if not path.is_file():
         return False
-    state = _read(path)
+    original = {"run.json": path.read_bytes(),
+                "overall.txt": overall_path.read_bytes() if overall_path.is_file() else None}
+    state = json.loads(original["run.json"])
     if not isinstance(state.get("evaluations"), dict):
         return False
-    from utils.inference.inference_output import write_json
-    changed = state["evaluations"].get(directory.name) != info
-    if changed:
+    from utils.inference.postfilter_evaluation import postfilter_overall_text
+
+    payload = {}
+    if state["evaluations"].get(directory.name) != info:
         state["evaluations"][directory.name] = info
-        write_json(path, state)
-    references = list(state["evaluations"])
-    sections = []
-    for reference in references:
-        heading = f"[{reference}]" + (" 与源评估同参考" if reference == state.get("source_target_type") else "")
-        overall = (model / "evaluations" / reference / "overall.txt").read_text(encoding="utf-8").rstrip()
-        sections.append(f"{heading}\n{overall}")
-    overall_path = model / "overall.txt"
-    expected = "\n\n".join(sections) + "\n"
-    if sections and (not overall_path.is_file() or overall_path.read_text(encoding="utf-8") != expected):
-        from utils.inference.postfilter_evaluation import _write_overall
-        _write_overall(model, state["evaluations"], state.get("source_target_type"), references)
-        changed = True
-    return changed
+        payload["run.json"] = _json_bytes(state)
+    evaluations = state["evaluations"]
+    overall = postfilter_overall_text(model, evaluations, state.get("source_target_type"), evaluations)
+    if overall:
+        payload["overall.txt"] = overall.encode("utf-8")
+    return bool(_publish(model, payload, original))
+
+
+def refresh_evaluation_headings(directory, *, dry_run=True):
+    """只整理已完成模型或后处理参考的标题与校验值，保留现有指标及策略。"""
+    directory = Path(directory).expanduser().resolve(strict=True)
+    if type(dry_run) is not bool:
+        raise ValueError("dry_run 必须为布尔值")
+    report = {"directory": str(directory), "status": "unchanged", "changed_files": []}
+    if (directory / "metrics/run.json").is_file() or (directory / "test/metrics/run.json").is_file():
+        return report
+
+    state_path = directory / "run.json"
+    original = {"run.json": state_path.read_bytes()}
+    state = json.loads(original["run.json"])
+    outputs = state.get("outputs")
+    postfilter = "report_sha256" in state
+    if isinstance(outputs, dict):
+        if any(item.get("status") == "running" for item in outputs.values()):
+            return {**report, "status": "deferred"}
+        headings = model_evaluation_headings(directory, outputs)
+    elif postfilter and state.get("status") == "completed":
+        headings = {"model": evaluation_heading(state, directory / "target_mapping.csv")}
+    else:
+        return {**report, "status": "deferred"}
+    if not headings:
+        return report
+
+    payload = {}
+    for name in ("summary.txt", "overall.txt"):
+        path = directory / name
+        original[name] = path.read_bytes()
+        text = with_evaluation_headings(original[name].decode("utf-8"), headings, overall=name == "overall.txt")
+        content = text.encode("utf-8")
+        if content != original[name]:
+            payload[name] = content
+    migration_hashes = state.get("report_migration", {}).get("reports", {})
+    report_hashes = state.get("report_sha256", {})
+    for name, content in payload.items():
+        digest = _sha(content)
+        for hashes in (migration_hashes, report_hashes):
+            if name in hashes and hashes[name] != digest:
+                hashes[name] = digest
+                report["metadata_updated"] = True
+    if report.get("metadata_updated"):
+        payload["run.json"] = _json_bytes(state)
+    report["headings"] = headings
+    if dry_run:
+        return {**report, "status": "dry_run" if payload else "unchanged", "changed_files": list(payload)}
+    report["changed_files"] = _publish(directory, payload, original)
+    report["synchronized_parent"] = postfilter and _sync_postfilter_parent(directory, state)
+    if report["changed_files"] or report["synchronized_parent"]:
+        report["status"] = "completed"
+    return report
 
 
 def migrate_reports(directory, metrics, *, dry_run=True):

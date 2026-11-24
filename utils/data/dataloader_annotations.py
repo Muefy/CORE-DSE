@@ -10,7 +10,7 @@ import soundfile as sf
 import torch
 from torch.utils.data import Dataset
 
-from data.output.audio_paths import REFERENCE_TYPES, reference_relative_path
+from data.output.audio_paths import REFERENCE_TYPES, matches_reference_path
 from utils.data.data_contract import read_metadata
 
 
@@ -109,8 +109,7 @@ def _target_paths(row, sample, root, target_type, enrollment_paths):
         for index, value in enumerate(values):
             field = f"{name}.{kind}[{index}]"
             path = _audio_path(value, root, field)
-            expected = root / reference_relative_path(sample_id, kind, index)
-            if path != expected:
+            if not matches_reference_path(path, sample_id, kind, index, root):
                 raise ValueError(f"{field} 与样本编号或说话人槽位不一致：{path}")
             if path == sample["mixture_path"] or path in enrollment_paths:
                 raise ValueError(f"{field} 不能同时作为混合或注册 WAV")

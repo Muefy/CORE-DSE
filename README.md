@@ -45,7 +45,7 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 
 合成的 `acoustics.target_type` 是有序列表，默认 `[early_reb, direct]`，也可显式加入 `dry`。主 CSV 使用首种参考，`annotations.jsonl` 保存每种参考的路径。直达声和混合共享 Mic 0 的传播时基，保留距离衰减及所用声学后端的频率响应。干声将 Mic 0 的直达时延取为最近整数采样点，仅平移原始语音，随后沿用共同电平控制。
 
-音频按划分总数补齐样本编号。例如 1,000 条测试样本使用 `0001` 至 `1000`。混合放在 `test/mixture/0001_mix.wav`，参考放在 `test/reference/direct/speaker_00/0001_ref_01.wav` 等位置。注册语音和对应清单位于同一划分，合成参数、场景明细和复现入口分别保存在根目录的 `generation_info.json`、`synthesis_metadata.jsonl` 和 `codes/`。
+音频按划分总数补齐样本编号。例如 1,000 条测试样本使用 `0001` 至 `1000`。混合放在 `test/mixture/0001_mix.wav`，参考放在 `test/reference/direct/speaker_00/0001_ref_00.wav` 等位置。参考目录和文件名的说话人编号均从 `00` 开始。注册语音和对应清单位于同一划分，合成参数、场景明细和复现入口分别保存在根目录的 `generation_info.json`、`synthesis_metadata.jsonl` 和 `codes/`。
 
 含 `test` 的合成完成后自动评估 Mic 0 混合。各参考的波形指标、共享指标和运行记录写入 `test/metrics/`，摘要写入 `test/summary.txt` 和 `test/overall.txt`。评估最多使用四张可见 GPU，以 `evaluation.min_free_vram_gib` 筛选剩余显存。缺少符合条件的设备时记录待运行状态，可用 [evaluate_test_mixture.py](scripts/inference/evaluate_test_mixture.py) 补跑。
 
@@ -111,11 +111,11 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 当前 DSE 入口可复用历史实验的冻结模型并使用新版评估。单目标提取沿用 CSV 的 `target_index`，逐 DOA 分离才遍历全部方向。每个评估进程逐块更新 `performance.json`：`ASR_whisper`、`ASR_qwen` 的 `seconds` 为累计解码耗时，`load_seconds` 单独记录模型初始化耗时；多卡汇总为各卡时间之和，与整个任务的实际经过时间不同。
 
-`audio/` 中的音频按完整测试 CSV 的样本顺序从 1 编号，位数由该测试集的样本总数决定。1000 条的单路输出使用 `0001_est_01.wav` 至 `1000_est_01.wav`，提取原场景第 03 位说话人使用 `0001_est_03.wav`。多 GPU 和各输出分支共用相同的样本编号，清单中的原始 `sample_id` 保持不变。
+`audio/` 中的音频按完整测试 CSV 的样本顺序从 1 编号，位数由该测试集的样本总数决定。说话人编号从 `00` 开始。1,000 条仅提取索引为 0 的说话人的输出使用 `0001_est_00.flac` 至 `1000_est_00.flac`，提取索引为 2 的说话人时使用 `0001_est_02.flac`。多 GPU 和各输出分支共用相同的样本编号，清单中的原始 `sample_id` 保持不变。
 
 推理输出使用单通道 PCM16 FLAC，评估兼容 FLAC 与既有 PCM16 WAV，统一核对解码后的波形校验值。顶层 `save_audio_count` 默认 `null`，保留每个测试集及输出分支的全部音频，便于后续补评。填入正整数时，整个测试集仍参与推理和评分，成功后只保留测试 CSV 前若干条样本的全部输出路。`outputs.csv` 列出实际保存的音频，`run.json` 的 `audio_retention` 记录完整样本数及保留数。对已裁剪的测试集进行全量补评或后处理，需要先恢复完整预测音频。
 
-盲分离有参考时，按整段 SI-SDR 最优配对保存音频，`est_01`、`est_02` 等对应 CSV 中的参考说话人顺序，与逐 DOA 分离一致。无参考时按模型输出槽位保存。`outputs.csv` 保留模型的原始 `prediction_index`，文件路径指向实际保存的编号。单独评估可按当前参考重新计算配对，已有文件的编号由保存时的参考顺序决定。
+盲分离有参考时，按整段 SI-SDR 最优配对保存音频，`est_00`、`est_01` 等对应 CSV 中的参考说话人顺序，与逐 DOA 分离一致。无参考时按模型输出槽位保存。`outputs.csv` 保留模型的原始 `prediction_index`，文件路径指向实际保存的编号。单独评估可按当前参考重新计算配对，已有文件的编号由保存时的参考顺序决定。
 
 默认评估包括 SpkSim、WER 和 UTMOS。SpkSim 对比每路输出与标注指定的独立注册语音，WER 将 Whisper Large-v3 的英文转写与片段标注比较，UTMOS22 Strong 预测输出语音自然度。运行前按 [评估权重说明](utils/evaluation/pretrained/README.md) 准备权重。已完成的盲分离和逐 DOA 分离实验可用 [补评入口](scripts/inference/supplement_evaluation.py) 的 `args` 指定测试结果目录，复用保存的音频和配对，补算这三项及 SAR、SIR。
 

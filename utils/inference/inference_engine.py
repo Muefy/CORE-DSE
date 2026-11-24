@@ -30,8 +30,8 @@ from utils.evaluation.evaluation_output import rebuild_summary
 from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
 from utils.inference.inference_output import (
-    audio_sample_stems, output_directory, prediction_filenames, publish_output, retain_prediction_audio,
-    save_prediction_audio, transcode_prediction_to_flac, write_json,
+    PREDICTION_NAMING, audio_sample_stems, output_directory, prediction_filenames, publish_output,
+    retain_prediction_audio, save_prediction_audio, transcode_prediction_to_flac, write_json,
 )
 from utils.inference.inference_progress import InferenceProgress
 from utils.runtime.processes import collect_processes, process_identity, terminate_processes
@@ -412,6 +412,8 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                 "input_identity": identities[dataset["name"]], "execution_runtime": config["runtime"],
                 "execution_device": job.get("execution_device"),
                 "started_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+            if revision := job.get("coordinator_git_revision"):
+                info["outputs"][name]["coordinator_git_revision"] = revision
             if config["mode"] != "evaluate" and dataset["name"] not in reused:
                 info["outputs"][name].pop("audio_retention", None)
             # 本次运行重新建立评估身份，旧的补评和注册记录不适用于新结果。
@@ -484,6 +486,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                         indexed = publish_output(staged, run / name / output_folder, rows, samples)
                         previous[name][output] = indexed
                         states[name]["outputs"][output].update(inference_status="completed",
+                            prediction_naming=PREDICTION_NAMING,
                             manifest_sha256=file_sha256(run / name / output_folder / "outputs.csv"),
                             prediction_counts={sample_id: entries[0]["prediction_count"] for sample_id, entries in indexed.items()})
                 publish("prediction_complete")

@@ -1,10 +1,11 @@
-"""在 SimMC 中无损迁移历史推理 WAV，更新清单并保留原评估指标。"""
+"""无损迁移 SimMC 历史推理音频的格式和编号，同步清单及评估引用。"""
 
 import csv
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -13,8 +14,10 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from utils.inference.inference_data import waveform_sha256
-from utils.inference.inference_output import PREDICTION_FIELDS, write_json, write_pcm16_flac
+from utils.inference.inference_data import json_sha256, waveform_sha256
+from utils.inference.inference_output import (
+    PREDICTION_FIELDS, PREDICTION_NAMING, write_json, write_pcm16_flac,
+)
 from utils.runtime.results_maintenance import path_dependencies, runtime_dependencies
 
 
@@ -22,6 +25,7 @@ DEFAULT_SIM_MC = Path("/data/ssd1/yifei.yang/EXP_Results/SimMC")
 _STAGE_NAME = ".flac-migration-stage"
 _EXCLUDED = {"audio", "codes", "checkpoints", "DSE_Postfilters", "postfilter_output", _STAGE_NAME}
 _WAVE_FORMATS = {".wav": "WAV", ".flac": "FLAC"}
+_NUMBERED_OUTPUT = re.compile(r"(.+)_(est|target)_(\d+)")
 
 
 def _checked_path(path, parent):
@@ -91,7 +95,43 @@ def _check_slots(indexed, counts):
         raise ValueError("预测槽位与历史说话人数量不符")
 
 
-def _plan_output(folder, state, mapping_paths, changes, writes, removals, restore=None):
+def _zero_based_name(path, row, already_zero_based):
+    """沿用历史文件记录的说话人顺序，独立于模型原始输出槽位。"""
+    match = _NUMBERED_OUTPUT.fullmatch(path.stem)
+    if match is not None:
+        sample_stem, prefix, number = match.groups()
+        if already_zero_based and prefix != "est":
+            raise ValueError(f"已声明零基编号的音频格式不符：{path}")
+        speaker = int(number) - (0 if already_zero_based else 1)
+        if speaker < 0:
+            raise ValueError(f"音频编号与记录的命名规则不符：{path}")
+        return f"{sample_stem}_est_{speaker:02d}.flac"
+    if (not already_zero_based and path.stem.endswith("_enhanced")
+            and int(row["prediction_count"]) == 1 and int(row["prediction_index"]) == 0):
+        return f"{path.stem.removesuffix('_enhanced')}_est_00.flac"
+    raise ValueError(f"不能确定历史预测的说话人编号：{path}")
+
+
+def _rebase_annotations(state, reference_mapper, csv_hashes):
+    """只更新已校验改名的参考路径和输入 CSV 的字节摘要。"""
+    annotations = state.get("annotations")
+    if reference_mapper is not None and annotations:
+        old_hash = json_sha256(annotations)
+        for sample in annotations:
+            sample["target_paths"] = [reference_mapper(path) for path in sample["target_paths"]]
+            for audio in sample.get("audio_files", ()):
+                audio["path"] = reference_mapper(audio["path"])
+        supplemental = state.get("supplemental_evaluation", {})
+        if supplemental.get("annotation_sha256") == old_hash:
+            supplemental["annotation_sha256"] = json_sha256(annotations)
+    inputs = state.get("input_identity", {})
+    hashes = csv_hashes.get(inputs.get("csv_path"))
+    if hashes and inputs.get("csv_sha256") == hashes[0]:
+        inputs["csv_sha256"] = hashes[1]
+
+
+def _plan_output(folder, state, mapping_paths, changes, writes, removals, restore=None, *,
+                 zero_based=False, inherited_zero_based=False, reference_mapper=None):
     """生成全量输出、映射和运行记录的新字节，准备常规转码或恢复缺失路。"""
     audio_dir, manifest = folder / "audio", folder / "outputs.csv"
     original = manifest.read_bytes()
@@ -158,13 +198,15 @@ def _plan_output(folder, state, mapping_paths, changes, writes, removals, restor
     filenames, used = {}, set()
     new_rows = []
     primary_pairs = next(iter(mapping_data.values()))[3] if mapping_data else {}
+    already_zero_based = inherited_zero_based or state.get("prediction_naming") == PREDICTION_NAMING
     for key, row in indexed.items():
         source = source_paths[key]
         old_name = primary_pairs[key] if key in restored else source
-        destination = (audio_dir / old_name.name).with_suffix(".flac")
+        name = _zero_based_name(old_name, row, already_zero_based) if zero_based else old_name.with_suffix(".flac").name
+        destination = audio_dir / name
         _checked_path(destination, audio_dir)
         if destination != source:
-            if destination.exists():
+            if destination.exists() and destination not in old_paths:
                 raise FileExistsError(f"FLAC 已存在，拒绝覆盖：{destination}")
             writes[destination] = source, row
             if key in old_slots:
@@ -193,6 +235,8 @@ def _plan_output(folder, state, mapping_paths, changes, writes, removals, restor
             if len(ids) != retention["total_samples"] or len(indexed) != retention["total_audio_files"]:
                 raise ValueError("恢复数量与历史全量音频记录不符")
             retention.update(limit=None, saved_samples=len(ids), saved_audio_files=len(indexed), sample_ids=ids)
+    if zero_based:
+        state["prediction_naming"] = PREDICTION_NAMING
     for path, (content, mapping_fields, rows, _) in mapping_data.items():
         for row in rows:
             key = _slot(row)
@@ -200,6 +244,12 @@ def _plan_output(folder, state, mapping_paths, changes, writes, removals, restor
                 row["prediction_path"] = str(filenames[key])
             elif not state.get("audio_retention"):
                 raise ValueError(f"已发布映射包含不存在的预测：{key}")
+            elif zero_based:
+                prior = Path(row["prediction_path"])
+                slot = {**row, "prediction_count": state["prediction_counts"][key[0]]}
+                row["prediction_path"] = str(prior.with_name(_zero_based_name(prior, slot, already_zero_based)))
+            if reference_mapper is not None and row.get("target_path"):
+                row["target_path"] = reference_mapper(row["target_path"])
         updated = _csv_bytes(mapping_fields, rows)
         if updated != content:
             changes[path] = content, updated
@@ -213,7 +263,7 @@ def _change_json(path, before, state, changes):
         changes[path] = before, _json_bytes(state)
 
 
-def _plan_run(directory, restore):
+def _plan_run(directory, restore, *, zero_based=False, reference_mapper=None, csv_hashes=None):
     """规划主输出及依赖的后处理结果，将全部相关记录归入同一次发布。"""
     run_path = directory / "run.json"
     original = run_path.read_bytes()
@@ -224,6 +274,7 @@ def _plan_run(directory, restore):
     changes, writes, removals = {}, {}, []
     files = restored = 0
     manifest_digests = None
+    source_zero_based = outputs.get("model", {}).get("prediction_naming") == PREDICTION_NAMING
     for output, model_state in outputs.items():
         folder = directory / f"{output}_output"
         if not (folder / "outputs.csv").is_file():
@@ -232,7 +283,9 @@ def _plan_run(directory, restore):
         total, added, digests, hashes = _plan_output(
             folder, model_state, [mapping] if mapping.is_file() else [], changes, writes, removals,
             restore if output == "model" else None,
+            zero_based=zero_based, reference_mapper=reference_mapper,
         )
+        _rebase_annotations(model_state, reference_mapper, csv_hashes or {})
         supplemental = model_state.get("supplemental_evaluation")
         if supplemental and supplemental.get("manifest_sha256") == hashes[0]:
             supplemental["manifest_sha256"] = hashes[1]
@@ -266,6 +319,7 @@ def _plan_run(directory, restore):
                 refs[label] = ref_path, ref_original, ref_state, ref / "target_mapping.csv"
             total, _, digests, hashes = _plan_output(
                 path.parent / "model_output", record, [item[3] for item in refs.values()], changes, writes, removals,
+                zero_based=zero_based, inherited_zero_based=source_zero_based, reference_mapper=reference_mapper,
             )
             for label, (ref_path, ref_original, ref_state, mapping) in refs.items():
                 if ref_state["manifest_sha256"] != hashes[0]:
@@ -300,6 +354,9 @@ def _prepare_flac(task):
         raise ValueError(f"源预测音频与清单内容不一致：{source}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     if info.format == "FLAC":
+        if source.stat().st_dev == destination.parent.stat().st_dev:
+            os.link(source, destination)
+            return
         shutil.copy2(source, destination)
     else:
         write_pcm16_flac(destination, pcm, rate)
@@ -329,15 +386,24 @@ def _rollback_or_finish(directory, stage):
             temporary = stage / "recover.tmp"
             shutil.copy2(backup, temporary)
             os.replace(temporary, target)
-    if commit:
+    displaced = state.get("displaced", False)
+    if commit and not displaced:
         for relative in state["removals"]:
             _checked_path(directory / relative, directory).unlink(missing_ok=True)
-    else:
+    if not commit:
         for relative in state["writes"]:
             target = _checked_path(directory / relative, directory)
             staged = _checked_path(stage / "files" / relative, stage)
             if target.is_file() and target.samefile(staged):
                 target.unlink()
+        if displaced:
+            for relative in state["removals"]:
+                target = _checked_path(directory / relative, directory)
+                original = _checked_path(stage / "original_audio" / relative, stage)
+                if not target.exists():
+                    os.link(original, target)
+                elif not target.samefile(original):
+                    raise RuntimeError(f"恢复期间源音频位置被占用：{target}")
     shutil.rmtree(stage)
 
 
@@ -358,14 +424,25 @@ def _publish(directory, stage, changes, writes, removals, workers):
             for location, content in ((stage / "backup" / relative, old), (stage / "new" / relative, new)):
                 location.parent.mkdir(parents=True, exist_ok=True)
                 location.write_bytes(content)
+        # 全量移出旧音频后才发布，避免 02→01 与 01→00 的名称重叠。
+        displaced = not set(writes).isdisjoint(removals)
+        if displaced:
+            for path in removals:
+                original = stage / "original_audio" / path.relative_to(directory)
+                original.parent.mkdir(parents=True, exist_ok=True)
+                os.link(path, original)
         journal = {
             "directory": str(directory), "status": "publishing",
             "changes": {str(path.relative_to(directory)): [_digest(old), _digest(new)]
                         for path, (old, new) in changes.items()},
             "writes": [str(path.relative_to(directory)) for path in writes],
             "removals": [str(path.relative_to(directory)) for path in removals],
+            "displaced": displaced,
         }
         write_json(stage / "journal.json", journal)
+        if displaced:
+            for path in removals:
+                path.unlink()
         for target in writes:
             os.link(stage / "files" / target.relative_to(directory), target)
         for path in changes:
@@ -375,37 +452,41 @@ def _publish(directory, stage, changes, writes, removals, workers):
         _rollback_or_finish(directory, stage)
 
 
-def migrate_prediction_run(directory, *, root=DEFAULT_SIM_MC, dry_run=True, restore=None, workers=8):
+def migrate_prediction_run(directory, *, root=DEFAULT_SIM_MC, dry_run=True, restore=None, workers=8,
+                           zero_based=False, reference_mapper=None, csv_hashes=None):
     """迁移一组测试结果，按需加入单独重推理暂存的缺失预测。"""
     root = Path(root).expanduser().resolve(strict=True)
     directory = _checked_path(Path(directory).expanduser(), root)
     if (not directory.is_dir() or "inference" not in directory.relative_to(root).parts
             or path_dependencies(directory, runtime_dependencies())):
         raise ValueError(f"推理结果不在维护范围内或当前正在被使用：{directory}")
-    if type(dry_run) is not bool or type(workers) is not int or workers < 1:
-        raise ValueError("dry_run 须为布尔值，workers 须为正整数")
+    if type(dry_run) is not bool or type(zero_based) is not bool or type(workers) is not int or workers < 1:
+        raise ValueError("dry_run 和 zero_based 须为布尔值，workers 须为正整数")
+    options = {"zero_based": zero_based, "reference_mapper": reference_mapper, "csv_hashes": csv_hashes}
     if dry_run:
-        return _migrate(directory, dry_run, restore, workers)
+        return _migrate(directory, dry_run, restore, workers, **options)
     # Linux 目录锁无需写入额外锁文件，同一结果目录不能并发迁移。
     import fcntl
 
     descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return _migrate(directory, dry_run, restore, workers)
+        return _migrate(directory, dry_run, restore, workers, **options)
     finally:
         os.close(descriptor)
 
 
-def _migrate(directory, dry_run, restore, workers):
+def _migrate(directory, dry_run, restore, workers, **options):
     """在锁内处理上一轮事务和本次产物。"""
     stage = _checked_path(directory / _STAGE_NAME, directory)
     if stage.exists():
         if dry_run:
             raise RuntimeError(f"检测到尚未恢复的迁移事务：{stage}")
         _rollback_or_finish(directory, stage)
-    changes, writes, removals, files, restored = _plan_run(directory, restore)
-    result = {"directory": str(directory), "audio_files": files, "converted": len(removals),
+    changes, writes, removals, files, restored = _plan_run(directory, restore, **options)
+    converted = sum(source.suffix.lower() == ".wav" for source, _ in writes.values())
+    result = {"directory": str(directory), "audio_files": files, "converted": converted,
+              "renamed": len(removals),
               "restored": restored, "updated_records": len(changes)}
     if not dry_run and (changes or writes or removals):
         _publish(directory, stage, changes, writes, removals, workers)

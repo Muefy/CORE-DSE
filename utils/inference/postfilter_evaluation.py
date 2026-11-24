@@ -11,7 +11,10 @@ import yaml
 
 from utils.data.data_contract import read_metadata, read_reference_types
 from utils.evaluation.evaluation_engine import prepare_speaker_references
-from utils.evaluation.evaluation_output import read_metric_rows, rebuild_summary, text_metric_identity, text_metric_name, write_transcripts
+from utils.evaluation.evaluation_output import (
+    evaluation_heading, read_metric_rows, rebuild_summary, text_metric_identity, text_metric_name,
+    with_evaluation_headings, write_transcripts,
+)
 from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.evaluation.metric_suite import DEFAULT_METRICS, DNSMOS_NAMES, SIGNAL_NAMES
 from utils.inference.inference_config import TASK_ENTRIES, read_json
@@ -244,18 +247,28 @@ def _read_published(folder, identity):
     return state
 
 
-def _write_overall(directory, states, source_target_type, reference_types):
-    """按参考顺序原子汇总已发布的报告，标明与源结果对应的参考。"""
+def postfilter_overall_text(directory, states, source_target_type, reference_types):
+    """合并各参考自己的标题和指标，标明源评估使用的参考。"""
     sections = []
     for reference in reference_types:
         if reference in states:
-            heading = f"[{reference}]" + (" 与源评估同参考" if reference == source_target_type else "")
-            overall = (directory / "evaluations" / reference / "overall.txt").read_text(encoding="utf-8").rstrip()
-            sections.append(f"{heading}\n{overall}")
-    if sections:
+            child = directory / "evaluations" / reference
+            heading = evaluation_heading(states[reference], child / "target_mapping.csv")
+            overall = (child / "overall.txt").read_text(encoding="utf-8")
+            section = with_evaluation_headings(overall, {"model": heading}, overall=True).strip()
+            if reference == source_target_type:
+                section = section.replace(heading, heading + " 与源评估同参考", 1)
+            sections.append(section)
+    return "\n\n".join(sections) + "\n" if sections else ""
+
+
+def _write_overall(directory, states, source_target_type, reference_types):
+    """按参考顺序原子发布已完成的总体报告。"""
+    content = postfilter_overall_text(directory, states, source_target_type, reference_types)
+    if content:
         with tempfile.TemporaryDirectory(prefix=".overall_", dir=directory) as temporary_dir:
             temporary = Path(temporary_dir) / "overall.txt"
-            temporary.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
+            temporary.write_text(content, encoding="utf-8")
             temporary.replace(directory / "overall.txt")
 
 
@@ -345,6 +358,7 @@ def evaluate_postfilter(plan, indexed, output_dir, *, devices, cpu_threads, on_p
                                          asr_models=config.get("asr", {}).get("models", ["whisper"]))
                 rebuild_summary(staged, dataset["name"], {"model": {
                     "evaluation_status": "completed", "evaluation_samples": samples,
+                    "evaluation_target_type": reference,
                 }})
                 for path in folder.iterdir():
                     path.rename(staged / path.name)

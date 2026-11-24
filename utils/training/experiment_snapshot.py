@@ -392,6 +392,9 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
     inference_target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(inference_config, inference_target)
     origin_root, resource_root = _origin_resource_location(code_root)
+    naming_is_current = code_root.name != "codes" or read_json(
+        code_root / "experiment_info.json"
+    )["inference"].get("supports_zero_based_audio_names", False)
     info = {
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "tensorboard_layout_version": _TENSORBOARD_LAYOUT_VERSION,
@@ -412,6 +415,7 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
             "supports_audio_retention": True,
             "supports_parallel_metrics": True,
             "supports_flac_output": True,
+            "supports_zero_based_audio_names": naming_is_current,
         },
         "environment": _environment_info(training_packages | inference_packages),
         "data_indices": _data_index_info(config),

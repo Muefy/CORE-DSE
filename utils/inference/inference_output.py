@@ -20,6 +20,7 @@ PREDICTION_FIELDS = ("sample_id", "prediction_index", "prediction_count", "mixtu
                      "prediction_path", "sample_rate", "num_samples", "waveform_sha256",
                      "output_peak", "clipped_samples")
 PREDICTION_AUDIO_FORMATS = {".wav": "WAV", ".flac": "FLAC"}
+PREDICTION_NAMING = "est_zero_based"
 
 
 def output_directory(output_name):

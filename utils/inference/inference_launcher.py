@@ -298,6 +298,19 @@ def _frozen_count_parameter(experiment):
     raise ValueError("冻结源码缺少记录中的分离模型类")
 
 
+def _coordinator_git_revision(entry):
+    """读取实际推理协调器所在工作区的 Git 提交。"""
+    root = Path(entry).resolve().parents[2]
+    if not (root / ".git").exists():
+        return None
+    try:
+        result = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=root, timeout=3,
+                                check=True, capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() or None
+
+
 def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replace_sections=None,
                         on_started=None, on_event=None, device_context=None, tool="inference", reuse_completed_predictions=False,
                         dse_doa_entry=None):
@@ -310,10 +323,11 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
         entry, inference = _frozen_entry(experiment, kind=tool)
         supports_flac = inference.get("supports_flac_output", False)
         if (tool == "inference" and dse_doa_entry is None
-                and (not supports_flac or not inference.get("supports_parallel_metrics"))):
+                and not (supports_flac and inference.get("supports_parallel_metrics")
+                         and inference.get("supports_zero_based_audio_names"))):
             current_entry = Path(__file__).resolve().parents[2] / "scripts/inference" / inference["entry"]
             if not current_entry.is_file():
-                raise ValueError("当前项目缺少兼容的推理入口，无法发布 FLAC 或使用新版评估协调器")
+                raise ValueError("当前项目缺少兼容的推理入口，无法发布零基命名的 FLAC 或使用新版评估协调器")
             dse_doa_entry = current_entry
         path = Path(config_path).expanduser().resolve() if config_path is not None else experiment / "codes" / inference["config"]
         options = read_inference_options(path, overrides, replace_sections)
@@ -368,6 +382,9 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
                     "execution_device": execution, "reuse_completed_predictions": reuse_completed_predictions}
             if dse_doa_entry is not None:
                 spec["dse_worker_output"] = worker_output
+                revision = _coordinator_git_revision(dse_doa_entry)
+                if revision is not None:
+                    spec["coordinator_git_revision"] = revision
                 training_task = read_json(experiment / "codes/experiment_info.json").get("task")
                 if training_task is None:
                     import yaml

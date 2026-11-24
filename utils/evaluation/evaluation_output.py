@@ -1,4 +1,4 @@
-"""统一评估顺序和 ASR 汇总，将 MOS 命名为 NISQA，并支持整理混合指标报告。"""
+"""统一评估指标与文本标题，并保存模型及混合音频报告。"""
 
 import csv
 import hashlib
@@ -8,8 +8,9 @@ import os
 import re
 from collections import defaultdict
 from numbers import Integral
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
+from data.output.audio_paths import REFERENCE_TYPES
 from utils.data.data_contract import get_target_count
 from utils.inference.inference_output import output_directory, write_csv, write_json
 
@@ -51,6 +52,10 @@ _MIXTURE_EXCLUDED_METRIC = re.compile(
 _MIXTURE_EXCLUDED_LINE = re.compile(
     r"(?<![A-Za-z0-9_-])" + _MIXTURE_EXCLUDED_METRIC.pattern + r"(?=\s*:)", re.IGNORECASE,
 )
+_EVALUATION_HEADING = re.compile(r"\[(?:" + "|".join((*REFERENCE_TYPES, "unknown"))
+                                 + r") \| speaker_(?:0|all)\](?: 与源评估同参考)?")
+_OUTPUT_LABEL = re.compile(r"\| output=(\S+) ")
+_SPEAKER_DIRECTORY = re.compile(r"speaker_(\d+)")
 
 
 def _is_nisqa_detail(metric):
@@ -265,7 +270,85 @@ def summarize_metrics(dataset_name, samples, rows):
     return summary
 
 
-def write_summary(run_dir, rows):
+def _target_parts(path):
+    """从保存的参考路径提取目录名，兼容两种路径分隔符。"""
+    return PurePosixPath(str(path).replace("\\", "/")).parts[:-1]
+
+
+def evaluation_heading(state, mapping_path):
+    """用实际参考类型和原始说话人索引生成一行评估标题。"""
+    mapping_path = Path(mapping_path)
+    rows = []
+    if mapping_path.is_file():
+        with mapping_path.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+    target_paths = [_target_parts(row.get("target_path", "")) for row in rows]
+    annotations = state.get("annotations") or state.get("evaluation_samples") or ()
+    reference = state.get("evaluation_target_type") or state.get("reference_type")
+    if reference not in REFERENCE_TYPES:
+        paths = target_paths or [_target_parts(path) for item in annotations for path in item.get("target_paths", ())]
+        kinds = {next((kind for parent, kind in zip(parts, parts[1:])
+                       if parent in {"reference", "targets"} and kind in REFERENCE_TYPES), None) for parts in paths}
+        reference = next(iter(kinds)) if len(kinds) == 1 and None not in kinds else "unknown"
+
+    original_indices = {item["sample_id"]: item["target_indices"] for item in annotations if "target_indices" in item}
+    task = state.get("prediction_definition", {}).get("task")
+    fixed_task = task in {"extraction_2d", "extraction_3d", "doa_separation", "enhancement"}
+    first_speaker_only = bool(rows)
+    for row, parts in zip(rows, target_paths):
+        fixed = row.get("matching") == "fixed" or (not row.get("matching") and fixed_task)
+        if not (fixed and parts and row.get("target_count") == "1"):
+            first_speaker_only = False
+            break
+        indices = original_indices.get(row.get("sample_id"))
+        if indices is None:
+            indices = [int(match[1]) for part in parts if (match := _SPEAKER_DIRECTORY.fullmatch(part))]
+        if list(indices) != [0]:
+            first_speaker_only = False
+            break
+    if not rows and fixed_task and annotations:
+        first_speaker_only = all(item.get("target_indices") == [0] and item.get("target_paths") for item in annotations)
+    scope = "speaker_0" if first_speaker_only else "speaker_all"
+    return f"[{reference} | {scope}]"
+
+
+def model_evaluation_headings(directory, output_states):
+    """读取已完成模型分支的标题，兼容原有输出目录命名。"""
+    directory = Path(directory)
+    headings = {}
+    for name, state in output_states.items():
+        if state.get("evaluation_status") == "completed":
+            mapping = directory / output_directory(name) / "target_mapping.csv"
+            if not mapping.is_file():
+                mapping = directory / name / "target_mapping.csv"
+            headings[name] = evaluation_heading(state, mapping)
+    return headings
+
+
+def with_evaluation_headings(content, headings, *, overall=False):
+    """插入或替换评估标题，保留文本指标行及其换行方式。"""
+    if not headings:
+        return content
+    bom = "\ufeff" if content.startswith("\ufeff") else ""
+    content = content.removeprefix(bom) if bom else content
+    default = headings.get("model", next(iter(headings.values())))
+    heading = None
+    updated = []
+    for line in content.splitlines(keepends=True):
+        text = line.rstrip("\r\n")
+        if _EVALUATION_HEADING.fullmatch(text):
+            continue
+        if text.strip():
+            match = None if overall else _OUTPUT_LABEL.search(text)
+            expected = headings.get(match[1], default) if match else default
+            if expected != heading:
+                updated.append(expected + ("\r\n" if line.endswith("\r\n") else "\n"))
+                heading = expected
+        updated.append(line)
+    return bom + "".join(updated)
+
+
+def write_summary(run_dir, rows, *, headings=None):
     """保存原精度 CSV、四位完整摘要和两位模型总体指标。"""
     directory = Path(run_dir)
     rows = _ordered_summary_rows(rows)
@@ -277,8 +360,10 @@ def write_summary(run_dir, rows):
         if row["output_name"] == "model" and str(row["target_count"]) == "all" and str(row["num_speakers"]) == "all":
             label, scale = _overall_metric_label(row["metric"])
             overall.append(f"{label}: {_format_metric_value(row['mean'], 2, scale)}")
-    (directory / "summary.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-    (directory / "overall.txt").write_text("\n".join(overall) + ("\n" if overall else ""), encoding="utf-8")
+    for filename, content in (("summary.txt", lines), ("overall.txt", overall)):
+        text = "\n".join(content) + ("\n" if content else "")
+        (directory / filename).write_text(with_evaluation_headings(text, headings, overall=filename == "overall.txt"),
+                                          encoding="utf-8")
 
 
 def rebuild_summary(dataset_dir, dataset_name, output_states):
@@ -293,7 +378,7 @@ def rebuild_summary(dataset_dir, dataset_name, output_states):
             raise ValueError(f"已完成分支 {name} 缺少指标或样本声明")
         rows = read_metric_rows(path)
         summaries.extend({"output_name": name, **row} for row in summarize_metrics(dataset_name, samples, rows))
-    write_summary(directory, summaries)
+    write_summary(directory, summaries, headings=model_evaluation_headings(directory, output_states))
 
 
 def write_mixture_reports(directory, dataset_name, samples, paired, scene, speaker, transcripts):
