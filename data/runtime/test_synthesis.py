@@ -1,8 +1,9 @@
-"""展开独立测试集任务，预检多份配置后按批次完成合成及混合评估。"""
+"""展开独立测试任务并去除单人名称中的 SIR，预检后按批次完成合成评估。"""
 
 import copy
 import json
 import math
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -10,7 +11,7 @@ from pathlib import Path
 import yaml
 
 from data.generate_dataset import main as generate_dataset
-from data.runtime.synthesis_args import _SynthesisYamlLoader, _flatten_grouped_config, _validate_config
+from data.runtime.synthesis_args import _SynthesisYamlLoader, _flatten_grouped_config, _validate_config, max_sampled_speaker_count
 from data.scene.array_geometry import get_array_positions
 from utils.inference.inference_output import write_json
 
@@ -37,7 +38,7 @@ def prepare_test_jobs(config_path):
         raise ValueError("tests 必须为非空任务列表")
     if document.get("dataset", {}).get("splits") != ["test"]:
         raise ValueError("独立测试入口仅接受 dataset.splits: [test]")
-    jobs, names = [], set()
+    jobs, names, roots = [], set(), set()
     for test in tests:
         if not isinstance(test, dict) or set(test) != {"name", "overrides"}:
             raise ValueError("每个 tests 项只接受 name 和 overrides")
@@ -56,6 +57,12 @@ def prepare_test_jobs(config_path):
         array_name = "Custom" if array["array_id"] == "custom" else array["array_id"]
         scene["name"] = f"Test_{scene['dimension']}_Array{array_name}_{name}"
         config = _validate_config(_flatten_grouped_config(grouped), path.parent)
+        if max_sampled_speaker_count(config) == 1:
+            scene["name"] = re.sub(r"_SIR[^_]+(?=_|$)", "", scene["name"])
+            config = _validate_config(_flatten_grouped_config(grouped), path.parent)
+        if config["save_root"] in roots:
+            raise ValueError(f"测试项产生重复输出目录：{config['save_root']}")
+        roots.add(config["save_root"])
         jobs.append({"name": name, "config": config, "grouped": grouped})
     return jobs
 
@@ -82,8 +89,9 @@ def run_test_datasets(config_path, *, state_dir=None, dry_run=False, pending_pol
         raise ValueError("dry_run 须为布尔值，pending_poll_seconds 须为正数")
     for job in jobs:
         config = job["config"]
+        sir = "N/A" if max_sampled_speaker_count(config) == 1 else config["sir_db"]
         print(f"[独立测试] {Path(config['save_root']).name} | 数量={config['sample_counts']['test']} "
-              f"| 人数={config['speaker_count']} | SIR={config['sir_db']} | SNR={config['snr_db']}", flush=True)
+              f"| 人数={config['speaker_count']} | SIR={sir} | SNR={config['snr_db']}", flush=True)
         if Path(config["save_root"]).exists() or Path(config["save_root"]).is_symlink():
             raise FileExistsError(f"测试集目录已存在，拒绝覆盖：{config['save_root']}")
     if dry_run:

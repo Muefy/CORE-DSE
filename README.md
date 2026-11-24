@@ -55,6 +55,8 @@ SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/
 
 [cfg_synthesis_test_rt60.yaml](configs/data/cfg_synthesis_test_rt60.yaml) 固定四人、SNR −5 dB、逐干扰人 SIR 0 dB，依次生成 `RT0.3s`、`RT0.5s`、`RT0.8s`、`RT1.3s`；三类房间的 RT60 同步覆盖。[cfg_synthesis_test_sir.yaml](configs/data/cfg_synthesis_test_sir.yaml) 固定四人、SNR −5 dB、RT60 0.5 s，依次生成 `SIR-15dB`、`SIR-10dB`、`SIR-5dB`、`SIR0dB`。SIR 使用 Mic0 第一位说话人与每位其他说话人的完整混响能量比，因此 −15 dB 表示其他每位比第一位强 15 dB；两批均只生成 `early_reb`。
 
+[cfg_synthesis_test_single_speaker.yaml](configs/data/cfg_synthesis_test_single_speaker.yaml) 固定单人，复用 `Test_3D_ArrayA_Spk1_SNR-5_RT0.5` 基准，新增 SNR −10/0/10 dB 和 RT60 0.3/0.8/1.3 s 六个条件。单人没有 SIR 缩放，目录名省略 SIR；独立入口也会去掉单人任务名称中的 SIR 字段，并在合成前拒绝重复输出目录。
+
 合成配置中的 `cache.enabled/root/refresh` 控制跨任务素材索引，默认启用，服务器缓存位于 `/data/ssd1/yifei.yang/Datasets/SimMC/.cache/corpus_indexes`。基础音频头按文件大小和修改时间增量更新，噪声划分、注册池与混合候选按实际依赖分别复用；SNR、混响、人数和阵列变化不会重复打开整库音频头。改随机种子只更新相关派生池，实际读取仍校验音频身份。首次建立持久缓存仍需全量检查一次，缓存不进入冻结快照或输入身份。
 
 mixture 报告保持现有目录及逐条评分文件，汇总内部按每种参考类型分别展示 `speaker_all` 和 `speaker_0`，后者固定原说话人索引 0；SpkSim、WER 按相同说话人范围汇总并跨参考类型复用。无参考指标只展示一次，分节为 `[non_intrusive]`，汇总 CSV 的 `speaker_scope` 用于区分两套统计。独立批次仍逐集合成、逐集评估。
