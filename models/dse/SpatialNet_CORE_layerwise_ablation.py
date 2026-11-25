@@ -1598,7 +1598,7 @@ class SpatialNet(nn.Module):
         fusion_use_channel_shuffle: 是否在分组投影前执行通道重排。
         doa_injection_depth: 使用目标方向的前缀层数，None 表示全部层。
         layer_condition_fusion_mode: 前缀之后以零条件保留或直接移除融合块。
-        layer_fusion_share_from: 主干融合块的共享起始层索引，从 0 开始；None 时各层独立。
+        layer_fusion_share_start: 主干融合块的共享起始层索引，从 0 开始；None 时各层独立。
     """
 
     def __init__(
@@ -1631,7 +1631,7 @@ class SpatialNet(nn.Module):
         fusion_use_channel_shuffle: bool = False,
         doa_injection_depth: int | None = None,
         layer_condition_fusion_mode: str = "zero_condition",
-        layer_fusion_share_from: int | None = None,
+        layer_fusion_share_start: int | None = None,
     ):
         """校验主干配置并组装逐层条件融合块。"""
         super().__init__()
@@ -1710,14 +1710,14 @@ class SpatialNet(nn.Module):
         )
         if condition_dim is None:
             fusion_layer_count = 0
-        if layer_fusion_share_from is not None and (
-            not isinstance(layer_fusion_share_from, int)
-            or isinstance(layer_fusion_share_from, bool)
-            or not 0 <= layer_fusion_share_from < num_layers
+        if layer_fusion_share_start is not None and (
+            not isinstance(layer_fusion_share_start, int)
+            or isinstance(layer_fusion_share_start, bool)
+            or not 0 <= layer_fusion_share_start < num_layers
         ):
-            raise ValueError(f"layer_fusion_share_from 必须为 [0, {num_layers - 1}] 内的整数或 None")
-        self.layer_fusion_share_from = layer_fusion_share_from
-        fusion_share_from = num_layers - 1 if layer_fusion_share_from is None else layer_fusion_share_from
+            raise ValueError(f"layer_fusion_share_start 必须为 [0, {num_layers - 1}] 内的整数或 None")
+        self.layer_fusion_share_start = layer_fusion_share_start
+        fusion_share_start = num_layers - 1 if layer_fusion_share_start is None else layer_fusion_share_start
 
         # Encoder: 1D conv along time axis, each freq bin independently.
         self.encoder = nn.Conv1d(
@@ -1735,7 +1735,7 @@ class SpatialNet(nn.Module):
         for l in range(num_layers):
             if l >= fusion_layer_count:
                 condition_fusion_block = None
-            elif l <= fusion_share_from:
+            elif l <= fusion_share_start:
                 condition_fusion_block = ConditionFusionBlock(
                     hidden_dim=dim_hidden,
                     condition_dim=condition_dim,
@@ -1891,7 +1891,7 @@ class CORE(nn.Module):
         num_heads: int = 4,
         doa_injection_depth: int | None = None,
         layer_condition_fusion_mode: str = "zero_condition",
-        layer_fusion_share_from: int | None = None,
+        layer_fusion_share_start: int | None = None,
 
         # 局部门控模块（LGM）
         use_lgm: bool = True,
@@ -1946,7 +1946,7 @@ class CORE(nn.Module):
             num_heads: 条件融合块的注意力头数，独立于 FE 主干的自注意力头数。
             doa_injection_depth: 主干前缀使用目标方向的层数，None 表示全部层。
             layer_condition_fusion_mode: 前缀之后以 zero_condition 保留融合块，或以 remove 移除融合块。
-            layer_fusion_share_from: 主干从该层索引（从 0 开始）起，共享保留的融合块权重，None 时各层独立。
+            layer_fusion_share_start: 主干从该层索引（从 0 开始）起，共享保留的融合块权重，None 时各层独立。
 
         局部门控模块（LGM）:
             use_lgm: 是否在条件融合后启用 LGM。
@@ -2213,9 +2213,9 @@ class CORE(nn.Module):
             fusion_use_channel_shuffle=use_channel_shuffle,
             doa_injection_depth=self.doa_injection_depth,
             layer_condition_fusion_mode=layer_condition_fusion_mode,
-            layer_fusion_share_from=layer_fusion_share_from,
+            layer_fusion_share_start=layer_fusion_share_start,
         )
-        self.layer_fusion_share_from = self.spatial_net.layer_fusion_share_from
+        self.layer_fusion_share_start = self.spatial_net.layer_fusion_share_start
         self.spatialnet_num_layers = self.spatial_net.num_layers
         self.spatialnet_dim_hidden = self.spatial_net.dim_hidden
         self.spatialnet_dim_ffn = self.spatial_net.dim_ffn
@@ -2391,7 +2391,7 @@ class CORE(nn.Module):
             f"fe_input_dim={self.fe_input_dim}, "
             f"doa_injection_depth={self.doa_injection_depth}, "
             f"layer_condition_fusion_mode={self.layer_condition_fusion_mode!r}, "
-            f"layer_fusion_share_from={self.layer_fusion_share_from}, "
+            f"layer_fusion_share_start={self.layer_fusion_share_start}, "
             f"spatialnet_num_layers={self.spatialnet_num_layers}, "
             f"spatialnet_dim_hidden={self.spatialnet_dim_hidden}, "
             f"spatialnet_dim_ffn={self.spatialnet_dim_ffn}, "
@@ -2645,10 +2645,10 @@ class COREComplexityProfiler:
         profiled_module = copy.deepcopy(module).cpu().eval()
         if isinstance(profiled_module, self._SpatialNetProfileWrapper):
             spatialnet = profiled_module.module
-            share_from = spatialnet.layer_fusion_share_from
-            if share_from is not None:
+            share_start = spatialnet.layer_fusion_share_start
+            if share_start is not None:
                 # 仅在统计副本中拆开共享块，避免 ptflops 重复累加已累计的 MACs。
-                for layer in spatialnet.layers[share_from + 1:]:
+                for layer in spatialnet.layers[share_start + 1:]:
                     if layer.condition_fusion_block is not None:
                         layer.condition_fusion_block = copy.deepcopy(layer.condition_fusion_block)
         hooks = {} if custom_modules_hooks is None else custom_modules_hooks
