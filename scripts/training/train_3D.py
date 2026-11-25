@@ -1,4 +1,4 @@
-"""组装 SpatialNet_CORE_layerwise 三维目标提取训练，保留完整可配置接口。"""
+"""组装 SpatialNet_CORE_ablation 三维目标提取训练，保留完整可配置接口。"""
 
 import sys
 from pathlib import Path
@@ -27,7 +27,7 @@ from utils.training.training_engine import TrainingEngine
 from utils.training.training_launcher import launch_training, training_process
 from utils.training.startup_logger import startup_span
 
-from models.dse.SpatialNet_CORE_layerwise import CORE as Model
+from models.dse.SpatialNet_CORE_ablation import CORE as Model
 
 args = {
     "config_path": configuration_path(__file__, "configs/training/cfg_train_3D.yaml"),  # 本次实验的完整配置路径。
