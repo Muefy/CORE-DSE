@@ -1,6 +1,6 @@
 """SpatialNet-CORE 消融模型，仅在粗提取器注入可配置的方向条件。
 
-支持频谱/IPD 分支和 CE 旁路、DOA 编码、TF-GCA/FiLM、LGM 开关、FE 输入投影及主干配置。
+支持频谱/IPD 分支和 CE 旁路、DOA 编码、TF-GCA/FiLM、LGM 消融、FE 输入投影及主干配置。
 
 CORE 的音频参数保留位置接口，其余配置按 CE、方向条件、LGM 和 FE 分组并使用关键字传入。
 脚本内置参考麦逐时频幅度归一化，重建前恢复原幅度尺度。
@@ -49,6 +49,21 @@ LGM_CONV_MODES = (
     "FT-DPGConv",
     "2D-GConv",
 )
+
+def _validate_ffn_multiplier(ffn_multiplier: float) -> float:
+    """校验并规范化 LGM 的隐藏通道扩张比例。"""
+    if (
+        not isinstance(ffn_multiplier, (int, float))
+        or isinstance(ffn_multiplier, bool)
+        or not math.isfinite(float(ffn_multiplier))
+        or ffn_multiplier <= 0
+    ):
+        raise ValueError(
+            "ffn_multiplier 必须为有限正数，"
+            f"当前为 {ffn_multiplier}"
+        )
+    return float(ffn_multiplier)
+
 
 def _channel_layer_norm(x: torch.Tensor, norm: nn.LayerNorm) -> torch.Tensor:
     """对 [B, C, F, T] 张量的通道维应用 LayerNorm。"""
@@ -822,11 +837,13 @@ class LGM(nn.Module):
 
     参数:
         hidden_dim: 输入和输出特征通道数 C。
-        ffn_multiplier: FFN 内部通道相对 hidden_dim 的扩张倍数。
+        ffn_multiplier: FFN 内部通道相对 hidden_dim 的扩张倍数，可取正小数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
         conv_mode: 局部建模卷积类型。
         conv_groups: 分组数；为 None 时采用 ffn_hidden_dim，实现深度卷积。
+        projection_groups: 输入与输出 1x1 投影共用的分组数，1 表示密集投影。
+        use_channel_shuffle: 是否在输入投影前执行无参数 Channel Shuffle。
         dropout: 门控乘积后的丢弃概率。
         norm_eps: 子模块 LayerNorm 的数值稳定项。
         bias: Conv2d 投影和分组卷积是否使用偏置。
@@ -835,7 +852,7 @@ class LGM(nn.Module):
     def __init__(
         self,
         hidden_dim: int,
-        ffn_multiplier: int = 1,
+        ffn_multiplier: float = 1.0,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         conv_mode: str = "T-GConv",
@@ -843,13 +860,15 @@ class LGM(nn.Module):
         dropout: float = 0.0,
         norm_eps: float = 1.0e-5,
         bias: bool = True,
+        *,
+        projection_groups: int = 1,
+        use_channel_shuffle: bool = False,
     ):
         """初始化局部卷积、门控投影和残差连接。"""
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError(f"hidden_dim 必须为正数，当前为 {hidden_dim}")
-        if ffn_multiplier <= 0:
-            raise ValueError(f"ffn_multiplier 必须为正数，当前为 {ffn_multiplier}")
+        ffn_multiplier = _validate_ffn_multiplier(ffn_multiplier)
         if conv_mode not in LGM_CONV_MODES:
             raise ValueError(
                 f"conv_mode 必须是 {LGM_CONV_MODES} 之一，"
@@ -859,15 +878,40 @@ class LGM(nn.Module):
             raise ValueError(f"dropout 必须位于 [0, 1]，当前为 {dropout}")
         if norm_eps <= 0:
             raise ValueError(f"norm_eps 必须为正数，当前为 {norm_eps}")
+        if (
+            not isinstance(projection_groups, int)
+            or isinstance(projection_groups, bool)
+            or projection_groups <= 0
+        ):
+            raise ValueError(
+                "projection_groups 必须为正整数，" f"当前为 {projection_groups}"
+            )
+        if not isinstance(use_channel_shuffle, bool):
+            raise TypeError("use_channel_shuffle 必须是 bool")
 
         self.hidden_dim = hidden_dim
-        self.ffn_hidden_dim = hidden_dim * ffn_multiplier
+        self.ffn_multiplier = ffn_multiplier
+        self.ffn_hidden_dim = max(
+            1, int(round(hidden_dim * self.ffn_multiplier))
+        )
         self.temporal_kernel_size = temporal_kernel_size
         self.frequency_kernel_size = frequency_kernel_size
         self.conv_mode = conv_mode
-        self.conv_groups = (
-            self.ffn_hidden_dim if conv_groups is None else conv_groups
-        )
+        self.projection_groups = projection_groups
+        self.use_channel_shuffle = use_channel_shuffle
+
+        if hidden_dim % projection_groups != 0:
+            raise ValueError(
+                f"hidden_dim ({hidden_dim}) 必须能被 projection_groups "
+                f"({projection_groups}) 整除"
+            )
+        if self.ffn_hidden_dim % projection_groups != 0:
+            raise ValueError(
+                f"ffn_hidden_dim ({self.ffn_hidden_dim}) 必须能被 "
+                f"projection_groups ({projection_groups}) 整除"
+            )
+        self.group_hidden_dim = self.ffn_hidden_dim // projection_groups
+        self.conv_groups = self.ffn_hidden_dim if conv_groups is None else conv_groups
 
         if self.conv_groups <= 0:
             raise ValueError(f"conv_groups 必须为正数，当前为 {self.conv_groups}")
@@ -883,15 +927,13 @@ class LGM(nn.Module):
             temporal_kernel_size <= 0 or temporal_kernel_size % 2 == 0
         ):
             raise ValueError(
-                "temporal_kernel_size 必须为正奇数，"
-                f"当前为 {temporal_kernel_size}"
+                "temporal_kernel_size 必须为正奇数，" f"当前为 {temporal_kernel_size}"
             )
         if conv_mode in frequency_modes and (
             frequency_kernel_size <= 0 or frequency_kernel_size % 2 == 0
         ):
             raise ValueError(
-                "frequency_kernel_size 必须为正奇数，"
-                f"当前为 {frequency_kernel_size}"
+                "frequency_kernel_size 必须为正奇数，" f"当前为 {frequency_kernel_size}"
             )
 
         self.norm = nn.LayerNorm(hidden_dim, eps=norm_eps)
@@ -899,6 +941,7 @@ class LGM(nn.Module):
             hidden_dim,
             2 * self.ffn_hidden_dim,
             kernel_size=1,
+            groups=projection_groups,
             bias=bias,
         )
         self.temporal_group_conv = None
@@ -939,6 +982,7 @@ class LGM(nn.Module):
             self.ffn_hidden_dim,
             hidden_dim,
             kernel_size=1,
+            groups=projection_groups,
             bias=bias,
         )
 
@@ -956,6 +1000,41 @@ class LGM(nn.Module):
             return self.group_conv_2d(content)
         return content
 
+    @staticmethod
+    def _channel_shuffle(x: torch.Tensor, groups: int) -> torch.Tensor:
+        """按通道分组重排特征，促进后续分组投影的组间交换。"""
+        if groups == 1:
+            return x
+        n_batch, n_channel, n_freq, n_times = x.shape
+        channels_per_group = n_channel // groups
+        return (
+            x.reshape(n_batch, groups, channels_per_group, n_freq, n_times)
+            .transpose(1, 2)
+            .contiguous()
+            .reshape(n_batch, n_channel, n_freq, n_times)
+        )
+
+    def _split_projection(
+        self, projected: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """按分组维度拆分输入投影得到 content 与 gate。"""
+        if self.projection_groups == 1:
+            return projected.chunk(2, dim=1)
+        n_batch, _, n_freq, n_times = projected.shape
+        grouped = projected.reshape(
+            n_batch,
+            self.projection_groups,
+            2 * self.group_hidden_dim,
+            n_freq,
+            n_times,
+        )
+        content = grouped[:, :, : self.group_hidden_dim]
+        gate = grouped[:, :, self.group_hidden_dim :]
+        return (
+            content.reshape(n_batch, self.ffn_hidden_dim, n_freq, n_times),
+            gate.reshape(n_batch, self.ffn_hidden_dim, n_freq, n_times),
+        )
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """处理 [B, C, F, T] 特征并返回同形状的残差输出。"""
         if x.ndim != 4 or x.shape[1] != self.hidden_dim:
@@ -966,7 +1045,9 @@ class LGM(nn.Module):
 
         residual = x
         normalized = _channel_layer_norm(x, self.norm)
-        content, gate = self.input_projection(normalized).chunk(2, dim=1)
+        if self.use_channel_shuffle:
+            normalized = self._channel_shuffle(normalized, self.projection_groups)
+        content, gate = self._split_projection(self.input_projection(normalized))
         content = self._apply_content_convolution(content)
         gated_feature = content * self.gate_activation(gate)
         output = self.output_projection(self.inner_dropout(gated_feature))
@@ -977,6 +1058,8 @@ class LGM(nn.Module):
         return (
             f"hidden_dim={self.hidden_dim}, ffn_hidden_dim={self.ffn_hidden_dim}, "
             f"conv_mode={self.conv_mode!r}, conv_groups={self.conv_groups}, "
+            f"projection_groups={self.projection_groups}, "
+            f"channel_shuffle={self.use_channel_shuffle}, "
             f"frequency_kernel_size={self.frequency_kernel_size}, "
             f"temporal_kernel_size={self.temporal_kernel_size}"
         )
@@ -992,11 +1075,13 @@ class ConditionFusionBlock(nn.Module):
         tf_gca_mode: TF-GCA 的 Q/K/V 计算模式。
         num_heads: TF-GCA 的注意力头数。
         use_lgm: 是否在条件融合后启用 LGM。
-        ffn_multiplier: LGM 的内部通道扩张倍数。
+        ffn_multiplier: LGM 的内部通道扩张倍数，可取正小数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
         conv_mode: LGM 卷积模式，默认使用 T-GConv。
         conv_groups: 分组卷积组数；为 None 时自动采用深度卷积。
+        projection_groups: 输入与输出投影共用的分组数。
+        use_channel_shuffle: 是否在投影前执行 Channel Shuffle。
         dropout: 条件融合层与 LGM 共享的丢弃概率。
 
     输入:
@@ -1012,12 +1097,15 @@ class ConditionFusionBlock(nn.Module):
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
         use_lgm: bool = True,
-        ffn_multiplier: int = 1,
+        ffn_multiplier: float = 1.0,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         conv_mode: str = "T-GConv",
         conv_groups: int | None = None,
         dropout: float = 0.0,
+        *,
+        projection_groups: int = 1,
+        use_channel_shuffle: bool = False,
     ):
         """初始化由条件融合和局部门控组成的时频处理块。"""
         super().__init__()
@@ -1028,6 +1116,7 @@ class ConditionFusionBlock(nn.Module):
             )
         if not isinstance(use_lgm, bool):
             raise TypeError("use_lgm 必须是 bool")
+        ffn_multiplier = _validate_ffn_multiplier(ffn_multiplier)
 
         self.condition_fusion_type = condition_fusion_type
         self.use_lgm = use_lgm
@@ -1059,6 +1148,8 @@ class ConditionFusionBlock(nn.Module):
                 frequency_kernel_size=frequency_kernel_size,
                 conv_mode=conv_mode,
                 conv_groups=conv_groups,
+                projection_groups=projection_groups,
+                use_channel_shuffle=use_channel_shuffle,
                 dropout=dropout,
             )
             if use_lgm
@@ -1089,11 +1180,13 @@ class CoarseExtractorBranch(nn.Module):
         tf_gca_mode: 每个 条件融合块 使用的 TF-GCA 计算模式。
         num_heads: 每个 条件融合块 中 TF-GCA 的注意力头数。
         use_lgm: 是否在每个 条件融合块 中启用 LGM。
-        ffn_multiplier: 每个 LGM 的隐藏通道扩张倍数。
+        ffn_multiplier: 每个 LGM 的隐藏通道扩张倍数，可取正小数。
         temporal_kernel_size: 时间轴卷积核大小。
         frequency_kernel_size: 频率轴卷积核大小。
         conv_mode: LGM 的卷积模式。
         conv_groups: 分组卷积组数；为 None 时采用深度卷积。
+        projection_groups: 所有 条件融合块 的投影分组数。
+        use_channel_shuffle: 是否在所有 条件融合块 中启用 Channel Shuffle。
         dropout: 所有 条件融合块 共享的丢弃概率配置。
 
     输入:
@@ -1110,12 +1203,15 @@ class CoarseExtractorBranch(nn.Module):
         tf_gca_mode: str = "standard_folded",
         num_heads: int = 4,
         use_lgm: bool = True,
-        ffn_multiplier: int = 1,
+        ffn_multiplier: float = 1.0,
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         conv_mode: str = "T-GConv",
         conv_groups: int | None = None,
         dropout: float = 0.0,
+        *,
+        projection_groups: int = 1,
+        use_channel_shuffle: bool = False,
     ):
         """初始化按顺序处理粗提取特征的条件融合块。"""
         super().__init__()
@@ -1130,6 +1226,8 @@ class CoarseExtractorBranch(nn.Module):
         self.condition_fusion_type = condition_fusion_type
         self.tf_gca_mode = tf_gca_mode
         self.use_lgm = use_lgm
+        self.projection_groups = projection_groups
+        self.use_channel_shuffle = use_channel_shuffle
         self.output_dim = hidden_dim
         self.blocks = nn.ModuleList(
             [
@@ -1145,6 +1243,8 @@ class CoarseExtractorBranch(nn.Module):
                     frequency_kernel_size=frequency_kernel_size,
                     conv_mode=conv_mode,
                     conv_groups=conv_groups,
+                    projection_groups=projection_groups,
+                    use_channel_shuffle=use_channel_shuffle,
                     dropout=dropout,
                 )
                 for _ in range(num_blocks)
@@ -1169,7 +1269,9 @@ class CoarseExtractorBranch(nn.Module):
             f"condition_dim={self.condition_dim}, "
             f"condition_fusion_type={self.condition_fusion_type!r}, "
             f"tf_gca_mode={self.tf_gca_mode!r}, "
-            f"use_lgm={self.use_lgm}"
+            f"use_lgm={self.use_lgm}, "
+            f"projection_groups={self.projection_groups}, "
+            f"use_channel_shuffle={self.use_channel_shuffle}"
         )
 
 
@@ -1672,11 +1774,13 @@ class CORE(nn.Module):
 
         # 局部门控模块（LGM）
         use_lgm: bool = True,
-        ffn_multiplier: int = 1,
+        ffn_multiplier: float = 1.0,
         conv_mode: str = "T-GConv",
         temporal_kernel_size: int = 5,
         frequency_kernel_size: int = 3,
         conv_groups: int | None = 16,
+        projection_groups: int = 2,
+        use_channel_shuffle: bool = False,
         dropout: float = 0.0,
 
         # 精细增强器（FE）
@@ -1722,11 +1826,13 @@ class CORE(nn.Module):
 
         局部门控模块（LGM）:
             use_lgm: 是否在条件融合后启用 LGM。
-            ffn_multiplier: LGM 中间特征相对输入通道的扩张倍数。
+            ffn_multiplier: LGM 中间特征相对输入通道的扩张倍数，可取正小数。
             conv_mode: LGM 的局部卷积模式。
             temporal_kernel_size: LGM 时间轴卷积核大小。
             frequency_kernel_size: LGM 频率轴卷积核大小。
             conv_groups: LGM 局部卷积的分组数；None 表示使用深度卷积。
+            projection_groups: LGM 输入和输出投影的分组数。
+            use_channel_shuffle: 是否在 LGM 分组投影前重排通道。
             dropout: 条件融合层与 LGM 的丢弃概率。
 
         精细增强器（FE）:
@@ -1798,6 +1904,7 @@ class CORE(nn.Module):
             raise TypeError("use_ipd_branch 必须是 bool")
         if not isinstance(use_lgm, bool):
             raise TypeError("use_lgm 必须是 bool")
+        ffn_multiplier = _validate_ffn_multiplier(ffn_multiplier)
         if not use_spectral_branch and not use_ipd_branch:
             raise ValueError("频谱分支和 IPD 分支不能同时关闭")
         if fe_projection_dim is not None:
@@ -1834,6 +1941,8 @@ class CORE(nn.Module):
         self.tf_gca_mode = tf_gca_mode
         self.use_lgm = use_lgm
         self.conv_mode = conv_mode
+        self.projection_groups = projection_groups
+        self.use_channel_shuffle = use_channel_shuffle
 
         self.register_buffer(
             "window",
@@ -1880,6 +1989,8 @@ class CORE(nn.Module):
             "frequency_kernel_size": frequency_kernel_size,
             "conv_mode": conv_mode,
             "conv_groups": conv_groups,
+            "projection_groups": projection_groups,
+            "use_channel_shuffle": use_channel_shuffle,
             "dropout": dropout,
         }
 
@@ -2111,6 +2222,8 @@ class CORE(nn.Module):
             f"condition_fusion_type={self.condition_fusion_type!r}, "
             f"tf_gca_mode={self.tf_gca_mode!r}, "
             f"use_lgm={self.use_lgm}, "
+            f"projection_groups={self.projection_groups}, "
+            f"use_channel_shuffle={self.use_channel_shuffle}, "
             f"ce_output_dim={self.ce_output_dim}, "
             f"fe_input_dim={self.fe_input_dim}, "
             f"spatialnet_num_layers={self.spatialnet_num_layers}, "
