@@ -862,7 +862,7 @@ class DSENetComplexityProfiler:
     @staticmethod
     def _profile_module(module: nn.Module, input_res: tuple[int, ...]) -> int:
         """使用 ptflops 统计单个模块在 batch 为 1 时的 MACs。"""
-        from utils.model_complexity import linear_group_macs, profile_module_macs
+        from utils.complexity.model_complexity import linear_group_macs, profile_module_macs
 
         diagnostics = io.StringIO()
         with torch.no_grad(), redirect_stdout(diagnostics):

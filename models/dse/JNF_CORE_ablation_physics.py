@@ -651,7 +651,7 @@ class COREComplexityProfiler:
         batch_size: int,
     ) -> tuple[int, int]:
         """使用 ptflops 统计模块，并按 batch 大小缩放 MACs。"""
-        from utils.model_complexity import profile_module_macs
+        from utils.complexity.model_complexity import profile_module_macs
 
         profiled_module = copy.deepcopy(module).cpu().eval()
         with torch.no_grad():

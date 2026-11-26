@@ -20,7 +20,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import MultiheadAttention, Parameter, init
 
-from utils.bss_complexity import BSSComplexityProfiler
+from utils.complexity.bss_complexity import BSSComplexityProfiler
 
 
 def normalize_spatialnet_spectrum(

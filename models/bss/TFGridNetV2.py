@@ -21,7 +21,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from utils.bss_complexity import BSSComplexityProfiler
+from utils.complexity.bss_complexity import BSSComplexityProfiler
 
 
 def normalize_tfgridnet_waveform(

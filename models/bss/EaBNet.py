@@ -18,7 +18,7 @@ CODE_ROOT = Path(__file__).resolve().parents[2]
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
-from utils.bss_complexity import BSSComplexityProfiler
+from utils.complexity.bss_complexity import BSSComplexityProfiler
 
 
 def compress_eabnet_spectrum(spectrum: torch.Tensor) -> torch.Tensor:
