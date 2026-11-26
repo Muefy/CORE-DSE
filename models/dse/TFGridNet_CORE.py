@@ -1863,7 +1863,49 @@ class COREComplexityProfiler:
                 + feature_projection_macs
                 + value_gate_macs
             )
-        module.__flops__ += int(total_macs)
+        # 折叠投影仍需计入实际偏置的点积与广播加法。
+        hidden_dim = module.hidden_dim
+        query_bias = int(module.query_projection.bias is not None)
+        key_bias = int(module.key_projection.bias is not None)
+        value_bias = int(module.value_projection.bias is not None)
+        output_bias = int(module.output_projection.bias is not None)
+        mode = module.mode
+        if mode == "standard_folded":
+            bias_macs = n_batch * hidden_dim * (key_bias + value_bias + query_bias)
+            bias_macs += n_batch * n_tf * (
+                module.num_heads * query_bias + hidden_dim * output_bias
+            )
+        elif mode == "standard_explicit":
+            bias_macs = n_batch * hidden_dim * (
+                key_bias + value_bias + n_tf * (query_bias + output_bias)
+            )
+        elif mode == "swapped_explicit":
+            bias_macs = n_batch * hidden_dim * (
+                query_bias + n_tf * (key_bias + value_bias + output_bias)
+            )
+        else:
+            bias_macs = n_batch * hidden_dim * (
+                query_bias + key_bias + n_tf * (value_bias + output_bias)
+            )
+            bias_macs += n_batch * n_tf * module.num_heads * key_bias
+        module.__flops__ += int(total_macs + bias_macs)
+
+    @staticmethod
+    def _normalization_macs(module, inputs, output):
+        """补充功能式仿射归一化，保留子 PReLU 的原生计数。"""
+        del module, output
+        return int(2 * inputs[0].numel())
+
+    @staticmethod
+    def _attention_macs(module, inputs, output):
+        """补充跨帧注意力的两次矩阵乘法、缩放和 softmax。"""
+        del output
+        n_batch, channels, n_times, n_freq = inputs[0].shape
+        matrix_macs = n_batch * n_times**2 * n_freq * (
+            module.n_head * module.attn_norm_Q.E + channels
+        )
+        scaling_and_softmax_macs = 2 * n_batch * module.n_head * n_times**2
+        return int(matrix_macs + scaling_and_softmax_macs)
 
     def _profile_module(
         self,
@@ -1872,18 +1914,20 @@ class COREComplexityProfiler:
         custom_modules_hooks: dict | None = None,
     ) -> tuple[int, int]:
         """使用 ptflops 统计单个模块，并返回 batch 缩放后的结果。"""
-        try:
-            from ptflops import get_model_complexity_info
-        except ImportError as error:
-            raise ImportError("复杂度统计需要安装 ptflops") from error
+        from utils.model_complexity import profile_module_macs
 
         profiled_module = copy.deepcopy(module).cpu().eval()
         hooks = {} if custom_modules_hooks is None else custom_modules_hooks
         with torch.no_grad():
-            macs, params = get_model_complexity_info(
+            macs, params = profile_module_macs(
                 profiled_module,
                 input_res,
                 custom_modules_hooks=hooks,
+                additional_macs_hooks={
+                    LayerNormalization: self._normalization_macs,
+                    AllHeadPReLULayerNormalization4DC: self._normalization_macs,
+                    GridNetV3Block: self._attention_macs,
+                },
                 as_strings=False,
                 print_per_layer_stat=False,
                 verbose=False,

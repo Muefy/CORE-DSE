@@ -5,9 +5,14 @@
 
 import copy
 import math
+import sys
+from pathlib import Path
 
 import torch
 from torch import nn
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 SPECTRAL_INPUT_TYPES = ("multi_ri", "ref_ri", "ref_mag")
@@ -2131,7 +2136,32 @@ class COREComplexityProfiler:
                 + feature_projection_macs
                 + value_gate_macs
             )
-        module.__flops__ += int(total_macs)
+        # 折叠投影仍需计入实际偏置的点积与广播加法。
+        hidden_dim = module.hidden_dim
+        query_bias = int(module.query_projection.bias is not None)
+        key_bias = int(module.key_projection.bias is not None)
+        value_bias = int(module.value_projection.bias is not None)
+        output_bias = int(module.output_projection.bias is not None)
+        mode = module.mode
+        if mode == "standard_folded":
+            bias_macs = n_batch * hidden_dim * (key_bias + value_bias + query_bias)
+            bias_macs += n_batch * n_tf * (
+                module.num_heads * query_bias + hidden_dim * output_bias
+            )
+        elif mode == "standard_explicit":
+            bias_macs = n_batch * hidden_dim * (
+                key_bias + value_bias + n_tf * (query_bias + output_bias)
+            )
+        elif mode == "swapped_explicit":
+            bias_macs = n_batch * hidden_dim * (
+                query_bias + n_tf * (key_bias + value_bias + output_bias)
+            )
+        else:
+            bias_macs = n_batch * hidden_dim * (
+                query_bias + key_bias + n_tf * (value_bias + output_bias)
+            )
+            bias_macs += n_batch * n_tf * module.num_heads * key_bias
+        module.__flops__ += int(total_macs + bias_macs)
 
     @staticmethod
     def _film_macs_hook(
@@ -2145,6 +2175,10 @@ class COREComplexityProfiler:
         n_batch, _, n_freq, n_times = main_feature.shape
         projection_macs = 2 * n_batch * module.condition_dim * module.hidden_dim
         modulation_macs = 2 * n_batch * module.hidden_dim * n_freq * n_times
+        projection_macs += n_batch * module.hidden_dim * (
+            int(module.scale_projection.bias is not None)
+            + int(module.shift_projection.bias is not None)
+        )
         module.__flops__ += int(projection_macs + modulation_macs)
 
     @staticmethod
@@ -2158,6 +2192,9 @@ class COREComplexityProfiler:
         n_batch, _, n_freq, n_times = inputs[0].shape
         projection_macs = n_batch * module.condition_dim * module.hidden_dim
         modulation_macs = n_batch * module.hidden_dim * n_freq * n_times
+        projection_macs += n_batch * module.hidden_dim * int(
+            module.scale_projection.bias is not None
+        )
         module.__flops__ += int(projection_macs + modulation_macs)
 
     @staticmethod
@@ -2171,6 +2208,9 @@ class COREComplexityProfiler:
         n_batch, _, n_freq, n_times = inputs[0].shape
         projection_macs = 2 * n_batch * module.condition_dim
         modulation_macs = 2 * n_batch * module.hidden_dim * n_freq * n_times
+        projection_macs += 2 * n_batch * int(
+            module.affine_projection.bias is not None
+        )
         module.__flops__ += int(projection_macs + modulation_macs)
 
     def _profile_module(
@@ -2180,15 +2220,12 @@ class COREComplexityProfiler:
         custom_modules_hooks: dict | None = None,
     ) -> tuple[int, int]:
         """使用 ptflops 统计单个模块，并返回 batch 缩放后的结果。"""
-        try:
-            from ptflops import get_model_complexity_info
-        except ImportError as error:
-            raise ImportError("复杂度统计需要安装 ptflops") from error
+        from utils.model_complexity import profile_module_macs
 
         profiled_module = copy.deepcopy(module).cpu().eval()
         hooks = {} if custom_modules_hooks is None else custom_modules_hooks
         with torch.no_grad():
-            macs, params = get_model_complexity_info(
+            macs, params = profile_module_macs(
                 profiled_module,
                 input_res,
                 custom_modules_hooks=hooks,

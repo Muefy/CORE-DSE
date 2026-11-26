@@ -2311,6 +2311,7 @@ class COREComplexityProfiler:
         batch_size: 统计所对应的 batch 大小；MACs 随其线性缩放。
 
     统计边界:
+        归一化、SiLU 和全频线性偏置沿用 BSS 口径；共享层按调用计 MACs，参数去重。
         CE 包含已启用的分支输入投影、CoarseExtractorBranch 和可选主干输入投影，
         不包含 STFT、IPD、ConditionEncoder、复频谱组合或 ISTFT；Total 为
         CE 与 FE 之和。TF-GCA 与 FiLM 的条件投影和逐点运算
@@ -2423,7 +2424,30 @@ class COREComplexityProfiler:
                 + feature_projection_macs
                 + value_gate_macs
             )
-        module.__flops__ += int(total_macs)
+        # 折叠模式仍需统计条件投影、动态偏置折叠及其广播加法。
+        query_bias = int(module.query_projection.bias is not None)
+        key_bias = int(module.key_projection.bias is not None)
+        value_bias = int(module.value_projection.bias is not None)
+        output_bias = int(module.output_projection.bias is not None)
+        if module.mode == "standard_folded":
+            bias_macs = n_batch * (
+                hidden_dim * (key_bias + value_bias + query_bias)
+                + n_tf * (module.num_heads * query_bias + hidden_dim * output_bias)
+            )
+        elif module.mode == "standard_explicit":
+            bias_macs = n_batch * hidden_dim * (
+                key_bias + value_bias + n_tf * (query_bias + output_bias)
+            )
+        elif module.mode == "swapped_explicit":
+            bias_macs = n_batch * hidden_dim * (
+                query_bias + n_tf * (key_bias + value_bias + output_bias)
+            )
+        else:
+            bias_macs = n_batch * (
+                hidden_dim * (query_bias + key_bias + n_tf * (value_bias + output_bias))
+                + n_tf * module.num_heads * key_bias
+            )
+        module.__flops__ += int(total_macs + bias_macs)
 
     @staticmethod
     def _film_macs_hook(
@@ -2439,7 +2463,11 @@ class COREComplexityProfiler:
             2 * n_batch * module.condition_dim * module.hidden_dim
         )
         modulation_macs = 2 * n_batch * module.hidden_dim * n_freq * n_times
-        module.__flops__ += int(projection_macs + modulation_macs)
+        bias_macs = n_batch * module.hidden_dim * (
+            int(module.scale_projection.bias is not None)
+            + int(module.shift_projection.bias is not None)
+        )
+        module.__flops__ += int(projection_macs + modulation_macs + bias_macs)
 
     def _profile_module(
         self,
@@ -2448,18 +2476,16 @@ class COREComplexityProfiler:
         custom_modules_hooks: dict | None = None,
     ) -> tuple[int, int]:
         """使用 ptflops 统计单个模块，并返回 batch 缩放后的结果。"""
-        try:
-            from ptflops import get_model_complexity_info
-        except ImportError as error:
-            raise ImportError("复杂度统计需要安装 ptflops") from error
+        from utils.model_complexity import linear_group_macs, profile_module_macs
 
         profiled_module = copy.deepcopy(module).cpu().eval()
         hooks = {} if custom_modules_hooks is None else custom_modules_hooks
         with torch.no_grad():
-            macs, params = get_model_complexity_info(
+            macs, params = profile_module_macs(
                 profiled_module,
                 input_res,
                 custom_modules_hooks=hooks,
+                additional_macs_hooks={LinearGroup: linear_group_macs},
                 as_strings=False,
                 print_per_layer_stat=False,
                 verbose=False,

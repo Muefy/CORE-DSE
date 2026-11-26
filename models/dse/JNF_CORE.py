@@ -2,9 +2,14 @@
 
 import copy
 import math
+import sys
+from pathlib import Path
 
 import torch
 from torch import nn
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 def _channel_layer_norm(x: torch.Tensor, norm: nn.LayerNorm) -> torch.Tensor:
@@ -1057,8 +1062,18 @@ class COREComplexityProfiler:
             * module.num_heads
             * module.hidden_dim
         )
+        # 折叠投影仍需计入实际偏置的点积与广播加法。
+        hidden_dim = module.hidden_dim
+        query_bias = int(module.query_projection.bias is not None)
+        key_bias = int(module.key_projection.bias is not None)
+        value_bias = int(module.value_projection.bias is not None)
+        output_bias = int(module.output_projection.bias is not None)
+        bias_macs = n_batch * hidden_dim * (key_bias + value_bias + query_bias)
+        bias_macs += n_batch * n_tf * (
+            module.num_heads * query_bias + hidden_dim * output_bias
+        )
         module.__flops__ += int(
-            projection_macs + weight_folding_macs + bmm_macs
+            projection_macs + weight_folding_macs + bmm_macs + bias_macs
         )
 
     def _profile_module(
@@ -1068,15 +1083,12 @@ class COREComplexityProfiler:
         custom_modules_hooks: dict | None = None,
     ) -> tuple[int, int]:
         """使用 ptflops 统计单个模块，并返回 batch 缩放后的结果。"""
-        try:
-            from ptflops import get_model_complexity_info
-        except ImportError as error:
-            raise ImportError("复杂度统计需要安装 ptflops") from error
+        from utils.model_complexity import profile_module_macs
 
         profiled_module = copy.deepcopy(module).cpu().eval()
         hooks = {} if custom_modules_hooks is None else custom_modules_hooks
         with torch.no_grad():
-            macs, params = get_model_complexity_info(
+            macs, params = profile_module_macs(
                 profiled_module,
                 input_res,
                 custom_modules_hooks=hooks,

@@ -1618,6 +1618,7 @@ class COREComplexityProfiler:
         batch_size: 统计所对应的 batch 大小；MACs 随其线性缩放。
 
     统计边界:
+        归一化、SiLU 和全频线性偏置沿用 BSS 口径；共享层按调用计 MACs，参数去重。
         CE 仅包含双路输入投影和两个 CoarseExtractorBranch，不包含 STFT、IPD、
         ConditionEncoder、复频谱组合或 ISTFT；Total 为 CE 与 FE
         之和。TF-GCA 的投影、权重折叠和 BMM 由自定义 ptflops Hook 统一统计。
@@ -1686,19 +1687,20 @@ class COREComplexityProfiler:
             * module.num_heads
             * module.hidden_dim
         )
-        module.__flops__ += int(
-            projection_macs + weight_folding_macs + bmm_macs
+        bias_macs = n_batch * (
+            module.hidden_dim * (
+                int(module.key_projection.bias is not None)
+                + int(module.value_projection.bias is not None)
+                + int(module.query_projection.bias is not None)
+            )
+            + n_tf * (
+                module.num_heads * int(module.query_projection.bias is not None)
+                + module.hidden_dim * int(module.output_projection.bias is not None)
+            )
         )
-
-    @staticmethod
-    def _linear_group_macs_hook(
-        module: nn.Module,
-        inputs: tuple[torch.Tensor, ...],
-        output: torch.Tensor,
-    ) -> None:
-        """统计 LinearGroup 对全部全频带输出执行的乘加量。"""
-        del inputs
-        module.__flops__ += int(output.numel() * module.in_features)
+        module.__flops__ += int(
+            projection_macs + weight_folding_macs + bmm_macs + bias_macs
+        )
 
     def _profile_module(
         self,
@@ -1707,18 +1709,16 @@ class COREComplexityProfiler:
         custom_modules_hooks: dict | None = None,
     ) -> tuple[int, int]:
         """使用 ptflops 统计单个模块，并返回 batch 缩放后的结果。"""
-        try:
-            from ptflops import get_model_complexity_info
-        except ImportError as error:
-            raise ImportError("复杂度统计需要安装 ptflops") from error
+        from utils.model_complexity import linear_group_macs, profile_module_macs
 
         profiled_module = copy.deepcopy(module).cpu().eval()
         hooks = {} if custom_modules_hooks is None else custom_modules_hooks
         with torch.no_grad():
-            macs, params = get_model_complexity_info(
+            macs, params = profile_module_macs(
                 profiled_module,
                 input_res,
                 custom_modules_hooks=hooks,
+                additional_macs_hooks={LinearGroup: linear_group_macs},
                 as_strings=False,
                 print_per_layer_stat=False,
                 verbose=False,
@@ -1736,22 +1736,6 @@ class COREComplexityProfiler:
                 type(module): self._tf_gca_macs_hook,
             },
         )
-
-    def _profile_linear_group_macs(self) -> int:
-        """统计每层一次全频带 LinearGroup 的总 MACs。"""
-        linear_group = self.model.spatial_net.layers[0].full
-        macs, _ = self._profile_module(
-            linear_group,
-            (
-                self.n_times,
-                linear_group.num_groups,
-                linear_group.in_features,
-            ),
-            custom_modules_hooks={
-                LinearGroup: self._linear_group_macs_hook,
-            },
-        )
-        return macs * self.model.spatial_net.num_layers
 
     def profile(self) -> dict[str, float | int]:
         """统计 Input Proj.、TF-GCA、LGM、CE 和 FE。"""
@@ -1801,7 +1785,6 @@ class COREComplexityProfiler:
             self.model.spatial_net,
             (self.model.ce_output_dim, self.n_freq, self.n_times),
         )
-        fe_macs += self._profile_linear_group_macs()
         total_macs = ce_macs + fe_macs
         total_params = ce_params + fe_params
         unique_model_params = sum(parameter.numel() for parameter in self.model.parameters() if parameter.requires_grad)

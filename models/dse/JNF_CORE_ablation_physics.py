@@ -6,9 +6,14 @@ DOA 特征分支、主干输入投影和可配置 FT-JNF，用于对比不同 DO
 
 import copy
 import math
+import sys
+from pathlib import Path
 
 import torch
 from torch import nn
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 DOA_FEATURE_TYPES = ("beam", "phase_distance")
@@ -646,14 +651,11 @@ class COREComplexityProfiler:
         batch_size: int,
     ) -> tuple[int, int]:
         """使用 ptflops 统计模块，并按 batch 大小缩放 MACs。"""
-        try:
-            from ptflops import get_model_complexity_info
-        except ImportError as error:
-            raise ImportError("复杂度统计需要安装 ptflops") from error
+        from utils.model_complexity import profile_module_macs
 
         profiled_module = copy.deepcopy(module).cpu().eval()
         with torch.no_grad():
-            macs, params = get_model_complexity_info(
+            macs, params = profile_module_macs(
                 profiled_module,
                 input_res,
                 custom_modules_hooks={},

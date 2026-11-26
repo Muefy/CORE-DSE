@@ -7,7 +7,9 @@
 import copy
 import io
 import math
+import sys
 from contextlib import redirect_stdout
+from pathlib import Path
 from typing import Any, Literal, Sequence
 
 import torch
@@ -15,6 +17,9 @@ import torch.nn as nn
 import torch.nn.init as init
 from torch import Tensor
 from torch.nn import MultiheadAttention, Parameter
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 class LayerNorm(nn.LayerNorm):
@@ -818,7 +823,8 @@ class DSENetComplexityProfiler:
 
     默认统计 16 kHz 下 1 秒的输入，包含输入编码器、方向编码器、SpatialNet
     层及频谱解码器。STFT/iSTFT、频谱归一化、方向编码的三角函数和功能式
-    逐元素运算不计入。共享全频带映射按每次调用统计，参数只计一次。
+    逐元素运算不计入。LN/GN 仿射、SiLU 和线性偏置与 BSS 使用相同口径。
+    共享全频带映射按每次调用统计，参数只计一次。
     """
 
     _COMPONENTS = (
@@ -856,33 +862,15 @@ class DSENetComplexityProfiler:
     @staticmethod
     def _profile_module(module: nn.Module, input_res: tuple[int, ...]) -> int:
         """使用 ptflops 统计单个模块在 batch 为 1 时的 MACs。"""
-        try:
-            from ptflops import get_model_complexity_info
-            from ptflops.pytorch_ops import MODULES_MAPPING
-        except ImportError as error:
-            raise ImportError("复杂度统计需要安装 ptflops") from error
-
-        linear_group_macs = 0
-
-        def count_linear_group(
-            module: LinearGroup, _inputs: tuple[Tensor, ...], output: Tensor
-        ) -> None:
-            """累加每次全频带 einsum 的计算量。"""
-            nonlocal linear_group_macs
-            # 在模块汇总之外计数，避免共享层经不同父层重复汇总。
-            linear_group_macs += output.numel() * module.in_features
+        from utils.model_complexity import linear_group_macs, profile_module_macs
 
         diagnostics = io.StringIO()
         with torch.no_grad(), redirect_stdout(diagnostics):
-            macs, _ = get_model_complexity_info(
+            macs, _ = profile_module_macs(
                 module,
                 input_res,
                 backend="pytorch",
-                custom_modules_hooks={
-                    LinearGroup: count_linear_group,
-                    LayerNorm: MODULES_MAPPING[nn.LayerNorm],
-                    GroupNorm: MODULES_MAPPING[nn.GroupNorm],
-                },
+                additional_macs_hooks={LinearGroup: linear_group_macs},
                 as_strings=False,
                 print_per_layer_stat=False,
                 verbose=False,
@@ -894,7 +882,7 @@ class DSENetComplexityProfiler:
             raise RuntimeError(
                 f"DSENet 的 {type(module).__name__} 模块复杂度统计失败：{detail}"
             )
-        return int(macs) + linear_group_macs
+        return int(macs)
 
     def profile(self) -> dict[str, int]:
         """分别统计四个模块，并返回分项和总计。"""
