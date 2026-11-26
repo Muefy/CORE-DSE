@@ -149,6 +149,8 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 逐层消融的 `doa_injection_depth: K` 给前 K 层使用真实方向条件。后续层用 `zero_condition` 保留融合块并传入零条件，或用 `remove` 移除融合块。3D Probe 保持六层，K 小于 6 时默认只训练底座。将 `probe.train_on_partial_doa` 设为 `true` 可继续训练 CE 和六层读出头。只有底座的实验推理和可视化选择 `output_names: [model]`。
 
+3D Probe 的 `layer_fusion_share_start` 控制主干方向融合块的参数共享：默认 `null` 保持各层独立，`0` 表示全部保留层共享，`n` 表示第 n 层及后续保留层共享（层索引从 0 开始）。CE 分支和各 Probe 读出头保持独立；共享后仍保留每层自己的特征和 gate 观测。该选项不同于全频线性参数的 `spatialnet_full_share`。共享改变参数量，不减少各层前向的 MACs；加载旧独立底座权重时保持 `null`。
+
 旧实验从 `codes/` 的冻结脚本继续运行。将旧模型用于新实验时，按上表设置等效模型，在新训练配置中填写 `runtime.init_checkpoint` 严格加载权重。相同权重与输入的对照不依赖不同版本的参数初始化顺序。
 
 [SpatialNet_CORE_optimized.py](models/dse/SpatialNet_CORE_optimized.py) 与 [SpatialNet_CORE_layerwise_optimized.py](models/dse/SpatialNet_CORE_layerwise_optimized.py) 分别对应仅在 CE 注入方向条件和逐层注入的标准版。`CORE` 构造参数和权重键与各自原版一致，支持严格加载原权重，参数量和理论乘加次数（MACs）相同。CUDA 模型进入 `eval()` 并关闭梯度后默认联合编译 TF-GCA 与 LGM。通过 `set_inference_optimization()` 可选 `off`（原路径）、`layout`（优化布局，直接执行）和 `compile`（优化布局并联合编译）。训练、CPU 或开启梯度时沿用原路径。切换模式、加载权重或迁移设备与精度会释放模型的编译调用缓存。新输入形状可能触发重新编译，首调用耗时单列，编译失败会报告异常。

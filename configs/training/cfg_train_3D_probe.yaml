@@ -31,6 +31,7 @@ network_config:
   num_heads: 4  # 方向注意力头数
   doa_injection_depth: 6  # 使用真实方向条件的前缀层数 K
   layer_condition_fusion_mode: zero_condition  # 前缀后方向方式：zero_condition或remove
+  layer_fusion_share_start: null  # 从该层起共享主干融合块；0 为全部共享，null 为各层独立
 
   # 局部门控模块（LGM）
   use_lgm: true  # 启用局部门控模块

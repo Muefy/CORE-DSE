@@ -1,6 +1,6 @@
 """SpatialNet-CORE 逐层 Probe 底座，按需导出 CE、各完整主干层特征和原生 TF-GCA gate。
 
-模型支持完整方向注入、局部卷积与分组投影消融，按需导出逐层 Probe 用于可视化和对照。
+模型支持方向注入、局部卷积、分组投影及主干融合块共享，保留逐层特征和独立 gate 观测。
 
 CORE 的音频参数保留位置接口，其余配置按 CE、方向条件、LGM 和 FE 分组并使用关键字传入。
 脚本内置参考麦逐时频幅度归一化，重建前恢复原幅度尺度。
@@ -1612,6 +1612,7 @@ class SpatialNet(nn.Module):
         fusion_use_channel_shuffle: 是否在分组投影前执行通道重排。
         doa_injection_depth: 使用目标方向的前缀层数，None 表示全部层。
         layer_condition_fusion_mode: 前缀之后以零条件保留或直接移除融合块。
+        layer_fusion_share_start: 从该层索引起共享保留的融合块权重，None 时各层独立。
     """
 
     def __init__(
@@ -1644,8 +1645,9 @@ class SpatialNet(nn.Module):
         fusion_use_channel_shuffle: bool = False,
         doa_injection_depth: int | None = None,
         layer_condition_fusion_mode: str = "zero_condition",
+        layer_fusion_share_start: int | None = None,
     ):
-        """校验主干维度、注意力和卷积配置，创建逐层独立的条件融合块。"""
+        """校验主干配置，按起始层创建独立或共享的条件融合块。"""
         super().__init__()
 
         positive_dimensions = {
@@ -1717,6 +1719,20 @@ class SpatialNet(nn.Module):
             doa_injection_depth, num_layers, layer_condition_fusion_mode,
         )
         self.layer_condition_fusion_mode = layer_condition_fusion_mode
+        fusion_layer_count = (
+            num_layers if layer_condition_fusion_mode == "zero_condition" else self.doa_injection_depth
+        )
+        if condition_dim is None:
+            fusion_layer_count = 0
+        if layer_fusion_share_start is not None and (
+            not isinstance(layer_fusion_share_start, int)
+            or isinstance(layer_fusion_share_start, bool)
+            or not 0 <= layer_fusion_share_start < num_layers
+        ):
+            raise ValueError(f"layer_fusion_share_start 必须为 [0, {num_layers - 1}] 内的整数或 None")
+        self.layer_fusion_share_start = layer_fusion_share_start
+        fusion_share_start = num_layers - 1 if layer_fusion_share_start is None else layer_fusion_share_start
+        self.gate_captures = {}
 
         # Encoder: 1D conv along time axis, each freq bin independently.
         self.encoder = nn.Conv1d(
@@ -1729,12 +1745,12 @@ class SpatialNet(nn.Module):
 
         # Stack SpatialNetLayer blocks.
         full = None
+        condition_fusion_block = None
         layers = []
         for l in range(num_layers):
-            condition_fusion_block = None
-            if condition_dim is not None and (
-                layer_condition_fusion_mode == "zero_condition" or l < self.doa_injection_depth
-            ):
+            if l >= fusion_layer_count:
+                condition_fusion_block = None
+            elif l <= fusion_share_start:
                 condition_fusion_block = ConditionFusionBlock(
                     hidden_dim=dim_hidden,
                     condition_dim=condition_dim,
@@ -1794,7 +1810,8 @@ class SpatialNet(nn.Module):
         condition_feature: Optional[Tensor] = None,
         feature_outputs: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """映射 [B, C, F, T] 特征，按需保留各完整层的输出。"""
+        """映射主干特征，按实际层执行顺序保留特征与共享模块的 gate。"""
+        self.gate_captures = {}
         n_batch, n_freq, n_times = self._validate_feature_input(features)
         if self.condition_dim is not None and self.doa_injection_depth > 0 and condition_feature is None:
             raise ValueError("启用逐层 DOA 注入时必须提供 condition_feature")
@@ -1828,6 +1845,12 @@ class SpatialNet(nn.Module):
                 condition_feature if layer_index < self.doa_injection_depth else subsequent_condition
             )
             x = layer(x, condition_feature=layer_condition)
+            block = layer.condition_fusion_block
+            if block is not None and block.tf_gca is not None and block.tf_gca.capture_gate:
+                if block.tf_gca.last_gates is not None:
+                    self.gate_captures[f"layers.{layer_index}.condition_fusion_block.tf_gca"] = {
+                        "gates": block.tf_gca.last_gates,
+                    }
             if feature_outputs is not None:
                 feature_outputs[f"layer_{layer_index + 1}"] = x.permute(0, 3, 1, 2)
 
@@ -1908,6 +1931,7 @@ class CORE(nn.Module):
         num_heads: int = 4,
         doa_injection_depth: int | None = None,
         layer_condition_fusion_mode: str = "zero_condition",
+        layer_fusion_share_start: int | None = None,
 
         # 局部门控模块（LGM）
         use_lgm: bool = True,
@@ -1962,6 +1986,7 @@ class CORE(nn.Module):
             num_heads: 条件融合块的注意力头数，独立于 FE 主干的自注意力头数。
             doa_injection_depth: 主干前缀使用目标方向的层数，None 表示全部层。
             layer_condition_fusion_mode: 前缀之后以 zero_condition 保留融合块，或以 remove 移除融合块。
+            layer_fusion_share_start: 主干从该层索引（从 0 开始）起共享融合块权重，None 时各层独立。
 
         局部门控模块（LGM）:
             use_lgm: 是否在条件融合后启用 LGM。
@@ -1990,7 +2015,7 @@ class CORE(nn.Module):
             spatialnet_dropout: 主干自注意力、时间前馈和全频模块的三个丢弃概率。
 
         启用的 CE 条件融合块与各 FE 条件融合块共享 LGM 配置，
-        各条件融合块的模型权重相互独立。
+        CE 融合块保持独立，FE 融合块是否共享由 layer_fusion_share_start 控制。
         """
         super().__init__()
         if not isinstance(use_input_normalization, bool):
@@ -2228,7 +2253,9 @@ class CORE(nn.Module):
             fusion_use_channel_shuffle=use_channel_shuffle,
             doa_injection_depth=self.doa_injection_depth,
             layer_condition_fusion_mode=layer_condition_fusion_mode,
+            layer_fusion_share_start=layer_fusion_share_start,
         )
+        self.layer_fusion_share_start = self.spatial_net.layer_fusion_share_start
         self.spatialnet_num_layers = self.spatial_net.num_layers
         self.spatialnet_dim_hidden = self.spatial_net.dim_hidden
         self.spatialnet_dim_ffn = self.spatial_net.dim_ffn
@@ -2367,6 +2394,7 @@ class CORE(nn.Module):
             raise TypeError("capture_gates 必须是 bool")
         self.capture_gates = capture_gates
         self.gate_captures = {}
+        self.spatial_net.gate_captures = {}
         for module in self.modules():
             if isinstance(module, TFGCA):
                 module.capture_gate = capture_gates
@@ -2424,7 +2452,11 @@ class CORE(nn.Module):
                 name: {"gates": module.last_gates}
                 for name, module in self.named_modules()
                 if isinstance(module, TFGCA) and module.last_gates is not None
+                and not name.startswith("spatial_net.layers.")
             }
+            self.gate_captures.update({
+                f"spatial_net.{name}": value for name, value in self.spatial_net.gate_captures.items()
+            })
         return enhanced, features, input_scale
 
     def forward(
@@ -2474,6 +2506,7 @@ class CORE(nn.Module):
             f"fe_input_dim={self.fe_input_dim}, "
             f"doa_injection_depth={self.doa_injection_depth}, "
             f"layer_condition_fusion_mode={self.layer_condition_fusion_mode!r}, "
+            f"layer_fusion_share_start={self.layer_fusion_share_start}, "
             f"spatialnet_num_layers={self.spatialnet_num_layers}, "
             f"spatialnet_dim_hidden={self.spatialnet_dim_hidden}, "
             f"spatialnet_dim_ffn={self.spatialnet_dim_ffn}, "
@@ -2725,9 +2758,17 @@ class COREComplexityProfiler:
             raise ImportError("复杂度统计需要安装 ptflops") from error
 
         profiled_module = copy.deepcopy(module).cpu().eval()
+        if isinstance(profiled_module, self._SpatialNetProfileWrapper):
+            spatialnet = profiled_module.module
+            share_start = spatialnet.layer_fusion_share_start
+            if share_start is not None:
+                # 只拆开统计副本中的共享块，使 MACs 按实际调用次数累加。
+                for layer in spatialnet.layers[share_start + 1:]:
+                    if layer.condition_fusion_block is not None:
+                        layer.condition_fusion_block = copy.deepcopy(layer.condition_fusion_block)
         hooks = {} if custom_modules_hooks is None else custom_modules_hooks
         with torch.no_grad():
-            macs, params = get_model_complexity_info(
+            macs, _ = get_model_complexity_info(
                 profiled_module,
                 input_res,
                 custom_modules_hooks=hooks,
@@ -2736,7 +2777,8 @@ class COREComplexityProfiler:
                 verbose=False,
                 backend_specific_config={"count_functional": False},
             )
-        return int(macs * self.batch_size), int(params)
+        params = sum(parameter.numel() for parameter in module.parameters() if parameter.requires_grad)
+        return int(macs * self.batch_size), params
 
     def _profile_condition_fusion(self, module: nn.Module) -> tuple[int, int]:
         """通过单输入适配器统计一个 TF-GCA 或 FiLM。"""
