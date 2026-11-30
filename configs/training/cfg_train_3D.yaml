@@ -26,8 +26,7 @@ network_config:
   condition_fusion_type: tf_gca  # 粗提取器和主干的方向融合类型，可选 tf_gca 或 film
   tf_gca_mode: standard_folded  # TF-GCA 的投影计算方式
   num_heads: 4  # 条件融合注意力头数
-  layer_fusion_sharing:  # 主干融合共享配置，省略组件或设为空列表时各层独立
-    block: [[0, 1, 2, 3, 4, 5]]  # 每组复用首项所在层的模块，层索引从 0 开始
+  fusion_block_share_groups: [[0, 1, 2, 3, 4, 5]]  # 主干整块共享，每组复用起始项对应的层
 
   # 局部门控模块（LGM）
   use_lgm: true  # 在方向融合后启用 LGM
