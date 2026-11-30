@@ -44,6 +44,20 @@ LGM_CONV_MODES = (
     "2D-GConv",
 )
 
+# 主干各组件默认独立。每个内层列表的层索引从 0 开始，同组复用首层的模块。
+DEFAULT_LAYER_FUSION_SHARING: dict[str, list[list[int]]] = {
+    "block": [],  # 整个方向融合块
+    "query_projection": [],  # TF-GCA 的 Q 投影
+    "key_projection": [],  # TF-GCA 的 K 投影
+    "value_projection": [],  # TF-GCA 的 V 投影
+    "output_projection": [],  # TF-GCA 的输出投影
+    "feature_norm": [],  # TF-GCA 的声学特征归一化
+    "condition_norm": [],  # TF-GCA 的方向特征归一化
+    "lgm": [],  # 局部门控模块
+    "film": [],  # 启用 FiLM 时的整块 FiLM
+}
+
+
 def _validate_ffn_multiplier(ffn_multiplier: float) -> float:
     """校验并规范化 LGM 的隐藏通道扩张比例。"""
     if (
@@ -1612,7 +1626,7 @@ class SpatialNet(nn.Module):
         fusion_use_channel_shuffle: 是否在分组投影前执行通道重排。
         doa_injection_depth: 使用目标方向的前缀层数，None 表示全部层。
         layer_condition_fusion_mode: 前缀之后以零条件保留或直接移除融合块。
-        layer_fusion_sharing: 各融合组件的共享层分组，层索引从 0 开始。
+        layer_fusion_sharing: 各融合组件的共享层分组，None 使用脚本默认分组。
     """
 
     def __init__(
@@ -1793,7 +1807,7 @@ class SpatialNet(nn.Module):
             "film": "condition_fusion_block.film",
         }
         if sharing is None:
-            sharing = {}
+            sharing = DEFAULT_LAYER_FUSION_SHARING
         if not isinstance(sharing, dict):
             raise ValueError("layer_fusion_sharing 必须是由组件名指向分组列表的字典")
 
@@ -2050,7 +2064,7 @@ class CORE(nn.Module):
             num_heads: 条件融合块的注意力头数，独立于 FE 主干的自注意力头数。
             doa_injection_depth: 主干前缀使用目标方向的层数，None 表示全部层。
             layer_condition_fusion_mode: 前缀之后以 zero_condition 保留融合块，或以 remove 移除融合块。
-            layer_fusion_sharing: 主干融合组件的共享层分组，层索引从 0 开始。
+            layer_fusion_sharing: 主干融合组件的共享层分组。None 使用脚本默认值，显式字典整体覆盖默认值。
 
         局部门控模块（LGM）:
             use_lgm: 是否在条件融合后启用 LGM。
