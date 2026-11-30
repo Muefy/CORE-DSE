@@ -1,7 +1,7 @@
 exp_info: |  # 可自由填写的多行实验描述
-  数据集：Hard_3D_ArrayA；模型：SpatialNet_CORE_layerwise_ablation。
+  数据集：Hard_3D_ArrayA；模型：SpatialNet_CORE_layerwise_ablation_v1。
 
-network: SpatialNet_CORE_layerwise_ablation  # 自定义模型或实验名称，用于输出目录及记录
+network: SpatialNet_CORE_layerwise_ablation_v1  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
   # 音频输入与 STFT
@@ -22,10 +22,12 @@ network_config:
   # 方向编码与条件融合
   encoding_type: spherical_harmonic  # 对三维方位角和仰角进行球谐编码
   spherical_order: 7  # 球谐方向编码的最高阶数
+  spherical_harmonic_basis: complex  # complex 使用 128 维，real 使用 64 维（七阶）
   condition_fusion_type: tf_gca  # 粗提取器和主干的方向融合类型，可选 tf_gca 或 film
   tf_gca_mode: standard_folded  # TF-GCA 的投影计算方式
   num_heads: 4  # 条件融合注意力头数
-  layer_fusion_share_start: 0  # 主干从此层索引起共享方向融合权重；索引从 0 开始，null 表示各层独立
+  layer_fusion_sharing:  # 主干融合共享配置，省略组件或设为空列表时各层独立
+    block: [[0, 1, 2, 3, 4, 5]]  # 每组复用首项所在层的模块，层索引从 0 开始
 
   # 局部门控模块（LGM）
   use_lgm: true  # 在方向融合后启用 LGM
