@@ -44,17 +44,16 @@ LGM_CONV_MODES = (
     "2D-GConv",
 )
 
-# 主干各组件默认独立。每个内层列表的层索引从 0 开始，同组复用首层的模块。
-DEFAULT_LAYER_FUSION_SHARING: dict[str, list[list[int]]] = {
-    "block": [],  # 整个方向融合块
-    "query_projection": [],  # TF-GCA 的 Q 投影
-    "key_projection": [],  # TF-GCA 的 K 投影
-    "value_projection": [],  # TF-GCA 的 V 投影
-    "output_projection": [],  # TF-GCA 的输出投影
-    "feature_norm": [],  # TF-GCA 的声学特征归一化
-    "condition_norm": [],  # TF-GCA 的方向特征归一化
-    "lgm": [],  # 局部门控模块
-    "film": [],  # 启用 FiLM 时的整块 FiLM
+LAYER_FUSION_COMPONENT_PATHS = {
+    "block": "condition_fusion_block",
+    "query_projection": "condition_fusion_block.tf_gca.query_projection",
+    "key_projection": "condition_fusion_block.tf_gca.key_projection",
+    "value_projection": "condition_fusion_block.tf_gca.value_projection",
+    "output_projection": "condition_fusion_block.tf_gca.output_projection",
+    "feature_norm": "condition_fusion_block.tf_gca.feature_norm",
+    "condition_norm": "condition_fusion_block.tf_gca.condition_norm",
+    "lgm": "condition_fusion_block.lgm",
+    "film": "condition_fusion_block.film",
 }
 
 
@@ -1626,7 +1625,7 @@ class SpatialNet(nn.Module):
         fusion_use_channel_shuffle: 是否在分组投影前执行通道重排。
         doa_injection_depth: 使用目标方向的前缀层数，None 表示全部层。
         layer_condition_fusion_mode: 前缀之后以零条件保留或直接移除融合块。
-        layer_fusion_sharing: 各融合组件的共享层分组，None 使用脚本默认分组。
+        layer_fusion_sharing: 各融合组件的共享层分组，None 表示各层独立。
     """
 
     def __init__(
@@ -1795,19 +1794,8 @@ class SpatialNet(nn.Module):
         self, sharing: dict[str, list[list[int]]] | None,
     ) -> None:
         """校验主干融合共享组并让组内各层复用首层的模块实例。"""
-        component_paths = {
-            "block": "condition_fusion_block",
-            "query_projection": "condition_fusion_block.tf_gca.query_projection",
-            "key_projection": "condition_fusion_block.tf_gca.key_projection",
-            "value_projection": "condition_fusion_block.tf_gca.value_projection",
-            "output_projection": "condition_fusion_block.tf_gca.output_projection",
-            "feature_norm": "condition_fusion_block.tf_gca.feature_norm",
-            "condition_norm": "condition_fusion_block.tf_gca.condition_norm",
-            "lgm": "condition_fusion_block.lgm",
-            "film": "condition_fusion_block.film",
-        }
         if sharing is None:
-            sharing = DEFAULT_LAYER_FUSION_SHARING
+            sharing = {}
         if not isinstance(sharing, dict):
             raise ValueError("layer_fusion_sharing 必须是由组件名指向分组列表的字典")
 
@@ -1816,11 +1804,11 @@ class SpatialNet(nn.Module):
         assignments = []
         shared_keys = []
         for component, groups in sharing.items():
-            if component not in component_paths:
+            path = LAYER_FUSION_COMPONENT_PATHS.get(component)
+            if path is None:
                 raise ValueError(f"未知主干融合共享组件 {component!r}")
             if not isinstance(groups, list):
                 raise ValueError(f"{component} 的共享分组必须是列表")
-            path = component_paths[component]
             parent_path, _, attribute = path.rpartition(".")
             seen_layers = set()
             for group in groups:
@@ -2064,7 +2052,7 @@ class CORE(nn.Module):
             num_heads: 条件融合块的注意力头数，独立于 FE 主干的自注意力头数。
             doa_injection_depth: 主干前缀使用目标方向的层数，None 表示全部层。
             layer_condition_fusion_mode: 前缀之后以 zero_condition 保留融合块，或以 remove 移除融合块。
-            layer_fusion_sharing: 主干融合组件的共享层分组。None 使用脚本默认值，显式字典整体覆盖默认值。
+            layer_fusion_sharing: 主干融合组件的共享层分组。None 使用此处的默认分组，显式字典整体覆盖默认值。
 
         局部门控模块（LGM）:
             use_lgm: 是否在条件融合后启用 LGM。
@@ -2096,6 +2084,19 @@ class CORE(nn.Module):
         各条件融合块的模型权重相互独立。
         """
         super().__init__()
+        if layer_fusion_sharing is None:
+            # 层索引从 0 开始，同组复用首层的模块，空列表表示各层独立。
+            layer_fusion_sharing = {
+                "block": [],  # 整个方向融合块
+                "query_projection": [],  # TF-GCA 的 Q 投影
+                "key_projection": [],  # TF-GCA 的 K 投影
+                "value_projection": [],  # TF-GCA 的 V 投影
+                "output_projection": [],  # TF-GCA 的输出投影
+                "feature_norm": [],  # TF-GCA 的声学特征归一化
+                "condition_norm": [],  # TF-GCA 的方向特征归一化
+                "lgm": [],  # 局部门控模块
+                "film": [],  # 启用 FiLM 时的整块 FiLM
+            }
         if not isinstance(use_input_normalization, bool):
             raise ValueError("use_input_normalization 必须为布尔值")
         if stft_length <= 0:
