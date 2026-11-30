@@ -1,7 +1,7 @@
 exp_info: |  # 可自由填写的多行实验描述
-  数据集：Hard_3D_ArrayA；模型：SpatialNet_CORE_ablation。七阶球谐（128 维）。
+  数据集：Hard_3D_ArrayA；模型：SpatialNet_CORE_layerwise_ablation。关闭 IPD 分支。
 
-network: SpatialNet_CORE_ablation  # 自定义模型或实验名称，用于输出目录及记录
+network: SpatialNet_CORE_layerwise_ablation  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
   # 音频输入与 STFT
@@ -15,14 +15,14 @@ network_config:
   use_spectral_branch: true  # 启用频谱分支
   spectral_num_blocks: 1  # 频谱分支的条件融合块数
   spectral_ce_hidden_dim: 64  # 频谱分支隐藏通道数
-  use_ipd_branch: true  # 启用麦克风间相位差分支
+  use_ipd_branch: false  # 是否启用麦克风间相位差分支
   ipd_num_blocks: 1  # IPD 分支的条件融合块数
   ipd_ce_hidden_dim: 64  # IPD 分支隐藏通道数
 
   # 方向编码与条件融合
   encoding_type: spherical_harmonic  # 对三维方位角和仰角进行球谐编码
   spherical_order: 7  # 球谐方向编码的最高阶数，七阶输出 128 维
-  condition_fusion_type: tf_gca  # 粗提取器的方向融合类型，可选 tf_gca 或 film
+  condition_fusion_type: tf_gca  # 粗提取器和主干的方向融合类型，可选 tf_gca 或 film
   tf_gca_mode: standard_folded  # TF-GCA 的投影计算方式
   num_heads: 4  # 条件融合注意力头数
 
