@@ -2,11 +2,17 @@
 融合两支特征后由 FT-JNF 估计参考麦克风上的复数掩码。
 """
 
+import copy
 import math
+import sys
+from pathlib import Path
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
 SPATIAL_FEATURES = ("mag", "phase", "ild", "ipd", "stft_diff")
@@ -1262,7 +1268,7 @@ class _ComplexityReport:
 
 
 class COREComplexityProfiler:
-    """按时频尺寸解析统计 CE、FT-JNF 和完整模型的 MACs 与可训练参数量。
+    """按项目 ptflops 口径统计 CE、FT-JNF 和整网的 MACs 与可训练参数量。
 
     参数:
         model: 待统计的双分支 CORE 模型。
@@ -1271,10 +1277,22 @@ class COREComplexityProfiler:
 
     统计边界:
         CE 包含两支各自的输入投影、TF-GCA 和 LGM，以及分支间融合和 FE 输入投影。
-        FE 对应 FT-JNF。MACs 计入卷积、线性映射、LSTM 门矩阵乘法和注意力矩阵乘法。
-        卷积按完整卷积核计数（含补零位置）。偏置、逐元素运算、归一化、激活、
-        STFT/iSTFT、原始特征构造、DOA 编码和 CRM 解码不计入。
+        FE 对应 FT-JNF。常规网络层采用项目共用的计数规则，折叠 TF-GCA 和谱空融合
+        额外计入实际执行的自定义运算。STFT/iSTFT、原始特征构造、DOA 编码和 CRM 解码不计入。
     """
+
+    class _FusionProfileWrapper(nn.Module):
+        """为双输入融合层提供形状固定的第二份输入。"""
+
+        def __init__(self, module: nn.Module, second_shape: tuple[int, ...]):
+            """保存待统计模块与零值辅助输入。"""
+            super().__init__()
+            self.module = module
+            self.register_buffer("second_input", torch.zeros(1, *second_shape))
+
+        def forward(self, feature: torch.Tensor) -> torch.Tensor:
+            """用实际前向路径执行融合。"""
+            return self.module(feature, self.second_input)
 
     def __init__(
         self,
@@ -1298,23 +1316,32 @@ class COREComplexityProfiler:
             return 0
         return sum(parameter.numel() for parameter in module.parameters() if parameter.requires_grad)
 
-    def _conv_macs(self, module: nn.Module | None) -> int:
-        """统计保持时频尺寸的卷积，卷积权重的形状已包含分组。"""
-        if module is None:
-            return 0
-        return self.n_positions * sum(
-            layer.weight.numel()
-            for layer in module.modules()
-            if isinstance(layer, nn.Conv2d)
-        )
+    @staticmethod
+    def _folded_tf_gca_macs(module: TFGCA, inputs, output) -> int:
+        """补计折叠投影、两次 BMM 和折叠偏置，保留子层原生计数。"""
+        del output
+        batch, channels, n_freq, n_times = inputs[0].shape
+        n_positions = batch * n_freq * n_times
+        macs = 2 * batch * channels**2 + 2 * n_positions * module.num_heads * channels
+        if module.query_projection.bias is not None:
+            macs += batch * channels + n_positions * module.num_heads
+        if module.output_projection.bias is not None:
+            macs += n_positions * channels
+        return macs
 
-    def _tf_gca_macs(self, block: nn.Module) -> int:
-        """统计基于全局方向条件的折叠版 TF-GCA。"""
-        channels = block.hidden_dim
-        condition_macs = 2 * self.batch_size * block.condition_dim * channels
-        fold_macs = 2 * self.batch_size * channels**2
-        attention_macs = 2 * self.n_positions * block.num_heads * channels
-        return condition_macs + fold_macs + attention_macs
+    def _profile_module(self, module: nn.Module | None, input_res: tuple[int, ...]) -> tuple[int, int]:
+        """在 CPU 副本上统计模块，再按实际批量缩放 MACs。"""
+        if module is None:
+            return 0, 0
+        from utils.complexity.model_complexity import profile_module_macs
+
+        macs, params = profile_module_macs(
+            copy.deepcopy(module).cpu().float().eval(),
+            input_res,
+            input_constructor=lambda shape: torch.zeros(1, *shape),
+            additional_macs_hooks={TFGCA: self._folded_tf_gca_macs},
+        )
+        return macs * self.batch_size, params
 
     def _profile_ce(
         self,
@@ -1322,36 +1349,50 @@ class COREComplexityProfiler:
         branch: CoarseExtractorBranch,
     ) -> tuple[int, int]:
         """统计单支 CE 输入投影、TF-GCA 和 LGM。"""
-        macs = self._conv_macs(projection)
-        for block in branch.blocks:
-            macs += self._tf_gca_macs(block.tf_gca)
-            macs += self._conv_macs(block.lgm)
-        return macs, self._parameters(projection) + self._parameters(branch)
+        tf_shape = (self.n_freq, self.n_times)
+        projection_macs, projection_params = self._profile_module(
+            projection, (projection.in_channels, *tf_shape),
+        )
+        wrapper = self._FusionProfileWrapper(branch, (self.model.condition_encoder.output_dim,))
+        branch_macs, branch_params = self._profile_module(
+            wrapper, (projection.out_channels, *tf_shape),
+        )
+        return projection_macs + branch_macs, projection_params + branch_params
 
     def _branch_attention_macs(self, fusion: BranchFusion) -> int:
-        """统计谱空融合中投影之外的注意力矩阵乘法。"""
+        """统计谱空注意力的点积、门控或跨帧权重计算。"""
         if fusion.fusion_type == "tf_gca":
-            return self.n_positions * fusion.hidden_dim
+            return 2 * self.n_positions * fusion.hidden_dim
         if fusion.fusion_type == "cross_attention":
-            # 全带将 F 个频点放进特征维，窄带对 F 个频点各算一次注意力。
-            return 2 * self.n_positions * self.n_times * fusion.cross_attention_dim
+            matrices = self.n_freq if fusion.cross_attention_mode == "narrowband" else 1
+            scores = self.batch_size * matrices * fusion.cross_attention_num_heads * self.n_times**2
+            matrix_macs = 2 * self.n_positions * self.n_times * fusion.cross_attention_dim
+            return matrix_macs + 2 * scores
         return 0
 
-    def _ft_jnf_macs(self, backbone: nn.Module) -> int:
-        """统计两个双向 LSTM 和频谱掩码输出层的矩阵乘法。"""
-        recurrent_weights = sum(
-            weight.numel()
-            for lstm in (backbone.lstm1, backbone.lstm2)
-            for name, weight in lstm.named_parameters(recurse=False)
-            if name.startswith(("weight_ih_", "weight_hh_"))
+    def _profile_branch_fusion(self, fusion: BranchFusion) -> tuple[int, int, int, int]:
+        """统计谱空融合总量，另记录投影及注意力子项。"""
+        feature_shape = (fusion.hidden_dim, self.n_freq, self.n_times)
+        wrapper = self._FusionProfileWrapper(fusion, feature_shape)
+        macs, params = self._profile_module(wrapper, feature_shape)
+        projection_macs = self.n_positions * sum(
+            layer.weight.numel() + layer.out_channels * int(layer.bias is not None)
+            for layer in fusion.modules()
+            if isinstance(layer, nn.Conv2d)
         )
-        return self.n_positions * (recurrent_weights + backbone.ff.weight.numel())
+        attention_macs = self._branch_attention_macs(fusion)
+        # 谱空调制的乘加单独计入融合总量，注意力子项仍仅记录注意力运算。
+        modulation_ops = {"add": 1, "multiply": 1, "film": 2, "gated": 4}
+        modulation_macs = self.n_positions * fusion.hidden_dim * modulation_ops.get(fusion.fusion_type, 0)
+        return macs + attention_macs + modulation_macs, params, projection_macs, attention_macs
 
     def profile(self) -> dict[str, int]:
         """返回分支、融合、CE 小计和整模统计，并核对可训练参数总量。"""
         model = self.model
-        fusion_projection_macs = self._conv_macs(model.branch_fusion)
-        fusion_attention_macs = self._branch_attention_macs(model.branch_fusion)
+        tf_shape = (self.n_freq, self.n_times)
+        fusion_macs, fusion_params, fusion_projection_macs, fusion_attention_macs = (
+            self._profile_branch_fusion(model.branch_fusion)
+        )
         parts = {
             "spectral_ce": self._profile_ce(
                 model.spectral_feature_projection, model.spectral_ce_branch,
@@ -1359,15 +1400,11 @@ class COREComplexityProfiler:
             "spatial_ce": self._profile_ce(
                 model.spatial_feature_projection, model.spatial_ce_branch,
             ),
-            "branch_fusion": (
-                fusion_projection_macs + fusion_attention_macs,
-                self._parameters(model.branch_fusion),
+            "branch_fusion": (fusion_macs, fusion_params),
+            "fe_projection": self._profile_module(
+                model.fe_input_projection, (model.ce_output_dim, *tf_shape),
             ),
-            "fe_projection": (
-                self._conv_macs(model.fe_input_projection),
-                self._parameters(model.fe_input_projection),
-            ),
-            "fe": (self._ft_jnf_macs(model.ft_jnf), self._parameters(model.ft_jnf)),
+            "fe": self._profile_module(model.ft_jnf, (model.fe_input_dim, *tf_shape)),
         }
         stats = {
             "n_samples": self.n_samples,
@@ -1414,7 +1451,7 @@ class COREComplexityProfiler:
             total_key="ce",
         )
         _ComplexityReport.print_breakdown(
-            "Total Complexity (analytical)",
+            "Total Complexity (ptflops)",
             stats,
             (("CE", "ce"), ("FE", "fe"), ("Total", "total")),
             total_key="total",
