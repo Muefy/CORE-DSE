@@ -30,7 +30,7 @@ from utils.evaluation.evaluation_output import rebuild_summary
 from utils.evaluation.evaluation_workers import evaluation_workers
 from utils.inference.probe_adapter import branch_artifacts, load_probe_adapter, resolve_artifacts
 from utils.inference.inference_output import (
-    PREDICTION_NAMING, audio_sample_stems, output_directory, prediction_filenames, publish_output,
+    PREDICTION_NAMING, SAMPLE_ID_PREDICTION_NAMING, audio_sample_stems, output_directory, prediction_filenames, publish_output,
     retain_prediction_audio, save_prediction_audio, transcode_prediction_to_flac, write_json,
 )
 from utils.inference.inference_progress import InferenceProgress
@@ -292,12 +292,12 @@ def _prepare_labels(datasets):
             sample["target_identities"] = identities
 
 
-def _staged_dse_output(directory, worker_output, rows, samples, *, task=None, dataset=None):
-    """将冻结 worker 的历史 WAV 无损转成 FLAC，并按参考确认分离槽位。"""
+def _staged_dse_output(directory, worker_output, rows, samples, *, task=None, dataset=None, use_sample_ids=False):
+    """按数据集规则整理冻结 worker 音频，并无损转换历史 WAV。"""
     staged = directory / worker_output
     if any(Path(row["prediction_path"]).parent != staged / "audio" for row in rows):
         raise ValueError("冻结 worker 的音频越过暂存目录")
-    stems = audio_sample_stems(samples)
+    stems = audio_sample_stems(samples, use_sample_ids=use_sample_ids)
     samples_by_id = {sample["sample_id"]: sample for sample in samples}
     reference_slots = {}
     if task == "separation":
@@ -344,6 +344,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
     """按底座固定结果根目录，更新所选分支的当前状态，完整发布后再评估。"""
     experiment = entry.parent.parent
     dse_worker_output = job.get("dse_worker_output")
+    use_sample_ids = job.get("use_sample_ids", False)
     training_task = task
     if dse_worker_output is not None:
         training_task = yaml.safe_load((experiment / "config.yaml").read_text(encoding="utf-8"))["task"]
@@ -482,11 +483,11 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                         if dse_worker_output is not None:
                             worker_folder = f"{output}_output" if dse_worker_output == "model_output" else output
                             staged = _staged_dse_output(staging / name, worker_folder, rows, samples,
-                                                        task=task, dataset=dataset)
+                                                        task=task, dataset=dataset, use_sample_ids=use_sample_ids)
                         indexed = publish_output(staged, run / name / output_folder, rows, samples)
                         previous[name][output] = indexed
                         states[name]["outputs"][output].update(inference_status="completed",
-                            prediction_naming=PREDICTION_NAMING,
+                            prediction_naming=SAMPLE_ID_PREDICTION_NAMING if use_sample_ids else PREDICTION_NAMING,
                             manifest_sha256=file_sha256(run / name / output_folder / "outputs.csv"),
                             prediction_counts={sample_id: entries[0]["prediction_count"] for sample_id, entries in indexed.items()})
                 publish("prediction_complete")

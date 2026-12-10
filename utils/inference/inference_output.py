@@ -21,6 +21,7 @@ PREDICTION_FIELDS = ("sample_id", "prediction_index", "prediction_count", "mixtu
                      "output_peak", "clipped_samples")
 PREDICTION_AUDIO_FORMATS = {".wav": "WAV", ".flac": "FLAC"}
 PREDICTION_NAMING = "est_zero_based"
+SAMPLE_ID_PREDICTION_NAMING = "est_sample_id_zero_based"
 
 
 def output_directory(output_name):
@@ -28,9 +29,12 @@ def output_directory(output_name):
     return f"{output_name}_output"
 
 
-def audio_sample_stems(samples):
-    """按完整测试清单顺序编号，位数取样本总数的十进制位数。"""
-    stems = {sample["sample_id"]: sample_number(index, len(samples)) for index, sample in enumerate(samples, 1)}
+def audio_sample_stems(samples, *, use_sample_ids=False):
+    """按测试清单顺序编号，或为实录保留场景和切片标识。"""
+    stems = {
+        sample["sample_id"]: sample["sample_id"] if use_sample_ids else sample_number(index, len(samples))
+        for index, sample in enumerate(samples, 1)
+    }
     if len(stems) != len(samples):
         raise ValueError("音频编号要求测试样本 sample_id 唯一")
     return stems

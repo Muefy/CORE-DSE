@@ -115,13 +115,15 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 将 `mode` 改为 `infer`、`evaluate` 或 `infer_evaluate` 可使用现有逐方向评测流程。`target_count: null` 按每行登记的方向评测。`datasets[].language: zh` 选用中文识别和规范化，默认配置下 Whisper Turbo 与 Qwen3-ASR-0.6B 各给一份 CER，以近讲机器转写为参考。中文 CER 使用 OpenCC 统一简繁体，在评估主环境按 `requirements.txt` 安装对应依赖。
 
+实录评测入口生成的提取音频沿用清单中的 `sample_id`。例如 `01_0000_est_00.flac` 对应混音 `01_0000_mix.wav` 和同一槽位的参考 `01_0000_ref_00.wav`。槽位从 `00` 开始，实际说话人 ID 由 `annotations.jsonl` 给出。补评通过 `outputs.csv` 读取已有音频。
+
 在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。DNSMOS 和 NISQA 权重随项目提供，来源和校验值见 [评估权重说明](utils/evaluation/pretrained/README.md)。手动评估通过顶层 `target_type` 选择 `early_reb`、`direct`、`dry` 或 `null`。指定参考类型时从测试 CSV 同目录的 `annotations.jsonl` 读取参考，`null` 使用 CSV 的目标路径。自动测试使用同一份推理配置确定测试集，并以训练实验记录的 `target_type` 为参考选择。显式选择参考类型需要支持该功能的冻结推理入口。
 
 推理结果按 `<权重名>_outputs/<测试集名称>/<输出名>_output/` 保存，例如 `Easy_2D_ArrayA/model_output/` 和 `Easy_2D_ArrayA/probe_ce_output/`。`datasets[].name: auto` 从 CSV 所属数据集目录取名，跳过 `test` 等划分目录；也可显式指定唯一名称。配置中的 `output_names` 仍填写 `model`、`probe_ce` 等逻辑名称。
 
 当前 DSE 入口可复用历史实验的冻结模型并使用新版评估。单目标提取沿用 CSV 的 `target_index`，逐 DOA 分离才遍历全部方向。每个评估进程逐块更新 `performance.json`：`ASR_whisper`、`ASR_qwen` 的 `seconds` 为累计解码耗时，`load_seconds` 单独记录模型初始化耗时；多卡汇总为各卡时间之和，与整个任务的实际经过时间不同。
 
-`audio/` 中的音频按完整测试 CSV 的样本顺序从 1 编号，位数由该测试集的样本总数决定。说话人编号从 `00` 开始。1,000 条仅提取索引为 0 的说话人的输出使用 `0001_est_00.flac` 至 `1000_est_00.flac`，提取索引为 2 的说话人时使用 `0001_est_02.flac`。多 GPU 和各输出分支共用相同的样本编号，清单中的原始 `sample_id` 保持不变。
+通用推理入口的 `audio/` 音频按完整测试 CSV 的样本顺序从 1 编号，位数由该测试集的样本总数决定。说话人编号从 `00` 开始。1,000 条仅提取索引为 0 的说话人的输出使用 `0001_est_00.flac` 至 `1000_est_00.flac`，提取索引为 2 的说话人时使用 `0001_est_02.flac`。多 GPU 和各输出分支共用相同的样本编号，清单中的原始 `sample_id` 保持不变。
 
 推理输出使用单通道 PCM16 FLAC，评估兼容 FLAC 与既有 PCM16 WAV，统一核对解码后的波形校验值。顶层 `save_audio_count` 默认 `null`，保留每个测试集及输出分支的全部音频，便于后续补评。填入正整数时，整个测试集仍参与推理和评分，成功后只保留测试 CSV 前若干条样本的全部输出路。`outputs.csv` 列出实际保存的音频，`run.json` 的 `audio_retention` 记录完整样本数及保留数。对已裁剪的测试集进行全量补评或后处理，需要先恢复完整预测音频。
 

@@ -313,7 +313,7 @@ def _coordinator_git_revision(entry):
 
 def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replace_sections=None,
                         on_started=None, on_event=None, device_context=None, tool="inference", reuse_completed_predictions=False,
-                        dse_doa_entry=None):
+                        dse_doa_entry=None, use_sample_ids=False):
     """独立执行冻结推理并返回状态；中断时清理整棵子进程树后重新抛出。"""
     result = {"status": "failed", "run_dir": None, "error": None}
     process, known, identity = None, {}, None
@@ -382,6 +382,8 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
                     "execution_device": execution, "reuse_completed_predictions": reuse_completed_predictions}
             if dse_doa_entry is not None:
                 spec["dse_worker_output"] = worker_output
+                if use_sample_ids:
+                    spec["use_sample_ids"] = True
                 revision = _coordinator_git_revision(dse_doa_entry)
                 if revision is not None:
                     spec["coordinator_git_revision"] = revision
@@ -469,7 +471,8 @@ def launch_frozen_visualization(experiment_dir, config_path=None, overrides=None
     return _launch_frozen_tool(experiment_dir, config_path, overrides, replace_sections, tool="visualization")
 
 
-def inference_entry_main(entry_path, model_class, expected_task, config_path, overrides=None, replace_sections=None, probe_class=None):
+def inference_entry_main(entry_path, model_class, expected_task, config_path, overrides=None, replace_sections=None,
+                         probe_class=None, *, use_sample_ids=False):
     """按实验任务启动冻结入口，或用当前协调器调度历史 DSE 模型及新版评估。"""
     entry = Path(entry_path).resolve()
     frozen = entry.parent.name == "codes" and (entry.parent / "experiment_info.json").is_file()
@@ -495,10 +498,12 @@ def inference_entry_main(entry_path, model_class, expected_task, config_path, ov
             raise ValueError("项目推理入口必须在 cfg_infer.yaml 中填写 experiment_dir")
         experiment = absolute_path(experiment, entry.parents[2])
         saved_task = OmegaConf.load(experiment / "config.yaml").get("task")
-        if expected_task == "doa_separation" and saved_task in DSE_TASKS:
-            return _launch_frozen_tool(experiment, config_path, overrides, replace_sections, dse_doa_entry=entry)
-        if saved_task != expected_task:
+        extraction_to_doa = expected_task == "doa_separation" and saved_task in DSE_TASKS
+        if saved_task != expected_task and not extraction_to_doa:
             raise ValueError(f"项目推理入口任务 {expected_task} 与目标实验 {saved_task} 不一致")
+        if extraction_to_doa or use_sample_ids:
+            return _launch_frozen_tool(experiment, config_path, overrides, replace_sections,
+                                       dse_doa_entry=entry, use_sample_ids=use_sample_ids)
         information = read_json(experiment / "codes" / "experiment_info.json")
         if not information.get("inference", {}).get("supports_parallel_metrics"):
             return _launch_frozen_tool(experiment, config_path, overrides, replace_sections, dse_doa_entry=entry)

@@ -22,12 +22,12 @@ args = {
 }
 
 
-def main(config_path=None, overrides=None, replace_sections=None):
+def main(config_path=None, overrides=None, replace_sections=None, *, use_sample_ids=False):
     """读取推理配置并按训练任务调度冻结模型。"""
     return inference_entry_main(
         __file__, Model, EXPECTED_TASK,
         args["config_path"] if config_path is None else config_path,
-        overrides=overrides, replace_sections=replace_sections,
+        overrides=overrides, replace_sections=replace_sections, use_sample_ids=use_sample_ids,
     )
 
 

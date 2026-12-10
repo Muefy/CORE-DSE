@@ -27,7 +27,7 @@ def main(config_path=None, overrides=None, replace_sections=None):
     if options.get("mode") != "mixture":
         from scripts.inference.infer_doa_separation import main as infer
 
-        return infer(path, overrides=overrides, replace_sections=replace_sections)
+        return infer(path, overrides=overrides, replace_sections=replace_sections, use_sample_ids=True)
 
     config = OmegaConf.to_container(options, resolve=True, throw_on_missing=True)
     runtime = config["runtime"]
