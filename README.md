@@ -107,6 +107,14 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 ### 推理与评估
 
+#### RealMC 实录测试集
+
+在 [cfg_evaluate_realmc.yaml](configs/inference/cfg_evaluate_realmc.yaml) 中填写每套实录的 `datasets[].csv_path` 和通道数，运行 [evaluate_realmc.py](scripts/inference/evaluate_realmc.py)。测试集的 CSV、标注和注册清单都在同一目录。A、B 分别使用 6 和 8 通道，模型评估时分开配置对应的训练实验。
+
+`mode: mixture` 直接评测 Mic 0。对每个有早期声参考的目标计算 WB-PESQ、ESTOI、SI-SDR，并评估声纹和中文 CER。DNSMOS、UTMOS、NISQA 和 SRMR 每段混音计算一次。全部目标缺早期声参考的混音会跳过，样本编号写入 `metrics/run.json`。早期声报告位于 `metrics/early_reb/`，共享指标位于 `metrics/shared/`，目录根处有 `overall.txt` 和 `summary.txt`。
+
+将 `mode` 改为 `infer`、`evaluate` 或 `infer_evaluate` 可使用现有逐方向评测流程。`target_count: null` 按每行登记的方向评测。`datasets[].language: zh` 选用中文识别和规范化，默认配置下 Whisper Turbo 与 Qwen3-ASR-0.6B 各给一份 CER，以近讲机器转写为参考。中文 CER 使用 OpenCC 统一简繁体，在评估主环境按 `requirements.txt` 安装对应依赖。
+
 在 [cfg_infer.yaml](configs/inference/cfg_infer.yaml) 填写训练实验目录，运行 [与训练任务对应的推理脚本](scripts/inference/)。默认 `csv_path: auto` 使用训练数据集的 `test/test.csv`。若使用其他测试集或训练索引不在标准的 `train/train.csv` 位置，请显式填写测试集 CSV。`mode: infer` 只生成预测，可使用无参考清单。DNSMOS 和 NISQA 权重随项目提供，来源和校验值见 [评估权重说明](utils/evaluation/pretrained/README.md)。手动评估通过顶层 `target_type` 选择 `early_reb`、`direct`、`dry` 或 `null`。指定参考类型时从测试 CSV 同目录的 `annotations.jsonl` 读取参考，`null` 使用 CSV 的目标路径。自动测试使用同一份推理配置确定测试集，并以训练实验记录的 `target_type` 为参考选择。显式选择参考类型需要支持该功能的冻结推理入口。
 
 推理结果按 `<权重名>_outputs/<测试集名称>/<输出名>_output/` 保存，例如 `Easy_2D_ArrayA/model_output/` 和 `Easy_2D_ArrayA/probe_ce_output/`。`datasets[].name: auto` 从 CSV 所属数据集目录取名，跳过 `test` 等划分目录；也可显式指定唯一名称。配置中的 `output_names` 仍填写 `model`、`probe_ce` 等逻辑名称。

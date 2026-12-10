@@ -21,7 +21,7 @@ args = {
     "checkpoint_samples": 10,  # 每计算多少条混合样本保存一次补评进度。
     "limit": None,  # 正整数只试算前若干条并返回状态，None 执行全量补评。
     "include_cer": False,  # 是否同时补算字符错误率。
-    "selected_metrics": ["spksim", "wer", "utmos"],  # 可选 spksim、wer、utmos、sir、sar；None 沿用全部五项。
+    "selected_metrics": ["spksim", "wer", "utmos"],  # 可选 spksim、wer、cer、utmos、sir、sar；None 沿用原默认五项。
     "dataset_override": None,  # 可显式指定已校验的 annotation_root、proof_run、proof_transcripts、enrollment_reference_root。
     "metric_batch_size": 8,  # 每个评估批次最多处理的样本数。
     "asr": {

@@ -1,4 +1,4 @@
-"""管理同卡持久 ASR 子进程，批量传输波形并统一计算英语词、字符错误次数。"""
+"""管理同卡持久 ASR 子进程，按语言批量转录并统计词、字符错误次数。"""
 
 import copy
 import hashlib
@@ -7,14 +7,16 @@ import os
 import subprocess
 import tempfile
 import time
+import unicodedata
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING
-from importlib.metadata import version
 
 import numpy as np
 
 from utils.evaluation.asr_config import (
-    ASR_MANIFEST_SHA256, ASR_MODEL_SPECS, NORMALIZER_SHA256, normalize_asr_config,
+    ASR_MANIFEST_SHA256, ASR_MODEL_SPECS, CHINESE_NORMALIZER, NORMALIZER_SHA256,
+    normalize_asr_config, normalize_asr_language,
 )
 from utils.evaluation.speaker_text_metrics import _edit_counts, _mono_16k, character_error_counts
 
@@ -59,17 +61,33 @@ def _device_environment(device):
     return "cuda", tokens[index]
 
 
+def _chinese_normalizer():
+    """把简繁、全半角和大小写统一，保留原数字读法，只计字母和数字。"""
+    from opencc import OpenCC
+
+    package, expected = CHINESE_NORMALIZER["opencc"].split("==")
+    if version(package) != expected:
+        raise ValueError(f"中文 CER 需要 {CHINESE_NORMALIZER['opencc']}")
+    converter = OpenCC(CHINESE_NORMALIZER["conversion"])
+
+    def normalize(text):
+        """执行 RealMC 与 CORE_DSE 共用的中文 CER 规范化。"""
+        converted = converter.convert(unicodedata.normalize("NFKC", text)).casefold()
+        return "".join(character for character in converted if unicodedata.category(character)[0] in "LN")
+
+    return normalize
+
+
 class MultiASR:
     """在独立解释器中复用所选 ASR 模型，并保留逐条失败。
 
     参数：resource_root 为共享评估权重目录；device 为当前评估设备；
-    config 为识别器列表、批次大小、音频时长上限和解释器路径；cpu_threads 为子进程线程数。
+    config 为识别器列表、批次大小、音频时长上限和解释器路径；cpu_threads 为子进程线程数；
+    languages 为评估包含的转录语言。
     """
 
-    def __init__(self, resource_root, device="cpu", config=None, cpu_threads=None):
+    def __init__(self, resource_root, device="cpu", config=None, cpu_threads=None, languages=("en",)):
         """核验选中模型的资源并启动一次持久子进程。"""
-        from transformers.models.whisper.english_normalizer import EnglishTextNormalizer
-
         self.config = normalize_asr_config(config)
         self.models = tuple(self.config["models"])
         self.process, self._log, self._temporary = None, None, None
@@ -77,10 +95,21 @@ class MultiASR:
         self.statistics = {"calls": 0, "audio_seconds": 0.0, "models": {}}
         self._metadata = {}
         root = (Path(resource_root).resolve() / "asr").resolve()
-        normalizer_path = root / "normalizer.json"
-        if not normalizer_path.is_file() or _sha256(normalizer_path) != NORMALIZER_SHA256:
-            raise ValueError(f"公共英语规范化词表缺失或校验失败：{normalizer_path}")
-        self.normalizer = EnglishTextNormalizer(json.loads(normalizer_path.read_text(encoding="utf-8")))
+        self.normalizers = {}
+        normalizer_metadata = {}
+        languages = sorted({normalize_asr_language(language) for language in languages})
+        if "en" in languages:
+            from transformers.models.whisper.english_normalizer import EnglishTextNormalizer
+
+            normalizer_path = root / "normalizer.json"
+            if not normalizer_path.is_file() or _sha256(normalizer_path) != NORMALIZER_SHA256:
+                raise ValueError(f"公共英语规范化词表缺失或校验失败：{normalizer_path}")
+            self.normalizers["en"] = EnglishTextNormalizer(json.loads(normalizer_path.read_text(encoding="utf-8")))
+            normalizer_metadata.update(normalizer="Whisper EnglishTextNormalizer", normalizer_sha256=NORMALIZER_SHA256,
+                                       normalizer_transformers_version=version("transformers"))
+        if "zh" in languages:
+            self.normalizers["zh"] = _chinese_normalizer()
+            normalizer_metadata["chinese_normalizer"] = dict(CHINESE_NORMALIZER)
         assets = {}
         for name in self.models:
             expected = ASR_MODEL_SPECS[name]
@@ -107,7 +136,7 @@ class MultiASR:
         self._temporary = tempfile.TemporaryDirectory(prefix="core_dse_asr_")
         self.directory = Path(self._temporary.name)
         try:
-            options = {"parent_pid": os.getpid(), "device": kind, "config": self.config,
+            options = {"parent_pid": os.getpid(), "device": kind, "config": self.config, "languages": languages,
                        "cpu_threads": 1 if cpu_threads is None else int(cpu_threads), "assets": assets}
             _write_json(self.directory / "config.json", options)
             environment = os.environ.copy()
@@ -125,9 +154,7 @@ class MultiASR:
                 (self.directory / "initialization.json").read_text(encoding="utf-8")
             )
             self._metadata = json.loads((self.directory / "ready.json").read_text(encoding="utf-8"))
-            self._metadata.update(normalizer="Whisper EnglishTextNormalizer",
-                                  normalizer_sha256=NORMALIZER_SHA256,
-                                  normalizer_transformers_version=version("transformers"),
+            self._metadata.update(normalizer_metadata,
                                   manifest_sha256={name: ASR_MANIFEST_SHA256[name] for name in self.models})
         except BaseException:
             self.close()
@@ -151,8 +178,10 @@ class MultiASR:
         """返回固定的模型、资源和解码口径，不混入各 worker 的耗时。"""
         return copy.deepcopy(self._metadata)
 
-    def transcribe_batch(self, waveforms, sample_rate):
+    def transcribe_batch(self, waveforms, sample_rate, *, language="en"):
         """跨独立波形批量转录，并按输入顺序返回各模型的文本或异常。"""
+        if normalize_asr_language(language) not in self.normalizers:
+            raise ValueError(f"ASR 当前任务未启用语言：{language}")
         result = {name: [None] * len(waveforms) for name in self.models}
         arrays, positions = {}, []
         for index, waveform in enumerate(waveforms):
@@ -173,7 +202,7 @@ class MultiASR:
         response_path = self.directory / f"result_{sequence}.json"
         np.savez(audio_path, **arrays)
         try:
-            _write_json(job_path, {"audio": audio_path.name, "count": len(positions)})
+            _write_json(job_path, {"audio": audio_path.name, "count": len(positions), "language": language})
             self._wait(response_path, timeout=1800)
             payload = json.loads(response_path.read_text(encoding="utf-8"))
             for name in self.models:
@@ -196,18 +225,21 @@ class MultiASR:
                 path.unlink(missing_ok=True)
         return result
 
-    def score_transcript(self, reference, hypothesis):
+    def score_transcript(self, reference, hypothesis, *, language="en"):
         """使用同一英语规范化口径返回 WER 比例与编辑次数。"""
         if not isinstance(reference, str) or not isinstance(hypothesis, str):
             raise ValueError("WER 参考和转录必须为字符串")
-        expected = self.normalizer(reference).split()
+        if language != "en":
+            raise ValueError("中文评估使用 CER")
+        normalizer = self.normalizers["en"]
+        expected = normalizer(reference).split()
         if not expected:
             raise ValueError("WER 参考规范化后没有单词")
-        return _edit_counts(expected, self.normalizer(hypothesis).split(), "reference_words")
+        return _edit_counts(expected, normalizer(hypothesis).split(), "reference_words")
 
-    def score_character_error(self, reference, hypothesis):
+    def score_character_error(self, reference, hypothesis, *, language="en"):
         """使用同一转录和规范化口径返回 CER 比例与编辑次数。"""
-        return character_error_counts(reference, hypothesis, self.normalizer)
+        return character_error_counts(reference, hypothesis, self.normalizers[language])
 
     def close(self):
         """通知持久子进程退出，异常时终止本对象拥有的进程。"""

@@ -2,6 +2,7 @@
 
 import os
 import sys
+import unicodedata
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -19,6 +20,15 @@ ASR_MANIFEST_SHA256 = {
     "qwen": "b8e141bab41c90fa9253574e9a5cbed10a0a557cde268e54673f3051bb94e834",
 }
 NORMALIZER_SHA256 = "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd"
+CHINESE_NORMALIZER = {"name": "zh_cer_v1", "opencc": "opencc-python-reimplemented==0.1.7", "conversion": "t2s",
+                      "unicode_version": unicodedata.unidata_version}
+
+
+def normalize_asr_language(language="en"):
+    """校验数据集的转录语言。"""
+    if language not in ("en", "zh"):
+        raise ValueError("dataset.language 必须为 en 或 zh")
+    return language
 
 
 def default_asr_python():
@@ -58,8 +68,11 @@ def normalize_asr_config(options=None):
             "python_executable": str(Path(interpreter).expanduser().resolve())}
 
 
-def asr_resource_identity(options=None):
+def asr_resource_identity(options=None, *, language="en"):
     """不加载模型即可取得所选识别器和公共规范化资源的固定身份。"""
     configuration = normalize_asr_config(options)
-    return {"models": [{"id": name, **ASR_MODEL_SPECS[name], "manifest_sha256": ASR_MANIFEST_SHA256[name]}
-                       for name in configuration["models"]], "normalizer_sha256": NORMALIZER_SHA256}
+    identity = {"models": [{"id": name, **ASR_MODEL_SPECS[name], "manifest_sha256": ASR_MANIFEST_SHA256[name]}
+                           for name in configuration["models"]]}
+    if normalize_asr_language(language) == "zh":
+        return {**identity, "language": language, "normalizer": dict(CHINESE_NORMALIZER)}
+    return {**identity, "normalizer_sha256": NORMALIZER_SHA256}

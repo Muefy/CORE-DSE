@@ -11,6 +11,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+from utils.data.data_contract import parse_json_list
 from utils.evaluation.evaluation_output import (
     METRIC_FIELDS, TRANSCRIPT_FIELDS, evaluation_heading, model_evaluation_headings,
     ordered_metric_rows, read_metric_rows, summarize_metrics, text_metric_identity, text_metric_name,
@@ -205,7 +206,8 @@ def _samples(state, rows, directory=None):
             raise ValueError(f"样本目标索引不完整：{key}")
         sample = prior.get(key, {})
         result.append({"sample_id": key, "target_count": count,
-                       "num_speakers": sample.get("num_speakers", count)})
+                       "num_speakers": sample.get("num_speakers", count),
+                       **({"language": sample["language"]} if "language" in sample else {})})
     return result
 
 
@@ -286,8 +288,11 @@ def _mixture_plan(directory, info, metrics):
     transcripts = _convert_transcripts(shared / "transcripts.csv", speaker, info) or []
     all_rows.extend(scene)
     all_rows.extend(speaker)
-    samples = [{"sample_id": row["sample_id"], "target_count": int(row["num_speakers"]),
-                "num_speakers": int(row["num_speakers"])} for row in _csv_rows(directory / "test.csv")]
+    skipped = set(info.get("skipped_no_reference", []))
+    samples = [{"sample_id": row["sample_id"],
+                "target_count": len(parse_json_list(row["target_paths"], "target_paths")),
+                "num_speakers": int(row["num_speakers"]), "language": info.get("language", "en")}
+               for row in _csv_rows(directory / "test.csv") if row["sample_id"] not in skipped]
     with tempfile.TemporaryDirectory(prefix="core_mixture_reports_") as temporary:
         stage = Path(temporary)
         write_mixture_reports(stage, info.get("dataset", directory.parent.name), samples, paired, scene, speaker, transcripts)

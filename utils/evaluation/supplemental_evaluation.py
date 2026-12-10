@@ -203,7 +203,9 @@ def _verify_batch(rows, samples, pairs, *, score_names=_SCORES):
 def _original_summary(path, score_names):
     """按分组读取历史指标汇总，忽略此次更新的指标和显示顺序。"""
     with path.open(encoding="utf-8-sig", newline="") as stream:
-        return sorted((row for row in csv.DictReader(stream)
+        return sorted(({key: value for key, value in row.items()
+                        if key not in {"total_edits", "reference_chars"} or value}
+                       for row in csv.DictReader(stream)
                        if not (row["output_name"] == "model" and row["metric"] in score_names)),
                       key=lambda row: (row["output_name"], row["target_count"], row["num_speakers"], row["metric"]))
 
@@ -290,20 +292,18 @@ def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=
         raise ValueError("include_cer 必须为布尔值")
     if selected_metrics is not None and (
             not isinstance(selected_metrics, (list, tuple)) or not selected_metrics
-            or any(not isinstance(name, str) or name not in _SWITCHES for name in selected_metrics)
+            or any(not isinstance(name, str) or name not in _SWITCHES | {"cer"} for name in selected_metrics)
             or len(set(selected_metrics)) != len(selected_metrics)):
-        raise ValueError("selected_metrics 必须是 spksim、wer、utmos、sir、sar 组成的非空无重复列表或 None")
+        raise ValueError("selected_metrics 必须是 spksim、wer、cer、utmos、sir、sar 组成的非空无重复列表或 None")
     selected = set(_SWITCHES if selected_metrics is None else selected_metrics)
     if include_cer and "wer" not in selected:
         raise ValueError("include_cer 需要同时选中 wer")
     asr = normalize_asr_config(asr)
-    kinds = ("wer", "cer") if include_cer else ("wer",)
-    labels = {"spksim": "SpkSim", "utmos": "UTMOS", "sir": "SIR", "sar": "SAR"}
-    score_names = {labels[name] for name in selected if name != "wer"}
-    if "wer" in selected:
-        score_names.update(text_metric_name(kind, model) for kind in kinds for model in asr["models"])
     if include_cer:
         selected.add("cer")
+    labels = {"spksim": "SpkSim", "utmos": "UTMOS", "sir": "SIR", "sar": "SAR"}
+    score_names = {labels[name] for name in selected & labels.keys()}
+    score_names.update(text_metric_name(kind, model) for kind in selected & {"wer", "cer"} for model in asr["models"])
     metrics = {group: {name: name in selected for name in switches}
                for group, switches in DEFAULT_METRICS.items()}
     enabled = {name for switches in metrics.values() for name, flag in switches.items() if flag}
@@ -331,7 +331,7 @@ def supplement_evaluation(dataset_dir, resource_root, device="cpu", cpu_threads=
         suite = MetricSuite(metrics, resource_root, device, has_targets=True,
                            has_multiple_targets=any(sample["target_count"] > 1 for sample in work),
                            has_enrollment=True, has_transcript=True, cpu_threads=cpu_threads,
-                           asr=asr, metric_batch_size=metric_batch_size)
+                           asr=asr, metric_batch_size=metric_batch_size, asr_languages=(dataset.get("language", "en"),))
         cleanup.callback(suite.close)
         metadata = {
             "manifest_sha256": state["manifest_sha256"],

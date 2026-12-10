@@ -1,0 +1,71 @@
+experiment_dir: null  # 模型推理或评分时填写训练实验的路径。
+
+mode: mixture  # mixture、infer、evaluate 或 infer_evaluate。
+
+target_type: early_reb  # 模型评分可切换 direct。混音基线固定用 early_reb。
+
+output_names: [model]
+
+prediction_run: null  # evaluate 时指定已有预测目录。
+
+save_audio_count: null
+
+checkpoint:
+  metric: loss
+  rank: 1
+  file: null
+
+datasets:
+  - name: auto
+    root: null  # 使用相对 CSV 时可在此设置基准目录。
+    csv_path: null  # 实录测试集根目录的 test.csv。
+    dimension: 3
+    sample_rate: 16000
+    num_channels: null  # 按阵列填写，A 为 6，B 为 8。
+    target_channel: 0
+    target_count: null  # 按每行实际登记的方向逐一推理。
+    language: zh
+
+runtime:
+  device: auto
+  gpu_ids: [0]  # 父进程可见设备中的逻辑编号。
+  cpu_threads: 4
+  metric_device: auto
+  metric_dns_device: cpu
+  metric_batch_size: 8
+  metric_cpu_workers: 32
+  metric_prefetch_batches: 2
+  seed: 10
+  deterministic: false
+
+metrics:
+  perceptual:
+    pesq: true
+    estoi: true
+  signal:
+    sdr: false
+    sdri: false
+    si_sdr: true
+    si_sdri: true
+  speaker:
+    spksim: true
+  text:
+    wer: false
+    cer: true
+  separation:
+    sir: false
+    sar: false
+  non_intrusive:
+    dnsmos: true
+    utmos: true
+    nisqa: true
+    srmr: true
+
+asr:
+  models: [whisper, qwen]  # Whisper large-v3-turbo、Qwen3-ASR-0.6B 分别出分。
+  batch_size: 4
+  max_batch_seconds: 40.0
+  python_executable: null
+
+resources:
+  root: null  # 默认使用项目的共享评估权重。

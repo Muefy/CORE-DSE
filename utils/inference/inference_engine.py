@@ -545,7 +545,9 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                             finished_at=datetime.now().astimezone().isoformat(timespec="seconds"),
                             evaluation_samples=[
                                 {"sample_id": sample["sample_id"], "target_count": sample["target_count"],
-                                 "num_speakers": sample["num_speakers"]} for sample in samples
+                                 "num_speakers": sample["num_speakers"],
+                                 **({"language": sample["language"]} if "language" in sample else {})}
+                                for sample in samples
                             ],
                         )
                         if "speaker_references" in samples[0]:

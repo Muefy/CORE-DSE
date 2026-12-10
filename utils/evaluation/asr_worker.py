@@ -35,11 +35,11 @@ class _Whisper:
         self.model.generation_config.forced_decoder_ids = None
         self.device, self.dtype = device, dtype
 
-    def transcribe(self, audio):
+    def transcribe(self, audio, language):
         """相同批次的短波形共同解码，长波形沿用时间戳长音频算法。"""
         long_audio = len(audio) == 1 and len(audio[0]) > self.processor.feature_extractor.n_samples
         if len(audio) > 1 and any(len(waveform) > self.processor.feature_extractor.n_samples for waveform in audio):
-            return [self.transcribe([waveform])[0] for waveform in audio]
+            return [self.transcribe([waveform], language)[0] for waveform in audio]
         inputs = self.processor(
             audio if not long_audio else audio[0], sampling_rate=16000, return_tensors="pt",
             return_attention_mask=True, truncation=False, padding="longest" if long_audio else "max_length",
@@ -47,7 +47,7 @@ class _Whisper:
         with torch.inference_mode():
             tokens = self.model.generate(
                 input_features=inputs.input_features.to(self.device, dtype=self.dtype),
-                attention_mask=inputs.attention_mask.to(self.device), language="en", task="transcribe",
+                attention_mask=inputs.attention_mask.to(self.device), language=language, task="transcribe",
                 do_sample=False, num_beams=1, condition_on_prev_tokens=False,
                 return_timestamps=long_audio,
             )
@@ -55,7 +55,7 @@ class _Whisper:
 
 
 class _Qwen:
-    """为官方 Qwen3-ASR 提供固定英语、无上下文提示的批量转录。"""
+    """为官方 Qwen3-ASR 提供指定语言、无上下文提示的批量转录。"""
 
     def __init__(self, directory, device, dtype, batch_size):
         """仅加载 ASR 模型，不加载时间戳强制对齐器。"""
@@ -68,11 +68,13 @@ class _Qwen:
         self.model.model.generation_config.do_sample = False
         self.model.model.generation_config.num_beams = 1
 
-    def transcribe(self, audio):
+    def transcribe(self, audio, language):
         """把独立波形交给官方 processor 和 generate 的同一批次。"""
         duration = max(len(waveform) for waveform in audio) / 16000
         self.model.max_new_tokens = max(512, math.ceil(min(duration, 1200) * 16))
-        values = self.model.transcribe(audio=[(waveform, 16000) for waveform in audio], language="English")
+        values = self.model.transcribe(
+            audio=[(waveform, 16000) for waveform in audio], language={"en": "English", "zh": "Chinese"}[language],
+        )
         return [value.text for value in values]
 
 
@@ -91,14 +93,14 @@ def _groups(audio, batch_size, max_seconds):
         yield group
 
 
-def _safe_batch(model, audio, indices, results, statistics, device):
+def _safe_batch(model, audio, indices, results, statistics, device, language):
     """OOM 或单条异常时二分隔离，保留其他音频和另一个识别器的结果。"""
     started = time.perf_counter()
     try:
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         with torch.inference_mode():
-            values = model.transcribe([audio[index] for index in indices])
+            values = model.transcribe([audio[index] for index in indices], language)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         if len(values) != len(indices) or any(not isinstance(text, str) for text in values):
@@ -118,8 +120,8 @@ def _safe_batch(model, audio, indices, results, statistics, device):
         if len(indices) > 1:
             statistics["split_batches"] += 1
             middle = len(indices) // 2
-            _safe_batch(model, audio, indices[:middle], results, statistics, device)
-            _safe_batch(model, audio, indices[middle:], results, statistics, device)
+            _safe_batch(model, audio, indices[:middle], results, statistics, device, language)
+            _safe_batch(model, audio, indices[middle:], results, statistics, device, language)
         else:
             results[indices[0]] = {"error": message}
             statistics["failed_audio"] += 1
@@ -133,6 +135,7 @@ def run(directory):
         torch.set_num_threads(options["cpu_threads"])
         torch.set_num_interop_threads(1)
         config = options["config"]
+        languages = options.get("languages", ["en"])
         device = torch.device("cuda:0" if options["device"] == "cuda" else "cpu")
         if device.type == "cuda":
             if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
@@ -150,10 +153,14 @@ def run(directory):
             initialization[name] = time.perf_counter() - started
             metadata[name] = {**{key: asset[key] for key in ("model", "revision", "sha256")},
                               "backend": "transformers", "device": options["device"], "dtype": str(dtype),
-                              "attention": "sdpa", "language": "en", "decoding": "greedy",
+                              "attention": "sdpa", "decoding": "greedy",
                               "vad": False, "timestamps": False,
                               "max_new_tokens": "max(512,ceil(min(duration_s,1200)*16))" if name == "qwen" else 448,
                               "long_form": "native chunks" if name == "qwen" else "timestamped above 30s"}
+            if len(languages) == 1:
+                metadata[name]["language"] = languages[0]
+            else:
+                metadata[name]["languages"] = languages
         dependencies = ["torch", "transformers"] + (["qwen-asr"] if "qwen" in models else [])
         _publish(directory / "initialization.json", initialization)
         _publish(directory / "ready.json", {
@@ -168,6 +175,9 @@ def run(directory):
                 time.sleep(0.02)
                 continue
             job = json.loads(job_path.read_text(encoding="utf-8"))
+            language = job.get("language", "en")
+            if language not in languages:
+                raise ValueError(f"ASR 子进程收到未启用语言：{language}")
             with np.load(directory / job["audio"], allow_pickle=False) as batch:
                 audio = [np.asarray(batch[f"audio_{index}"], dtype=np.float32) for index in range(job["count"])]
             result, timings = {}, {}
@@ -179,7 +189,7 @@ def run(directory):
                     torch.cuda.reset_peak_memory_stats(device)
                 batch_size = config["batch_size"] if device.type == "cuda" else 1
                 for indices in _groups(audio, batch_size, config["max_batch_seconds"]):
-                    _safe_batch(model, audio, indices, values, stats, device)
+                    _safe_batch(model, audio, indices, values, stats, device, language)
                 if device.type == "cuda":
                     stats["peak_memory_bytes"] = torch.cuda.max_memory_allocated(device)
                 result[name], timings[name] = values, stats

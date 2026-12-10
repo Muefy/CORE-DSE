@@ -135,6 +135,10 @@ def load_supplemental_run(directory, snapshot, dataset_override, metrics):
     if info.get("schema") != 1 or info.get("dataset") != directory.name or "model" not in info.get("outputs", {}):
         raise ValueError("历史补评需要已发布的主模型输出")
     state = info["outputs"]["model"]
+    import yaml
+
+    saved = yaml.safe_load((directory / "config.yaml").read_text(encoding="utf-8"))
+    dataset, = copy.deepcopy(saved["outputs"]["model"]["datasets"])
     require_full_prediction_audio(state, "历史补评")
     if any(state.get(key) != "completed" for key in ("inference_status", "evaluation_status")):
         raise ValueError("历史模型推理及评估尚未完成")
@@ -159,7 +163,7 @@ def load_supplemental_run(directory, snapshot, dataset_override, metrics):
             raise ValueError(f"恢复标注的说话人数不一致：{identity}")
         samples.append(sample)
         original_ids.append(identity)
-    prepare_speaker_references({"csv_path": str(root / "test.csv")}, samples,
+    prepare_speaker_references({**dataset, "csv_path": str(root / "test.csv")}, samples,
                                {"speaker": {"spksim": True}, "text": {"wer": True}})
     enrollments = _jsonl(root / "enrollment.jsonl", "enrollment_id")
     for sample in samples:
@@ -184,9 +188,5 @@ def load_supplemental_run(directory, snapshot, dataset_override, metrics):
         "reference_only": True, "proof_sha256": proof,
         "enrollment_reference_root": options.get("enrollment_reference_root")}
     # 评分只读取预测；保留原数据配置和输入 SHA 作为历史来源。
-    import yaml
-
-    saved = yaml.safe_load((directory / "config.yaml").read_text(encoding="utf-8"))
-    dataset, = copy.deepcopy(saved["outputs"]["model"]["datasets"])
     indexed = _predictions(directory, samples)
     return info, state, dataset, samples, indexed

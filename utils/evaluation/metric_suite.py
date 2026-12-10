@@ -59,7 +59,7 @@ class MetricSuite:
     def __init__(self, metrics, resource_root, device="cpu", has_targets=True,
                  has_multiple_targets=True, *, has_enrollment=True, has_transcript=True, cpu_threads=None, dns_device=None,
                  asr=None, metric_batch_size=8, metric_cpu_workers=32, metric_prefetch_batches=2,
-                 metric_cpu_worker_budget=None):
+                 metric_cpu_worker_budget=None, asr_languages=("en",)):
         """初始化常驻模型、当前 CPU 份额和预读上限，整轮预算单独用于一致性记录。"""
         self.metrics = copy.deepcopy(DEFAULT_METRICS)
         if metrics is not None:
@@ -128,7 +128,9 @@ class MetricSuite:
         if has_transcript and any(self.metrics["text"].values()):
             from utils.evaluation.asr_runtime import MultiASR
 
-            self.speech_metrics["asr"] = MultiASR(self.resource_root, self.device, config=self.asr_config, cpu_threads=cpu_threads)
+            self.speech_metrics["asr"] = MultiASR(
+                self.resource_root, self.device, config=self.asr_config, cpu_threads=cpu_threads, languages=asr_languages,
+            )
         if self.metrics["non_intrusive"]["dnsmos"]:
             from utils.evaluation.dnsmos import LocalDNSMOS
 
@@ -312,25 +314,36 @@ class MetricSuite:
                         self._batch_results[keys[index]][name] = value
                 for index in set(positions) - set(usable):
                     self._batch_results[keys[index]][name] = prepared[index]
-            asr = self.speech_metrics.get("asr")
-            if asr is not None:
-                positions = [index for index, (_, entry) in enumerate(entries)
-                             if any(ref.get("transcript") for ref in entry["references"])]
-                usable = [index for index in positions if not isinstance(prepared[index], Exception)]
-                if usable:
-                    try:
-                        result = self._timed_batch("ASR", lambda: asr.transcribe_batch([prepared[index] for index in usable], 16000), len(usable))
-                    except Exception as error:
-                        result = {model: [error] * len(usable) for model in self.asr_models}
-                    for model in self.asr_models:
-                        values = result.get(model, [])
-                        if len(values) != len(usable):
-                            values = [RuntimeError(f"ASR {model} 的批量结果数量错误")] * len(usable)
-                        for index, value in zip(usable, values):
-                            self._batch_results[keys[index]][f"asr:{model}"] = value
+            if "asr" in self.speech_metrics:
+                self._prepare_asr_batch(entries, prepared)
+
+    def _prepare_asr_batch(self, entries, prepared):
+        """按参考语言分组解码，同波形的不同语言缓存分别保存。"""
+        groups = {}
+        for index, (_, entry) in enumerate(entries):
+            languages = {ref.get("language", "en") for ref in entry["references"] if ref.get("transcript")}
+            for language in sorted(languages):
+                if language == "en" or self.metrics["text"]["cer"]:
+                    groups.setdefault(language, []).append(index)
+        asr = self.speech_metrics["asr"]
+        for language, positions in groups.items():
+            usable = [index for index in positions if not isinstance(prepared[index], Exception)]
+            result = {}
+            if usable:
+                waves = [prepared[index] for index in usable]
+                try:
+                    result = self._timed_batch("ASR", lambda: asr.transcribe_batch(waves, 16000, language=language), len(waves))
+                except Exception as error:
+                    result = {model: [error] * len(waves) for model in self.asr_models}
+            for model in self.asr_models:
+                values = result.get(model, [])
+                if len(values) != len(usable):
+                    values = [RuntimeError(f"ASR {model} 的批量结果数量错误")] * len(usable)
+                key = f"asr:{language}:{model}"
+                for index, value in zip(usable, values):
+                    self._batch_results[entries[index][0]][key] = value
                 for index in set(positions) - set(usable):
-                    for model in self.asr_models:
-                        self._batch_results[keys[index]][f"asr:{model}"] = prepared[index]
+                    self._batch_results[entries[index][0]][key] = prepared[index]
 
     def close(self):
         """关闭当前套件拥有的持久ASR子进程并释放块内缓存。"""
@@ -489,29 +502,39 @@ class MetricSuite:
         metrics = [name for name in ("wer", "cer") if self.metrics["text"][name]]
         if not metrics:
             return []
+        language = reference.get("language", "en")
+        records = []
+        if language == "zh" and "wer" in metrics:
+            metrics.remove("wer")
+            records.extend(self._record(target, text_metric_name("wer", model), status="not_applicable", reason="中文评估使用 CER")
+                           for model in self.asr_models)
+            if not metrics:
+                return records
         transcript = reference.get("transcript")
         if not transcript:
-            return [self._record(target, text_metric_name(name, model), status="not_applicable", reason="缺少已配对说话人的参考转录")
-                    for name in metrics for model in self.asr_models]
+            return records + [self._record(target, text_metric_name(name, model), status="not_applicable", reason="缺少已配对说话人的参考转录")
+                              for name in metrics for model in self.asr_models]
         asr = self.speech_metrics["asr"]
-        records, decoded = [], {}
+        decoded = {}
 
         def decode_all():
             """直接调用时两个识别器也只执行一遍，mixture继续跨目标复用。"""
             if "result" not in decoded:
-                calculate = lambda: asr.transcribe_batch([waveform], sample_rate)
-                decoded["result"] = calculate() if shared is None else self._shared_result(shared, "asr_all", calculate)
+                calculate = lambda: asr.transcribe_batch([waveform], sample_rate, language=language)
+                decoded["result"] = calculate() if shared is None else self._shared_result(shared, f"asr_all:{language}", calculate)
             return decoded["result"]
 
         for model in self.asr_models:
             try:
+                key = f"asr:{language}:{model}"
+
                 def decode():
                     """从当前块或单次共享解码读取当前模型的转录。"""
                     def calculate():
                         """为没有外部批处理的直接Suite调用保留完整转录能力。"""
                         return decode_all()[model][0]
-                    return self._batch_value(waveform, sample_rate, f"asr:{model}", calculate)
-                hypothesis = decode() if shared is None else self._shared_result(shared, f"asr:{model}", decode)
+                    return self._batch_value(waveform, sample_rate, key, calculate)
+                hypothesis = decode() if shared is None else self._shared_result(shared, key, decode)
                 if isinstance(hypothesis, Exception):
                     raise hypothesis
             except Exception as error:
@@ -522,7 +545,7 @@ class MetricSuite:
             transcript_saved = False
             for name in metrics:
                 try:
-                    counts = scores[name](transcript, hypothesis)
+                    counts = scores[name](transcript, hypothesis, language=language)
                     record = self._record(target, text_metric_name(name, model), counts.pop("value") * 100.0)
                     if record["status"] == "ok":
                         record.update(counts)

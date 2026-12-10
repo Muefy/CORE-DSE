@@ -23,6 +23,7 @@ gammatone==1.0.3
 onnxruntime==1.23.0
 # 启用 SpkSim 或 WER 时加载本地 WavLM 和 Whisper。
 transformers==4.46.3
+opencc-python-reimplemented==0.1.7 # 中文 CER 的简繁转换
 
 # 离线数据合成。
 pyroomacoustics==0.8.6

@@ -10,7 +10,7 @@ from omegaconf import OmegaConf
 
 from data.output.audio_paths import REFERENCE_TYPES
 from utils.training.training_config import apply_config_overrides, format_yaml_sections
-from utils.evaluation.asr_config import normalize_asr_config
+from utils.evaluation.asr_config import normalize_asr_config, normalize_asr_language
 
 
 TASK_ENTRIES = {
@@ -247,7 +247,7 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     data_defaults = train.get("validation_dataset", {})
     names = set()
     fields = {"name", "root", "csv_path", "dimension",
-              "target_channel", "num_channels", "sample_rate", "target_count"}
+              "target_channel", "num_channels", "sample_rate", "target_count", "language"}
     for item in datasets:
         if not isinstance(item, dict):
             raise ValueError("每个 dataset 必须为映射")
@@ -257,6 +257,8 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         if not isinstance(name, str) or not name or name in names or name in {".", ".."} or any(char in name for char in '/\\:'):
             raise ValueError(f"dataset.name 必须为唯一的目录名称：{name!r}")
         names.add(name)
+        if "language" in item:
+            item["language"] = normalize_asr_language(item["language"])
         root = absolute_path(item["root"], experiment) if item.get("root") is not None else experiment
         item["root"] = str(root)
         if item.get("csv_path") is None:

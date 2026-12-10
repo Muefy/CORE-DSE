@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from utils.evaluation.asr_config import normalize_asr_language
 from utils.evaluation.evaluation_output import METRIC_FIELDS, ordered_metric_rows, split_transcript_rows, write_transcripts
 from utils.inference.inference_config import read_json
 from utils.inference.inference_data import annotation_identity, audio_identity, file_sha256, json_sha256, read_sample
@@ -74,7 +75,8 @@ def metric_suite_options(config, datasets):
             "has_targets": has_targets,
             "has_multiple_targets": has_multiple,
             "has_enrollment": any(reference["enrollment"] for reference in references),
-            "has_transcript": any(reference["transcript"] for reference in references)}
+            "has_transcript": any(reference["transcript"] for reference in references),
+            "asr_languages": sorted({reference.get("language", "en") for reference in references if reference["transcript"]})}
 
 
 def prepare_speaker_references(dataset, samples, metrics):
@@ -90,7 +92,10 @@ def prepare_speaker_references(dataset, samples, metrics):
     annotations = _read_jsonl(annotations_path, "sample_id") if annotations_path.is_file() else {}
     enrollments = _read_jsonl(enrollments_path, "enrollment_id") if use_enrollment and enrollments_path.is_file() else {}
     enrollment_identities = {}
+    language = normalize_asr_language(dataset.get("language", "en"))
     for sample in samples:
+        if language != "en":
+            sample["language"] = language
         sample_id = sample["sample_id"]
         annotation = annotations.get(sample_id, {})
         speakers = {}
@@ -123,8 +128,11 @@ def prepare_speaker_references(dataset, samples, metrics):
                         **{key: identity[key] for key in ("sample_rate", "num_samples", "waveform_sha256")},
                     }
                 enrollment = enrollment_identities[enrollment_id]
-            references.append({"speaker_index": index, "speaker_id": speaker_id,
-                               "transcript": transcript, "enrollment": enrollment})
+            reference = {"speaker_index": index, "speaker_id": speaker_id,
+                         "transcript": transcript, "enrollment": enrollment}
+            if language != "en":
+                reference["language"] = language
+            references.append(reference)
         sample["speaker_references"] = references
 
 

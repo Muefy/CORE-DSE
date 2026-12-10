@@ -312,7 +312,7 @@ def _select_annotated_targets(row, csv_path, target_type, targets, path_cache):
 
 
 def read_metadata(csv_path, task, *, require_targets=True, target_count=None, num_data_tot=None,
-                  progress_callback=None, target_type=None):
+                  progress_callback=None, target_type=None, sample_ids=None):
     """读取指定目标类型的任务索引，按间隔报告元数据准备进度。"""
     started = time.monotonic()
     last_report, completed, path = started, 0, csv_path
@@ -339,9 +339,11 @@ def read_metadata(csv_path, task, *, require_targets=True, target_count=None, nu
         if target_type is not None and target_type not in REFERENCE_TYPES:
             raise ValueError("target_type 必须为 early_reb、direct、dry 或 null")
         from utils.data.metadata_cache import load_prepared_metadata
-        prepared = load_prepared_metadata(path, task, require_targets=require_targets,
-                                          target_count=target_count, num_data_tot=num_data_tot,
-                                          target_type=target_type)
+        selected = None if sample_ids is None else set(sample_ids)
+        prepared = None if selected is not None else load_prepared_metadata(
+            path, task, require_targets=require_targets, target_count=target_count,
+            num_data_tot=num_data_tot, target_type=target_type,
+        )
         if prepared is not None:
             completed = len(prepared)
             report("complete", source="prepared")
@@ -361,8 +363,10 @@ def read_metadata(csv_path, task, *, require_targets=True, target_count=None, nu
             rows = reader if num_data_tot is None else islice(reader, num_data_tot)
             targets = None
             if target_type is not None:
-                sample_ids = {row["sample_id"].strip() for row in rows if row["sample_id"]}
-                targets = _read_annotated_targets(path.parent / "annotations.jsonl", sample_ids, target_type)
+                annotated_ids = {row["sample_id"].strip() for row in rows if row["sample_id"]}
+                if selected is not None:
+                    annotated_ids.intersection_update(selected)
+                targets = _read_annotated_targets(path.parent / "annotations.jsonl", annotated_ids, target_type)
                 stream.seek(0)
                 reader = csv.DictReader(stream)
                 rows = reader if num_data_tot is None else islice(reader, num_data_tot)
@@ -370,6 +374,8 @@ def read_metadata(csv_path, task, *, require_targets=True, target_count=None, nu
                 try:
                     if None in row:
                         raise ValueError("CSV 行的字段数量超过表头")
+                    if selected is not None and (row["sample_id"] or "").strip() not in selected:
+                        continue
                     if targets is not None:
                         _select_annotated_targets(row, path, target_type, targets, path_cache)
                     sample = parse_dataset_row(
@@ -384,6 +390,8 @@ def read_metadata(csv_path, task, *, require_targets=True, target_count=None, nu
                     raise type(error)(f"{path} 第 {line} 行：{error}") from error
                 completed += 1
                 report("progress")
+        if selected is not None and selected - known:
+            raise ValueError(f"测试集缺少指定 sample_id：{sorted(selected - known)[:5]}")
         if not result:
             raise ValueError(f"CSV 中没有可用样本：{path}")
         report("complete", source="csv")

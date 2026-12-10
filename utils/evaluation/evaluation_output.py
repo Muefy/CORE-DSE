@@ -27,6 +27,7 @@ TRANSCRIPT_FIELDS = (
 )
 _TRANSCRIPT_ONLY_FIELDS = TRANSCRIPT_FIELDS[3:]
 SUMMARY_FIELDS = ("dataset", "output_name", "target_count", "num_speakers", "metric", "mean", "total_mixtures", "successful_mixtures", "failed_mixtures", "not_applicable_mixtures", "valid_targets", "failed_targets", "not_applicable_targets")
+CHINESE_SUMMARY_FIELDS = (*SUMMARY_FIELDS, "total_edits", "reference_chars")
 METRIC_ORDER = (
     "PESQ", "ESTOI", "SDR", "SDRi", "SI-SDR", "SI-SDRi", "SpkSim", "WER", "CER", "SAR", "SIR",
     "DNSMOS_OVRL", "DNSMOS_SIG", "DNSMOS_BAK", "DNSMOS_P808_MOS", "UTMOS",
@@ -206,11 +207,12 @@ def _text_error_counts(row, reference_field):
 
 
 def _summarize_group(dataset_name, samples, rows, target_count="all", num_speakers="all"):
-    """汇总全部目标均有效的混合，WER 和 CER 按参考长度加权。"""
+    """中文 CER 纳入每个成功目标，其余指标沿用完整混合汇总。"""
     by_metric = defaultdict(lambda: defaultdict(list))
     counts = {sample["sample_id"]: get_target_count(sample) for sample in samples}
     if len(counts) != len(samples):
         raise ValueError("指标汇总样本包含重复 sample_id")
+    chinese = {sample["sample_id"] for sample in samples if sample.get("language") == "zh"}
     for row in rows:
         if row["sample_id"] not in counts:
             raise ValueError(f"指标引用未知 sample_id：{row['sample_id']}")
@@ -222,6 +224,7 @@ def _summarize_group(dataset_name, samples, rows, target_count="all", num_speake
         text = text_metric_identity(metric)
         reference_field = None if text is None else _REFERENCE_COUNTS[text[0]]
         scale = 1.0 if text is None else text[2]
+        chinese_cer = reference_field == "reference_chars" and bool(chinese)
         target_counts = {"ok": 0, "failed": 0, "not_applicable": 0}
         for sample_id, count in counts.items():
             entries = mixtures.get(sample_id, [])
@@ -231,27 +234,29 @@ def _summarize_group(dataset_name, samples, rows, target_count="all", num_speake
                 if row["status"] not in target_counts:
                     raise ValueError(f"未知指标状态：{row['status']}")
                 target_counts[row["status"]] += 1
+            valid_entries = [row for row in entries if row["status"] == "ok"]
+            if not all(math.isfinite(float(row["value"])) for row in valid_entries):
+                raise ValueError("ok 指标必须为有限数值")
             if any(row["status"] == "failed" for row in entries):
                 failed += 1
-            elif any(row["status"] != "ok" for row in entries):
+            elif len(valid_entries) != count:
                 inapplicable += 1
             else:
-                numbers = [float(row["value"]) for row in entries]
-                if not all(math.isfinite(number) for number in numbers):
-                    raise ValueError("ok 指标必须为有限数值")
                 successful += 1
-                if reference_field is not None:
-                    for row in entries:
-                        errors, reference_length = _text_error_counts(row, reference_field)
-                        numerator += errors
-                        denominator += reference_length
-                else:
-                    numerator += sum(numbers) / count
-                    denominator += 1
+            complete = len(valid_entries) == count
+            if reference_field is not None and (complete or chinese_cer and sample_id in chinese):
+                for row in valid_entries:
+                    errors, reference_length = _text_error_counts(row, reference_field)
+                    numerator += errors
+                    denominator += reference_length
+            elif reference_field is None and complete:
+                numerator += sum(float(row["value"]) for row in entries) / count
+                denominator += 1
         summary.append({"dataset": dataset_name, "target_count": target_count, "num_speakers": num_speakers, "metric": metric, "mean": scale * numerator / denominator if denominator else None,
                         "total_mixtures": len(samples), "successful_mixtures": successful, "failed_mixtures": failed,
                         "not_applicable_mixtures": inapplicable, "valid_targets": target_counts["ok"],
-                        "failed_targets": target_counts["failed"], "not_applicable_targets": target_counts["not_applicable"]})
+                        "failed_targets": target_counts["failed"], "not_applicable_targets": target_counts["not_applicable"],
+                        **({"total_edits": numerator, "reference_chars": denominator} if chinese_cer else {})})
     return summary
 
 
@@ -352,7 +357,8 @@ def write_summary(run_dir, rows, *, headings=None):
     """保存原精度 CSV、四位完整摘要和两位模型总体指标。"""
     directory = Path(run_dir)
     rows = _ordered_summary_rows(rows)
-    write_csv(directory / "summary.csv", rows, SUMMARY_FIELDS)
+    fields = CHINESE_SUMMARY_FIELDS if any("reference_chars" in row for row in rows) else SUMMARY_FIELDS
+    write_csv(directory / "summary.csv", rows, fields)
     lines, overall = [], []
     for row in rows:
         value = _format_metric_value(row["mean"], 4)
@@ -390,7 +396,8 @@ def write_mixture_reports(directory, dataset_name, samples, paired, scene, speak
     write_csv(shared / "scene_metrics.csv", scene, METRIC_FIELDS)
     write_csv(shared / "speaker_metrics.csv", speaker, METRIC_FIELDS)
     write_transcripts(shared / "transcripts.csv", transcripts)
-    fields = (*SUMMARY_FIELDS, "scope", "speaker_scope")
+    base_fields = CHINESE_SUMMARY_FIELDS if any(sample.get("language") == "zh" for sample in samples) else SUMMARY_FIELDS
+    fields = (*base_fields, "scope", "speaker_scope")
     sections, shared_rows = [], []
 
     def summary(entries, source, output, scope, speaker_scope):

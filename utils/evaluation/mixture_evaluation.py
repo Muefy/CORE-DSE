@@ -29,7 +29,7 @@ _METRICS = {
 _CODE_ROOT = Path(__file__).resolve().parents[2]
 
 
-def select_mixture_gpus(min_free_vram_gib=DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB):
+def select_mixture_gpus(min_free_vram_gib=DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB, *, device_tokens=None):
     """按剩余显存选最多四张当前可见的 CUDA 卡。"""
     if (isinstance(min_free_vram_gib, bool) or not isinstance(min_free_vram_gib, (int, float))
             or not math.isfinite(min_free_vram_gib) or min_free_vram_gib <= 0):
@@ -62,20 +62,55 @@ def select_mixture_gpus(min_free_vram_gib=DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB
                 break
             allowed.add(matches[0])
         devices = [device for device in devices if device[1] in allowed]
+    if device_tokens is not None:
+        devices = [device for device in devices if any(
+            token == str(device[0]) or (token.startswith("GPU-") and device[1].startswith(token))
+            for token in device_tokens
+        )]
     ready = sorted((device for device in devices if device[2] >= 1024 * min_free_vram_gib),
                    key=lambda device: (-device[2], device[0]))[:4]
     return [{"index": index, "uuid": uuid, "free_mib": free} for index, uuid, free in ready], ""
 
 
-def _prepare_samples(dataset):
+def _referenced_sample_ids(csv_path, kind):
+    """筛出清单中明确登记该类参考的混合，保留未登记的跳过记录。"""
+    from utils.data.data_contract import parse_json_list
+    from utils.data.dataloader_annotations import _read_jsonl
+
+    annotations = _read_jsonl(csv_path.parent / "annotations.jsonl", "sample_id")
+    selected, skipped, seen = set(), [], set()
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            sample_id = (row.get("sample_id") or "").strip()
+            if not sample_id or sample_id in seen:
+                raise ValueError(f"测试清单包含空或重复的 sample_id：{sample_id!r}")
+            seen.add(sample_id)
+            by_type = annotations.get(sample_id, {}).get("target_paths_by_type", {})
+            if not isinstance(by_type, dict):
+                raise ValueError(f"{sample_id} 的 target_paths_by_type 必须为对象")
+            values = by_type.get(kind)
+            if values is not None and parse_json_list(values, f"{sample_id}.{kind}"):
+                selected.add(sample_id)
+            else:
+                skipped.append(sample_id)
+    return selected, skipped
+
+
+def _prepare_samples(dataset, metrics, reference_type=None, skip_unreferenced=False):
     """从新格式测试标注取得全部可用参考，核对场景及说话人槽位。"""
     from utils.data.data_contract import read_metadata, read_reference_types
     from utils.evaluation.evaluation_engine import prepare_speaker_references
     from utils.inference.inference_data import build_samples
 
     csv_path = Path(dataset["csv_path"])
-    kinds = read_reference_types(csv_path)
-    samples = build_samples(dataset, "doa_separation", target_type=kinds[0])
+    kinds = (reference_type,) if reference_type else read_reference_types(csv_path)
+    selected, skipped = (None, [])
+    if skip_unreferenced:
+        selected, skipped = _referenced_sample_ids(csv_path, reference_type)
+        if not selected:
+            return kinds, [], skipped
+    samples = build_samples(dataset, "doa_separation", for_evaluation=True,
+                            sample_ids=selected, target_type=kinds[0])
     if not samples:
         raise ValueError("测试 CSV 须包含非空样本")
     for sample in samples:
@@ -88,8 +123,8 @@ def _prepare_samples(dataset):
             if sample["sample_id"] != other["sample_id"] or sample["target_indices"] != other["target_indices"]:
                 raise ValueError(f"{kind} 的参考样本或说话人槽位与默认参考不一致")
             sample["target_paths_by_type"][kind] = [str(path) for path in other["target_paths"]]
-    prepare_speaker_references(dataset, samples, _METRICS)
-    return kinds, samples
+    prepare_speaker_references(dataset, samples, metrics)
+    return kinds, samples, skipped
 
 
 def _write_reports(stage, dataset, kinds, samples, records):
@@ -120,7 +155,28 @@ def evaluate_test_mixture(dataset_root, *, sample_rate, num_channels, resource_r
                           asr=None, metric_batch_size=8, metric_cpu_workers=32, metric_prefetch_batches=2):
     """用当前可见 GPU 评估测试混合，GPU 不足时保留可单独重试的等待状态。"""
     dataset_root = Path(dataset_root).expanduser().resolve()
-    test_root = dataset_root / "test"
+    return evaluate_mixture_split(
+        dataset_root / "test", dataset_name=dataset_root.name, sample_rate=sample_rate,
+        num_channels=num_channels, resource_root=resource_root, min_free_vram_gib=min_free_vram_gib,
+        asr=asr, metric_batch_size=metric_batch_size, metric_cpu_workers=metric_cpu_workers,
+        metric_prefetch_batches=metric_prefetch_batches,
+    )
+
+
+def evaluate_mixture_split(test_root, *, dataset_name, sample_rate, num_channels, resource_root,
+                           min_free_vram_gib=DEFAULT_MIXTURE_EVAL_MIN_FREE_VRAM_GIB,
+                           asr=None, metric_batch_size=8, metric_cpu_workers=32, metric_prefetch_batches=2,
+                           reference_type=None, skip_unreferenced=False, language="en", device_tokens=None):
+    """从测试划分直接评估混音，可限定参考类型并启用普通话识别。"""
+    from utils.data.data_contract import REFERENCE_TYPES
+
+    test_root = Path(test_root).expanduser().resolve()
+    if reference_type is not None and reference_type not in REFERENCE_TYPES:
+        raise ValueError(f"未知参考类型：{reference_type!r}")
+    if skip_unreferenced and reference_type is None:
+        raise ValueError("跳过缺参考样本时须显式指定参考类型")
+    if language not in {"en", "zh"}:
+        raise ValueError(f"未知识别语言：{language!r}")
     csv_path = test_root / "test.csv"
     if not csv_path.is_file() or not (test_root / "annotations.jsonl").is_file():
         raise FileNotFoundError(f"测试集尚未发布 CSV 或标注：{test_root}")
@@ -128,29 +184,38 @@ def evaluate_test_mixture(dataset_root, *, sample_rate, num_channels, resource_r
     evaluation.mkdir(exist_ok=True)
     lock_root = Path(tempfile.gettempdir()) / "core_dse_metric_locks"
     lock_root.mkdir(exist_ok=True)
-    lock_name = hashlib.sha256(str(dataset_root).encode("utf-8")).hexdigest() + ".lock"
+    lock_identity = test_root.parent if reference_type is None and test_root.name == "test" else test_root
+    lock_name = hashlib.sha256(str(lock_identity).encode("utf-8")).hexdigest() + ".lock"
     # 临时区锁文件固定保留，避免删除锁 inode 时产生并发竞争。
     with FileLock(str(lock_root / lock_name), timeout=0):
-        return _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels,
-                                      resource_root, min_free_vram_gib, asr, metric_batch_size, metric_cpu_workers, metric_prefetch_batches)
+        return _evaluate_test_mixture(
+            dataset_name, evaluation, sample_rate, num_channels, resource_root, min_free_vram_gib,
+            asr, metric_batch_size, metric_cpu_workers, metric_prefetch_batches,
+            reference_type, skip_unreferenced, language, device_tokens,
+        )
 
 
-def _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels, resource_root,
-                           min_free_vram_gib, asr=None, metric_batch_size=8, metric_cpu_workers=32, metric_prefetch_batches=2):
+def _evaluate_test_mixture(dataset_name, evaluation, sample_rate, num_channels, resource_root,
+                           min_free_vram_gib, asr, metric_batch_size, metric_cpu_workers, metric_prefetch_batches,
+                           reference_type, skip_unreferenced, language, device_tokens):
     """执行一个独占评估任务，写出独立的进度、结果和错误状态。"""
     test_root, state_path = evaluation.parent, evaluation / "run.json"
     csv_path = test_root / "test.csv"
     manifests = (csv_path, test_root / "annotations.jsonl", test_root / "enrollment.jsonl")
-    dataset = {"name": dataset_root.name, "csv_path": str(csv_path), "target_channel": 0,
+    dataset = {"name": dataset_name, "csv_path": str(csv_path), "target_channel": 0, "language": language,
                "sample_rate": int(sample_rate), "num_channels": int(num_channels), "dimension": 3,
                "target_count": None}
     now = datetime.now(timezone.utc).isoformat()
     identity = {path.name: file_sha256(path) for path in manifests if path.is_file()}
     resources = str(Path(resource_root).expanduser().resolve())
-    inputs = {"manifests": identity, "resource_root": resources, "metrics": _METRICS,
+    metrics = {**_METRICS, "text": {"wer": language == "en", "cer": language == "zh"}}
+    inputs = {"manifests": identity, "resource_root": resources, "metrics": metrics,
               "sample_rate": dataset["sample_rate"], "num_channels": dataset["num_channels"],
               "asr": normalize_asr_config(asr), "metric_batch_size": metric_batch_size,
-              "asr_resources": asr_resource_identity(asr), "evaluator_version": 2}
+              "asr_resources": asr_resource_identity(asr, language=language), "evaluator_version": 2}
+    if reference_type is not None or skip_unreferenced or language != "en":
+        inputs.update(language=language, reference_type=reference_type, skip_unreferenced=skip_unreferenced,
+                      evaluator_version=3)
     if type(metric_batch_size) is not int or metric_batch_size < 1:
         raise ValueError("metric_batch_size 必须为正整数")
     if state_path.is_file():
@@ -172,17 +237,22 @@ def _evaluate_test_mixture(dataset_root, evaluation, sample_rate, num_channels, 
             stream.write(f"{datetime.now(timezone.utc).isoformat()} {message}\n")
 
     try:
-        devices, explanation = select_mixture_gpus(min_free_vram_gib)
+        kinds, samples, skipped = _prepare_samples(dataset, metrics, reference_type, skip_unreferenced)
+        state.update(reference_types=list(kinds), samples=len(samples), completed_samples=0,
+                     targets=sum(sample["target_count"] for sample in samples),
+                     skipped_no_reference=skipped)
+        if not samples:
+            state.update(status="completed", finished_utc=datetime.now(timezone.utc).isoformat())
+            log("混合清单没有可用于本次评估的参考")
+            return state
+        devices, explanation = select_mixture_gpus(min_free_vram_gib, device_tokens=device_tokens)
         if not devices:
             state["reason"] = explanation or f"可见 GPU 均未达到 {min_free_vram_gib:g} GiB 剩余显存"
             log(f"等待单独补跑。{state['reason']}")
             return state
         state.update(status="running", devices=devices)
-        log("正在准备测试清单，GPU " + ", ".join(str(device["index"]) for device in devices))
-        kinds, samples = _prepare_samples(dataset)
-        state.update(reference_types=list(kinds), samples=len(samples), completed_samples=0)
-        write_json(state_path, state)
-        config = {"resources": {"root": resources}, "metrics": _METRICS, "asr": inputs["asr"],
+        log("开始评估测试混合，GPU " + ", ".join(str(device["index"]) for device in devices))
+        config = {"resources": {"root": resources}, "metrics": metrics, "asr": inputs["asr"],
                   "runtime": {"metric_device": "cuda", "metric_dns_device": "cpu", "metric_workers": len(devices),
                               "metric_batch_size": metric_batch_size, "metric_cpu_workers": metric_cpu_workers,
                               "metric_prefetch_batches": metric_prefetch_batches}}

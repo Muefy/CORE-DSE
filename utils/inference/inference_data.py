@@ -59,13 +59,8 @@ def build_samples(dataset, task, for_evaluation=False, sample_ids=None, *, targe
     """解析统一元数据并读取混合音频，评估可指定已有标注中的目标类型。"""
     samples = read_metadata(
         dataset["csv_path"], task, require_targets=False, target_count=dataset.get("target_count"),
-        target_type=target_type,
+        target_type=target_type, sample_ids=sample_ids,
     )
-    if sample_ids is not None:
-        selected = set(sample_ids)
-        if selected - {sample["sample_id"] for sample in samples}:
-            raise ValueError("测试集缺少指定 sample_id")
-        samples = [sample for sample in samples if sample["sample_id"] in selected]
     output_names = set()
     for sample in samples:
         sample_id = sample["sample_id"]
