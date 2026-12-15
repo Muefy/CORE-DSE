@@ -1,5 +1,5 @@
 exp_info: |  # 可自由填写的多行实验描述
-  数据集：Hard_3D_ArrayA；模型：SpatialNet_CORE_layerwise_ablation。关闭 IPD 分支。
+  Hard_3D_ArrayA 上的 SpatialNet_CORE_layerwise_ablation_v2 第一轮消融（add）。启用频谱和 IPD 双分支，LGM 投影分组数为 2，在 FE 第 4～6 层前直接叠加 CE 特征。
 
 network: SpatialNet_CORE_layerwise_ablation  # 自定义模型或实验名称，用于输出目录及记录
 
@@ -15,7 +15,7 @@ network_config:
   use_spectral_branch: true  # 启用频谱分支
   spectral_num_blocks: 1  # 频谱分支的条件融合块数
   spectral_ce_hidden_dim: 64  # 频谱分支隐藏通道数
-  use_ipd_branch: false  # 是否启用麦克风间相位差分支
+  use_ipd_branch: true  # 是否启用麦克风间相位差分支
   ipd_num_blocks: 1  # IPD 分支的条件融合块数
   ipd_ce_hidden_dim: 64  # IPD 分支隐藏通道数
 
@@ -25,6 +25,8 @@ network_config:
   condition_fusion_type: tf_gca  # 粗提取器和主干的方向融合类型，可选 tf_gca 或 film
   tf_gca_mode: standard_folded  # TF-GCA 的投影计算方式
   num_heads: 4  # 条件融合注意力头数
+  doa_injection_depth: 6  # 全部 6 层 FE 都注入目标方向
+  layer_condition_fusion_mode: zero_condition  # 超出注入深度的层保留融合块并输入零条件
 
   # 局部门控模块（LGM）
   use_lgm: true  # 在方向融合后启用 LGM
@@ -50,6 +52,11 @@ network_config:
   spatialnet_full_share: 0  # 编号大于该值的层共享前层全频线性参数，层编号从 0 开始
   spatialnet_padding: zeros  # 主干频率卷积的边界填充模式
   spatialnet_dropout: [0, 0, 0]  # 主干自注意力、时间前馈和全频模块的丢弃概率
+
+  # FE 复用 CE 特征
+  fe_ce_fusion_mode: add  # 直接叠加投影后的 CE 特征
+  fe_ce_fusion_layers: [4, 5, 6]  # 在这些 FE 层之前复用，层号从 1 开始
+  fe_ce_head_dim: 8  # 每个复用头的投影维度
 
 data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA
 # data_root: /data/ssd1/yifei.yang/from_g12_ssd1/Datasets/SimMC/Hard_3D_ArrayA
