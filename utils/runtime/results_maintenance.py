@@ -22,8 +22,8 @@ EXPERIMENT_RENAMES = {
     "Easy_2D_ArrayA/JNF_CORE_v1_2026-11-16-05h04m14s": "Easy_2D_ArrayA/JNF_CORE_2026-11-16-05h04m14s",
     "Easy_2D_ArrayA/JNF_CORE_v1_probe_2026-11-14-15h04m04s": "Easy_2D_ArrayA/JNF_CORE_probe_2026-11-14-15h04m04s",
     "Easy_2D_ArrayA/JNF_CORE_v1_probe_2026-11-14-15h04m33s": "Easy_2D_ArrayA/JNF_CORE_probe_2026-11-14-15h04m33s",
-    "Hard_3D_ArrayA/SpatialNet_CORE_v4_2026-11-16-04h32m15s": "Hard_3D_ArrayA/SpatialNet_CORE_layerwise_2026-11-16-04h32m15s",
-    "Hard_3D_ArrayA/SpatialNet_CORE_v4_2026-11-17-22h48m11s": "Hard_3D_ArrayA/SpatialNet_CORE_layerwise_2026-11-17-22h48m11s",
+    "Hard_3D_ArrayA/SpatialNet_CORE_v4_2026-11-16-04h32m15s": "Hard_3D_ArrayA/SpatialNet_CORE_Lw_2026-11-16-04h32m15s",
+    "Hard_3D_ArrayA/SpatialNet_CORE_v4_2026-11-17-22h48m11s": "Hard_3D_ArrayA/SpatialNet_CORE_Lw_2026-11-17-22h48m11s",
 }
 _RECORD_SUFFIXES = {".json", ".yaml", ".yml", ".csv"}
 _PRUNED_DIRECTORIES = {"audio", "codes", "source", "checkpoints", "LibriSpeech", "DSE_Postfilters",
@@ -46,6 +46,14 @@ def resolve_result_path(path):
         return path
     position = path.parts.index("EXP_Results")
     root = Path(*path.parts[:position + 1]) / "SimMC"
+    # 旧逐层实验目录改名后，仍支持读取迁移前的推理路径。
+    array_root = root / "Hard_3D_ArrayA"
+    if path.is_relative_to(array_root) and path != array_root:
+        experiment, *suffix = path.relative_to(array_root).parts
+        if experiment.startswith("SpatialNet_CORE_layerwise_"):
+            renamed = array_root / experiment.replace("SpatialNet_CORE_layerwise_", "SpatialNet_CORE_Lw_", 1)
+            if renamed.is_dir():
+                return renamed.joinpath(*suffix)
     for old, new in EXPERIMENT_RENAMES.items():
         previous, current = root / old, root / new
         if (path == previous or path.is_relative_to(previous)) and current.is_dir():

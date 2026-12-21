@@ -143,7 +143,7 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 ### 定向模型与旧版本参数
 
-`models/dse/` 中每个模型文件都包含完整的端到端实现。普通 2D 和逐 DOA 分离使用 `JNF_CORE.py`，普通 3D 使用 `SpatialNet_CORE_layerwise.py`。选择消融时，在入口显式导入目标模型的 `CORE`（SCFusion 使用 `SCFusionJNF`），再填写该类的 `network_config`。原 `network` 字段仍用于实验命名。
+`models/dse/` 中每个模型文件都包含完整的端到端实现。普通 2D 和逐 DOA 分离使用 `JNF_CORE.py`，当前 3D 训练入口使用 `SpatialNet_CORE_Lw_ablation_v3.py`，标准逐层融合版为 `SpatialNet_CORE_Lw.py`。选择消融时，在入口显式导入目标模型的 `CORE`（SCFusion 使用 `SCFusionJNF`），再填写该类的 `network_config`。原 `network` 字段仍用于实验命名。
 
 | 原模型 | 新脚本及等效配置 |
 | --- | --- |
@@ -152,8 +152,9 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 | JNF v4 / v5 | v4 使用 `JNF_CORE_ablation_physics.py`，保留 `beam` 和 `phase_distance`。v5 使用 `JNF_CORE_ablation.py`，默认组合为 `spectral_input_type: ref_mag` 与 `tf_gca_mode: swapped_explicit`，可选 `ref_ri`。 |
 | JNF v1/v5 Probe | `JNF_CORE_probe.py`，v1 使用默认的 `multi_ri` 和 `standard_folded`，v5 使用上表的参考麦频谱和 TF-GCA 配置。 |
 | SpatialNet 原版 / v1 / v2 | `SpatialNet_CORE.py` 为仅 CE 注入 DOA 的标准版；v1/v2 使用 `SpatialNet_CORE_ablation.py`。v1 路径使用 TF-GCA 与 LGM；v2 的 FiLM 和 LGM 开关按原配置填写。 |
-| SpatialNet v3 / v4 / v5 | `SpatialNet_CORE_layerwise_ablation.py` 默认完整注入。v3 复现设置为 `spherical_order: 5`、`projection_groups: 1`、`tf_gca_mode: swapped_explicit`。v4 标准是 6 层、CE 64/64、主干宽度 128、前馈 256、全频压缩 4、投影分组 2；本地旧 v4 默认五阶球谐，当前标准默认七阶。v5 large 使用 `spectral_ce_hidden_dim: 96`、`ipd_ce_hidden_dim: 96`、`spatialnet_num_layers: 10`、`spatialnet_dim_hidden: 192`、`spatialnet_dim_ffn: 384`、`spatialnet_dim_squeeze: 16`，球谐阶数按原配置。 |
-| SpatialNet v3 Probe | `SpatialNet_CORE_layerwise_probe.py`，复现旧配置时设 `spherical_order: 5`、`projection_groups: 1`、`tf_gca_mode: standard_folded`。新默认与标准逐层融合版一致。 |
+| SpatialNet v3 / v4 / v5 | `SpatialNet_CORE_Lw_ablation.py` 默认完整注入。v3 复现设置为 `spherical_order: 5`、`projection_groups: 1`、`tf_gca_mode: swapped_explicit`。v4 标准是 6 层、CE 64/64、主干宽度 128、前馈 256、全频压缩 4、投影分组 2；本地旧 v4 默认五阶球谐，当前标准默认七阶。v5 large 使用 `spectral_ce_hidden_dim: 96`、`ipd_ce_hidden_dim: 96`、`spatialnet_num_layers: 10`、`spatialnet_dim_hidden: 192`、`spatialnet_dim_ffn: 384`、`spatialnet_dim_squeeze: 16`，球谐阶数按原配置。 |
+| SpatialNet Lw 消融 v3 | `SpatialNet_CORE_Lw_ablation_v3.py` 保留 CE 双分支的 LGM 和 FE 逐层 TF-GCA，移除 FE 中的 LGM。`use_lgm` 仅控制 CE。 |
+| SpatialNet v3 Probe | `SpatialNet_CORE_Lw_probe.py`，复现旧配置时设 `spherical_order: 5`、`projection_groups: 1`、`tf_gca_mode: standard_folded`。新默认与标准逐层融合版一致。 |
 | EaBNet v1 | `EaBNet_CORE_ablation.py`，v1 默认使用 `swapped_explicit`。匹配原标准版时使用 `standard_folded`、双分支、CE 宽度 32、无 FE 投影。 |
 | TFGridNet v1 / SCFusion v1 | 分别用 `TFGridNet_CORE_ablation.py`、`SCFusion_JNF_ablation.py`。TFGridNet v1 默认 `swapped_explicit`。SCFusion v1 的原默认值可用 `spatial_feature_mode: none`、`use_band_split: false` 恢复，当前标准使用 `spin` 和 `true`。 |
 
@@ -163,7 +164,7 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 旧实验从 `codes/` 的冻结脚本继续运行。将旧模型用于新实验时，按上表设置等效模型，在新训练配置中填写 `runtime.init_checkpoint` 严格加载权重。相同权重与输入的对照不依赖不同版本的参数初始化顺序。
 
-[SpatialNet_CORE_optimized.py](models/dse/SpatialNet_CORE_optimized.py) 与 [SpatialNet_CORE_layerwise_optimized.py](models/dse/SpatialNet_CORE_layerwise_optimized.py) 分别对应仅在 CE 注入方向条件和逐层注入的标准版。`CORE` 构造参数和权重键与各自原版一致，支持严格加载原权重，参数量和理论乘加次数（MACs）相同。CUDA 模型进入 `eval()` 并关闭梯度后默认联合编译 TF-GCA 与 LGM。通过 `set_inference_optimization()` 可选 `off`（原路径）、`layout`（优化布局，直接执行）和 `compile`（优化布局并联合编译）。训练、CPU 或开启梯度时沿用原路径。切换模式、加载权重或迁移设备与精度会释放模型的编译调用缓存。新输入形状可能触发重新编译，首调用耗时单列，编译失败会报告异常。
+[SpatialNet_CORE_optimized.py](models/dse/SpatialNet_CORE_optimized.py) 与 [SpatialNet_CORE_Lw_optimized.py](models/dse/SpatialNet_CORE_Lw_optimized.py) 分别对应仅在 CE 注入方向条件和逐层注入的标准版。`CORE` 构造参数和权重键与各自原版一致，支持严格加载原权重，参数量和理论乘加次数（MACs）相同。CUDA 模型进入 `eval()` 并关闭梯度后默认联合编译 TF-GCA 与 LGM。通过 `set_inference_optimization()` 可选 `off`（原路径）、`layout`（优化布局，直接执行）和 `compile`（优化布局并联合编译）。训练、CPU 或开启梯度时沿用原路径。切换模式、加载权重或迁移设备与精度会释放模型的编译调用缓存。新输入形状可能触发重新编译，首调用耗时单列，编译失败会报告异常。
 
 逐层版的 `layout/compile` 路径支持 `condition_fusion_type: tf_gca` 与 `tf_gca_mode: standard_folded` 的组合；其他融合配置使用 `off`。测速记录的峰值显存是该进程的已分配显存，包含同时驻留的三个对照实例及其缓存。
 

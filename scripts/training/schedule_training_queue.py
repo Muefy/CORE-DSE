@@ -24,7 +24,7 @@ args = {
             "entry": "scripts/training/train_3D_probe.py",  # 同一入口可复用完整配置执行其他K深度。
             "config_path": "configs/training/cfg_train_3D_probe.yaml",  # SpatialNet两阶段完整配置。
             "overrides": {
-                "network": "SpatialNet_CORE_layerwise_probe_K6",  # 自定义实验名前缀，不参与模型选择。
+                "network": "SpatialNet_CORE_Lw_probe_K6",  # 自定义实验名前缀，不参与模型选择。
                 "network_config": {
                     "doa_injection_depth": 6,  # K<6 时可通过 probe.train_on_partial_doa 开启第二阶段。
                     "layer_condition_fusion_mode": "zero_condition",  # 其他K可选择条件置零或remove。

@@ -43,7 +43,7 @@ args = {
 }
 MODEL_MODULES = {
     "standard": "SpatialNet_CORE",
-    "layerwise": "SpatialNet_CORE_layerwise",
+    "layerwise": "SpatialNet_CORE_Lw",
 }
 MODES = ("original", "layout", "compile")
 
