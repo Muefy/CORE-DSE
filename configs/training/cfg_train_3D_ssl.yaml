@@ -24,10 +24,10 @@ loss:
   presence_mse: 0.4
 
 trainer:
-  epochs: 200
-  samples_per_epoch: 11250
-  global_batch_size: 9
-  micro_batch_size: 3
+  epochs: 250
+  samples_per_epoch: 10000
+  global_batch_size: 8
+  micro_batch_size: 2
   validation_batch_size: 3
   clip_grad_norm: 3.0
   precision: bf16
@@ -45,7 +45,7 @@ scheduler:
 
 runtime:
   device: cuda
-  gpu_ids: [0, 1, 2]  # 启动前按空闲卡覆盖，保持全局批量不变。
+  gpu_ids: [0, 1, 2, 3]  # 启动前按空闲卡覆盖，保持全局批量不变。
   cpu_threads: 4
   num_workers: 2
   seed: 0
