@@ -1752,7 +1752,7 @@ class CORE(nn.Module):
         sample_rate: int = 16000,
         n_channels: int = 6,
         *,
-        use_input_normalization: bool = True,
+        use_input_normalization: bool = False,
 
 
         # 粗提取器（CE）分支
@@ -1765,7 +1765,7 @@ class CORE(nn.Module):
 
         # 方向编码与条件融合
         encoding_type: str = "spherical_harmonic",
-        spherical_order: int = 5,
+        spherical_order: int = 7,
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
         condition_fusion_type: str = "tf_gca",

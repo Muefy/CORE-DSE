@@ -1,4 +1,4 @@
-"""显式组装底座与冻结 Probe 两阶段训练，支持同实验完整 epoch 恢复。"""
+"""训练 JNF CORE v1 底座，再冻结底座训练 CE 的 CRM 探针，支持按完整 epoch 恢复。"""
 
 import sys
 from pathlib import Path
@@ -19,7 +19,7 @@ from utils.training.probe_training_config import load_probe_training_config
 from utils.training.probe_workflow import run_probe_stages
 from utils.training.training_launcher import launch_training
 
-from models.dse.JNF_CORE_probe import CORE as Model
+from models.dse.JNF_CORE_probe_v1 import CORE as Model
 from models.dse.FeatureProbe import CRMProbe as Probe
 
 args = {

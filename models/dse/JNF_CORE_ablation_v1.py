@@ -41,10 +41,7 @@ def _validate_ffn_multiplier(ffn_multiplier: float) -> float:
         or not math.isfinite(float(ffn_multiplier))
         or ffn_multiplier <= 0
     ):
-        raise ValueError(
-            "ffn_multiplier 必须为有限正数，"
-            f"当前为 {ffn_multiplier}"
-        )
+        raise ValueError("ffn_multiplier 必须为有限正数，" f"当前为 {ffn_multiplier}")
     return float(ffn_multiplier)
 
 
@@ -194,7 +191,9 @@ class TFGCA(nn.Module):
         dropout: 加回主特征前的丢弃概率。
     """
 
-    def __init__(self, hidden_dim: int, condition_dim: int, num_heads: int, dropout: float):
+    def __init__(
+        self, hidden_dim: int, condition_dim: int, num_heads: int, dropout: float
+    ):
         """初始化与原标准 TF-GCA 相同的归一化及 Q/K/V 投影。"""
         super().__init__()
         if hidden_dim % num_heads:
@@ -301,7 +300,9 @@ class TFGCA(nn.Module):
             n_times,
         )
 
-    def forward(self, main_feature: torch.Tensor, condition_feature: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, main_feature: torch.Tensor, condition_feature: torch.Tensor
+    ) -> torch.Tensor:
         """把方向相关的更新加回当前声学特征。"""
         update = self._forward_standard_folded(
             _channel_layer_norm(main_feature, self.feature_norm),
@@ -355,8 +356,7 @@ class LGM(nn.Module):
         ffn_multiplier = _validate_ffn_multiplier(ffn_multiplier)
         if conv_mode not in LGM_CONV_MODES:
             raise ValueError(
-                f"conv_mode 必须是 {LGM_CONV_MODES} 之一，"
-                f"当前为 {conv_mode!r}"
+                f"conv_mode 必须是 {LGM_CONV_MODES} 之一，" f"当前为 {conv_mode!r}"
             )
         if not 0.0 <= dropout <= 1.0:
             raise ValueError(f"dropout 必须位于 [0, 1]，当前为 {dropout}")
@@ -375,9 +375,7 @@ class LGM(nn.Module):
 
         self.hidden_dim = hidden_dim
         self.ffn_multiplier = ffn_multiplier
-        self.ffn_hidden_dim = max(
-            1, int(round(hidden_dim * self.ffn_multiplier))
-        )
+        self.ffn_hidden_dim = max(1, int(round(hidden_dim * self.ffn_multiplier)))
         self.temporal_kernel_size = temporal_kernel_size
         self.frequency_kernel_size = frequency_kernel_size
         self.conv_mode = conv_mode
@@ -729,7 +727,13 @@ class BranchFusion(nn.Module):
         """按所选融合方式初始化必要的参数。"""
         super().__init__()
         if fusion_type not in (
-            "concat", "add", "multiply", "film", "gated", "tf_gca", "cross_attention",
+            "concat",
+            "add",
+            "multiply",
+            "film",
+            "gated",
+            "tf_gca",
+            "cross_attention",
         ):
             raise ValueError(f"不支持的分支融合方式：{fusion_type!r}")
         self.hidden_dim = _positive_int(hidden_dim, "hidden_dim")
@@ -740,10 +744,16 @@ class BranchFusion(nn.Module):
         if not isinstance(cross_attention_spatial_residual, bool):
             raise TypeError("cross_attention_spatial_residual 必须是布尔值")
         self.cross_attention_mode = cross_attention_mode
-        self.cross_attention_dim = _positive_int(cross_attention_dim, "cross_attention_dim")
-        self.cross_attention_num_heads = _positive_int(cross_attention_num_heads, "cross_attention_num_heads")
+        self.cross_attention_dim = _positive_int(
+            cross_attention_dim, "cross_attention_dim"
+        )
+        self.cross_attention_num_heads = _positive_int(
+            cross_attention_num_heads, "cross_attention_num_heads"
+        )
         if cross_attention_dim % cross_attention_num_heads:
-            raise ValueError("cross_attention_dim 必须能被 cross_attention_num_heads 整除")
+            raise ValueError(
+                "cross_attention_dim 必须能被 cross_attention_num_heads 整除"
+            )
         self.cross_attention_spatial_residual = cross_attention_spatial_residual
         self.output_dim = 2 * hidden_dim if fusion_type == "concat" else hidden_dim
 
@@ -781,7 +791,9 @@ class BranchFusion(nn.Module):
         gate = torch.sigmoid((query * key).sum(dim=2, keepdim=True) * head_dim**-0.5)
         return spectral + self.out_proj((gate * value).flatten(1, 2))
 
-    def _cross_attention(self, spectral: torch.Tensor, spatial: torch.Tensor) -> torch.Tensor:
+    def _cross_attention(
+        self, spectral: torch.Tensor, spatial: torch.Tensor
+    ) -> torch.Tensor:
         """沿时间用频谱 Q 读取空间 K/V，保留频谱残差，可选加回空间残差。"""
         batch, _, n_freq, n_frames = spectral.shape
         n_heads = self.cross_attention_num_heads
@@ -804,8 +816,13 @@ class BranchFusion(nn.Module):
         else:
             # 将频率并入批维，每个频点独立计算跨帧权重。
             query, key, value = (
-                tensor.permute(0, 3, 1, 4, 2).contiguous().reshape(
-                    batch * n_freq, n_heads, n_frames, head_dim,
+                tensor.permute(0, 3, 1, 4, 2)
+                .contiguous()
+                .reshape(
+                    batch * n_freq,
+                    n_heads,
+                    n_frames,
+                    head_dim,
                 )
                 for tensor in projected
             )
@@ -880,18 +897,15 @@ class CORE(nn.Module):
         sample_rate: int = 16000,
         n_channels: int = 6,
         *,
-
         # 粗提取器（CE）分支
-        spatial_features: list[str] | tuple[str, ...] = ("mag", "phase"),
+        spatial_features: list[str] | tuple[str, ...] = ["mag", "phase"],
         phase_encoding: str = "sincos",
         ce_hidden_dim: int = 64,
         spectral_num_blocks: int = 1,
         spatial_num_blocks: int = 1,
-
         # 方向编码与条件融合
         spherical_order: int = 7,
         num_heads: int = 4,
-
         # 局部门控模块（LGM）
         ffn_multiplier: float = 1.0,
         conv_mode: str = "T-GConv",
@@ -901,14 +915,12 @@ class CORE(nn.Module):
         projection_groups: int = 2,
         use_channel_shuffle: bool = False,
         dropout: float = 0.0,
-
         # 频谱与空间分支融合
-        branch_fusion_type: str = "concat",
-        cross_attention_mode: str = "fullband",
-        cross_attention_dim: int = 8,
+        branch_fusion_type: str = "cross_attention",
+        cross_attention_mode: str = "narrowband",
+        cross_attention_dim: int = 64,
         cross_attention_num_heads: int = 4,
-        cross_attention_spatial_residual: bool = False,
-
+        cross_attention_spatial_residual: bool = True,
         # 精细增强器（FE）
         fe_projection_dim: int | None = 128,
         ftjnf_n_lstm_hidden1: int = 256,
@@ -970,18 +982,28 @@ class CORE(nn.Module):
             raise ValueError("spatial_features 必须是非空的特征列表或元组")
         for feature in spatial_features:
             if not isinstance(feature, str) or feature not in SPATIAL_FEATURES:
-                raise ValueError(f"未知空间特征 {feature!r}，可选值为 {SPATIAL_FEATURES}")
+                raise ValueError(
+                    f"未知空间特征 {feature!r}，可选值为 {SPATIAL_FEATURES}"
+                )
         if len(set(spatial_features)) != len(spatial_features):
             raise ValueError("spatial_features 含重复项")
         if phase_encoding not in ("sincos", "raw"):
             raise ValueError("phase_encoding 必须为 sincos 或 raw")
-        if not isinstance(spherical_order, int) or isinstance(spherical_order, bool) or spherical_order < 0:
+        if (
+            not isinstance(spherical_order, int)
+            or isinstance(spherical_order, bool)
+            or spherical_order < 0
+        ):
             raise ValueError("spherical_order 必须为非负整数")
         self.spatial_features = tuple(spatial_features)
         self.phase_encoding = phase_encoding
         self.ce_hidden_dim = _positive_int(ce_hidden_dim, "ce_hidden_dim")
-        self.spectral_num_blocks = _positive_int(spectral_num_blocks, "spectral_num_blocks")
-        self.spatial_num_blocks = _positive_int(spatial_num_blocks, "spatial_num_blocks")
+        self.spectral_num_blocks = _positive_int(
+            spectral_num_blocks, "spectral_num_blocks"
+        )
+        self.spatial_num_blocks = _positive_int(
+            spatial_num_blocks, "spatial_num_blocks"
+        )
         _positive_int(num_heads, "num_heads")
         if fe_projection_dim is not None:
             _positive_int(fe_projection_dim, "fe_projection_dim")
@@ -989,7 +1011,9 @@ class CORE(nn.Module):
         self.cirm_K = 10.0
         self.cirm_C = 0.1
         self.register_buffer("window", torch.sqrt(torch.hann_window(stft_length)))
-        self.condition_encoder = SphericalHarmonicEncoder(spherical_order=spherical_order)
+        self.condition_encoder = SphericalHarmonicEncoder(
+            spherical_order=spherical_order
+        )
         self.spectral_input_dim = 2 * n_channels
         channels_per_mic = {
             "mag": 1,
@@ -1047,7 +1071,9 @@ class CORE(nn.Module):
         )
         self.ce_output_dim = self.branch_fusion.output_dim
         self.fe_projection_dim = fe_projection_dim
-        self.fe_input_dim = self.ce_output_dim if fe_projection_dim is None else fe_projection_dim
+        self.fe_input_dim = (
+            self.ce_output_dim if fe_projection_dim is None else fe_projection_dim
+        )
         self.fe_input_projection = None
         if self.ce_output_dim != self.fe_input_dim:
             self.fe_input_projection = nn.Conv2d(
@@ -1068,9 +1094,7 @@ class CORE(nn.Module):
             raise ValueError("noisy_td 必须为 [B, C, samples]")
         batch, n_channels, samples = td_signal.shape
         if n_channels != self.n_channels:
-            raise ValueError(
-                f"期望 {self.n_channels} 个通道，当前为 {n_channels}"
-            )
+            raise ValueError(f"期望 {self.n_channels} 个通道，当前为 {n_channels}")
         spectrum = torch.stft(
             td_signal.reshape(batch * n_channels, samples),
             self.stft_length,
@@ -1163,7 +1187,11 @@ class CORE(nn.Module):
         target_dirs: torch.Tensor,
     ) -> torch.Tensor:
         """分别对双分支特征注入同一方向条件，再执行分支融合。"""
-        if target_dirs is None or target_dirs.ndim == 0 or target_dirs.shape[0] != noisy_stft.shape[0]:
+        if (
+            target_dirs is None
+            or target_dirs.ndim == 0
+            or target_dirs.shape[0] != noisy_stft.shape[0]
+        ):
             raise ValueError("target_dirs 必须为与波形 batch 匹配的 [B] 或 [B, 2]")
         condition_feature = self.condition_encoder(target_dirs).to(noisy_stft.real)
         spectral_feature = self.spectral_feature_projection(
@@ -1176,7 +1204,9 @@ class CORE(nn.Module):
         spatial_feature = self.spatial_ce_branch(spatial_feature, condition_feature)
         return self.branch_fusion(spectral_feature, spatial_feature)
 
-    def forward(self, noisy_td: torch.Tensor, target_dirs: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, noisy_td: torch.Tensor, target_dirs: torch.Tensor
+    ) -> torch.Tensor:
         """执行双分支融合、CRM 估计和参考通道波形重建。"""
         original_length = noisy_td.shape[-1]
         noisy_stft = self._get_stft(noisy_td)
@@ -1221,10 +1251,12 @@ class _ComplexityReport:
         def format_row(row):
             """按列宽补齐一行。"""
             label, *values = row
-            return " | ".join([
-                label.ljust(widths[0]),
-                *(value.rjust(width) for value, width in zip(values, widths[1:])),
-            ])
+            return " | ".join(
+                [
+                    label.ljust(widths[0]),
+                    *(value.rjust(width) for value, width in zip(values, widths[1:])),
+                ]
+            )
 
         header = format_row([heading for heading, _ in columns])
         rule = "-+-".join("-" * width for width in widths)
@@ -1251,13 +1283,15 @@ class _ComplexityReport:
             params = stats.get(f"{key}_params")
             if macs is None and params is None:
                 raise KeyError(f"缺少模块 {key} 的复杂度统计")
-            formatted.append((
-                label,
-                cls._format_count(macs, 1e9),
-                cls._format_count(params, 1e6),
-                cls._format_share(macs, total_macs),
-                cls._format_share(params, total_params),
-            ))
+            formatted.append(
+                (
+                    label,
+                    cls._format_count(macs, 1e9),
+                    cls._format_count(params, 1e6),
+                    cls._format_share(macs, total_macs),
+                    cls._format_share(params, total_params),
+                )
+            )
         columns = (
             ("Module", 24),
             *cls._COUNT_COLUMNS,
@@ -1314,7 +1348,11 @@ class COREComplexityProfiler:
         """统计模块的可训练参数量。"""
         if module is None:
             return 0
-        return sum(parameter.numel() for parameter in module.parameters() if parameter.requires_grad)
+        return sum(
+            parameter.numel()
+            for parameter in module.parameters()
+            if parameter.requires_grad
+        )
 
     @staticmethod
     def _folded_tf_gca_macs(module: TFGCA, inputs, output) -> int:
@@ -1329,7 +1367,9 @@ class COREComplexityProfiler:
             macs += n_positions * channels
         return macs
 
-    def _profile_module(self, module: nn.Module | None, input_res: tuple[int, ...]) -> tuple[int, int]:
+    def _profile_module(
+        self, module: nn.Module | None, input_res: tuple[int, ...]
+    ) -> tuple[int, int]:
         """在 CPU 副本上统计模块，再按实际批量缩放 MACs。"""
         if module is None:
             return 0, 0
@@ -1351,11 +1391,15 @@ class COREComplexityProfiler:
         """统计单支 CE 输入投影、TF-GCA 和 LGM。"""
         tf_shape = (self.n_freq, self.n_times)
         projection_macs, projection_params = self._profile_module(
-            projection, (projection.in_channels, *tf_shape),
+            projection,
+            (projection.in_channels, *tf_shape),
         )
-        wrapper = self._FusionProfileWrapper(branch, (self.model.condition_encoder.output_dim,))
+        wrapper = self._FusionProfileWrapper(
+            branch, (self.model.condition_encoder.output_dim,)
+        )
         branch_macs, branch_params = self._profile_module(
-            wrapper, (projection.out_channels, *tf_shape),
+            wrapper,
+            (projection.out_channels, *tf_shape),
         )
         return projection_macs + branch_macs, projection_params + branch_params
 
@@ -1365,8 +1409,15 @@ class COREComplexityProfiler:
             return 2 * self.n_positions * fusion.hidden_dim
         if fusion.fusion_type == "cross_attention":
             matrices = self.n_freq if fusion.cross_attention_mode == "narrowband" else 1
-            scores = self.batch_size * matrices * fusion.cross_attention_num_heads * self.n_times**2
-            matrix_macs = 2 * self.n_positions * self.n_times * fusion.cross_attention_dim
+            scores = (
+                self.batch_size
+                * matrices
+                * fusion.cross_attention_num_heads
+                * self.n_times**2
+            )
+            matrix_macs = (
+                2 * self.n_positions * self.n_times * fusion.cross_attention_dim
+            )
             return matrix_macs + 2 * scores
         return 0
 
@@ -1383,8 +1434,17 @@ class COREComplexityProfiler:
         attention_macs = self._branch_attention_macs(fusion)
         # 谱空调制的乘加单独计入融合总量，注意力子项仍仅记录注意力运算。
         modulation_ops = {"add": 1, "multiply": 1, "film": 2, "gated": 4}
-        modulation_macs = self.n_positions * fusion.hidden_dim * modulation_ops.get(fusion.fusion_type, 0)
-        return macs + attention_macs + modulation_macs, params, projection_macs, attention_macs
+        modulation_macs = (
+            self.n_positions
+            * fusion.hidden_dim
+            * modulation_ops.get(fusion.fusion_type, 0)
+        )
+        return (
+            macs + attention_macs + modulation_macs,
+            params,
+            projection_macs,
+            attention_macs,
+        )
 
     def profile(self) -> dict[str, int]:
         """返回分支、融合、CE 小计和整模统计，并核对可训练参数总量。"""
@@ -1395,14 +1455,17 @@ class COREComplexityProfiler:
         )
         parts = {
             "spectral_ce": self._profile_ce(
-                model.spectral_feature_projection, model.spectral_ce_branch,
+                model.spectral_feature_projection,
+                model.spectral_ce_branch,
             ),
             "spatial_ce": self._profile_ce(
-                model.spatial_feature_projection, model.spatial_ce_branch,
+                model.spatial_feature_projection,
+                model.spatial_ce_branch,
             ),
             "branch_fusion": (fusion_macs, fusion_params),
             "fe_projection": self._profile_module(
-                model.fe_input_projection, (model.ce_output_dim, *tf_shape),
+                model.fe_input_projection,
+                (model.ce_output_dim, *tf_shape),
             ),
             "fe": self._profile_module(model.ft_jnf, (model.fe_input_dim, *tf_shape)),
         }
@@ -1473,7 +1536,10 @@ if __name__ == "__main__":
     directions = torch.zeros(args["batch_size"])
     with torch.inference_mode():
         output = core_net(noisy, directions)
-    if output.shape != (args["batch_size"], args["n_samples"]) or not torch.isfinite(output).all():
+    if (
+        output.shape != (args["batch_size"], args["n_samples"])
+        or not torch.isfinite(output).all()
+    ):
         raise RuntimeError("前向自检失败")
     print(f"输出形状：{tuple(output.shape)}")
     COREComplexityProfiler(

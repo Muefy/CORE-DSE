@@ -1,7 +1,7 @@
 exp_info: |  # 可自由填写的多行实验描述
-  数据集：Easy_2D_ArrayA；模型：JNF_SDFM。早期混响训练。
+  数据集：Easy_2D_ArrayA；模型：JNF_CORE_ablation_v1。空间分支采用幅度-相位谱堆叠，相位特征使用正余弦表示。两分支融合采用 concat。
 
-network: JNF_SDFM  # 自定义模型或实验名称，用于输出目录及记录
+network: JNF_CORE_ablation_v1  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
   # 音频输入与 STFT
@@ -10,16 +10,36 @@ network_config:
   sample_rate: 16000  # 输入波形采样率，用于方向特征计算
   n_channels: 6  # 输入麦克风通道数
 
-  # SDFM 前端
-  sdfm_branch_channels: 64  # 时频分支与空间分支各自的通道数
-  sdfm_num_tf_blocks: 2  # 时频分支残差块数
-  sdfm_num_spatial_blocks: 2  # 空间分支残差块数
-  sdfm_ffn_multiplier: 2  # 残差块前馈层的隐藏宽度倍率
-  sdfm_local_kernel_size: 3  # 时频深度卷积核大小，应为正奇数
-  sdfm_azimuth_offsets_deg: [-15.0, -10.0, -5.0, 0.0, 5.0, 10.0, 15.0]  # 相对查询方向的方位偏移，单位为度
-  sdfm_sound_speed: 343.0  # 相位模板使用的声速，单位为米每秒
+  # 粗提取器（CE）分支
+  spatial_features: [mag, phase]  # 空间输入，可组合 mag、phase、ild、ipd、stft_diff
+  phase_encoding: sincos  # 相位特征表示，可选 sincos 或 raw
+  ce_hidden_dim: 64  # 两个 CE 分支的隐藏通道数
+  spectral_num_blocks: 1  # 频谱分支的条件融合块数
+  spatial_num_blocks: 1  # 空间分支的条件融合块数
+
+  # 方向编码与条件融合
+  spherical_order: 7  # 球谐方向编码的最高阶数
+  num_heads: 4  # TF-GCA 的注意力头数
+
+  # 局部门控模块（LGM）
+  ffn_multiplier: 1.0  # LGM 中间特征扩张倍数
+  conv_mode: T-GConv  # 局部卷积模式
+  temporal_kernel_size: 5  # 时间卷积核大小
+  frequency_kernel_size: 3  # 频率卷积核大小
+  conv_groups: 16  # 局部卷积分组数，null 表示深度卷积
+  projection_groups: 2  # 输入和输出投影的分组数
+  use_channel_shuffle: false  # 是否在分组投影前重排通道
+  dropout: 0.0  # 方向融合层和 LGM 的丢弃概率
+
+  # 频谱与空间分支融合
+  branch_fusion_type: concat  # 融合方式，可选 concat、add、multiply、film、gated、tf_gca、cross_attention
+  cross_attention_mode: narrowband  # 跨帧注意力的频率布局，可选 fullband 或 narrowband
+  cross_attention_dim: 64  # 跨帧注意力的总投影维数
+  cross_attention_num_heads: 4  # 跨帧注意力头数
+  cross_attention_spatial_residual: false  # 跨帧注意力是否加回空间残差
 
   # 精细增强器（FE）
+  fe_projection_dim: null  # 主干输入投影宽度，null 直接使用双支融合宽度
   ftjnf_n_lstm_hidden1: 256  # 频率轴双向 LSTM 的单向隐藏维度
   ftjnf_n_lstm_hidden2: 128  # 时间轴双向 LSTM 的单向隐藏维度
   ftjnf_dropout: 0.0  # FE 两层 LSTM 输出后的丢弃概率
@@ -79,7 +99,7 @@ scheduler:
 
 runtime:
   device: cuda  # 运行设备：auto、cpu 或 cuda
-  gpu_ids: [4,5]  # 可见 GPU 编号列表
+  gpu_ids: [2,3]  # 可见 GPU 编号列表
   cpu_processes: 1  # CPU/Gloo 训练进程数
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 4  # 每个进程的数据读取 worker 数

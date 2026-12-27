@@ -1,4 +1,4 @@
-"""组装二维 JNF SDFM 模型的目标提取训练，支持 YAML 配置及公共启动计时。"""
+"""组装 JNF_CORE_ablation_v1 的二维目标提取训练。"""
 
 import sys
 from pathlib import Path
@@ -27,7 +27,7 @@ from utils.training.training_engine import TrainingEngine
 from utils.training.training_launcher import launch_training, training_process
 from utils.training.startup_logger import startup_span
 
-from models.dse.JNF_SDFM import JNFSDFM as Model
+from models.dse.JNF_CORE_ablation_v1 import CORE as Model
 
 args = {
     "config_path": configuration_path(__file__, "configs/training/cfg_train_2D.yaml"),  # 本次实验的完整配置路径。

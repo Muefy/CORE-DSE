@@ -31,7 +31,7 @@ network_config:
   num_heads: 4  # 方向注意力头数
   doa_injection_depth: 6  # 使用真实方向条件的前缀层数 K
   layer_condition_fusion_mode: zero_condition  # 前缀后方向方式：zero_condition或remove
-  layer_fusion_share_start: null  # 从该层起共享主干融合块；0 为全部共享，null 为各层独立
+  layer_fusion_share_start: 0  # 从该层起共享主干融合块；0 为全部共享，null 为各层独立
 
   # 局部门控模块（LGM）
   use_lgm: true  # 启用局部门控模块
@@ -40,7 +40,7 @@ network_config:
   temporal_kernel_size: 5  # 时间卷积核大小
   frequency_kernel_size: 3  # 频率卷积核大小
   conv_groups: 16  # 卷积分组数量
-  projection_groups: 1  # LGM 输入和输出投影分组数
+  projection_groups: 2  # LGM 输入和输出投影分组数
   use_channel_shuffle: false  # 是否在 LGM 分组投影前重排通道
   dropout: 0.0  # 模型Dropout概率
 

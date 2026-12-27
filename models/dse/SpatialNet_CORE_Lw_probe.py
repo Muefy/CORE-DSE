@@ -1910,7 +1910,7 @@ class CORE(nn.Module):
         sample_rate: int = 16000,
         n_channels: int = 6,
         *,
-        use_input_normalization: bool = True,
+        use_input_normalization: bool = False,
 
 
         # 粗提取器（CE）分支

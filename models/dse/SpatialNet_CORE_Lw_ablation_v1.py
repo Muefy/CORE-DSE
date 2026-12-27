@@ -1977,9 +1977,7 @@ class CORE(nn.Module):
         sample_rate: int = 16000,
         n_channels: int = 6,
         *,
-        use_input_normalization: bool = True,
-
-
+        use_input_normalization: bool = False,
         # 粗提取器（CE）分支
         use_spectral_branch: bool = True,
         spectral_num_blocks: int = 1,
@@ -1987,11 +1985,10 @@ class CORE(nn.Module):
         use_ipd_branch: bool = True,
         ipd_num_blocks: int = 1,
         ipd_ce_hidden_dim: int = 64,
-
         # 方向编码与条件融合
         encoding_type: str = "spherical_harmonic",
         spherical_order: int = 7,
-        spherical_harmonic_basis: str = "complex",
+        spherical_harmonic_basis: str = "real",
         one_hot_num_classes: int = 360,
         fourier_order: int = 16,
         condition_fusion_type: str = "tf_gca",
@@ -1999,18 +1996,20 @@ class CORE(nn.Module):
         num_heads: int = 4,
         doa_injection_depth: int | None = None,
         layer_condition_fusion_mode: str = "zero_condition",
-
         # 主干方向融合共享，层索引从 0 开始，空分组表示各层独立。
         fusion_block_share_groups: Sequence[Sequence[int]] | None = (),
         query_projection_share_groups: Sequence[Sequence[int]] | None = (),
-        key_projection_share_groups: Sequence[Sequence[int]] | None = (),
-        value_projection_share_groups: Sequence[Sequence[int]] | None = (),
+        key_projection_share_groups: Sequence[Sequence[int]] | None = (
+            [[0, 1, 2, 3, 4, 5]]
+        ),
+        value_projection_share_groups: Sequence[Sequence[int]] | None = (
+            [[0, 1, 2, 3, 4, 5]]
+        ),
         output_projection_share_groups: Sequence[Sequence[int]] | None = (),
         feature_norm_share_groups: Sequence[Sequence[int]] | None = (),
         condition_norm_share_groups: Sequence[Sequence[int]] | None = (),
         lgm_share_groups: Sequence[Sequence[int]] | None = (),
         film_share_groups: Sequence[Sequence[int]] | None = (),
-
         # 局部门控模块（LGM）
         use_lgm: bool = True,
         ffn_multiplier: float = 1.0,
@@ -2021,7 +2020,6 @@ class CORE(nn.Module):
         projection_groups: int = 2,
         use_channel_shuffle: bool = False,
         dropout: float = 0.0,
-
         # 精细增强器（FE）
         fe_projection_dim: int | None = None,
         spatialnet_num_layers: int = 6,

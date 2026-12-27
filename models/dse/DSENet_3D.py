@@ -564,7 +564,7 @@ class DSENet(nn.Module):
         dim_input: int = 12,
         dim_output: int = 2,
         dim_squeeze: int = 4,
-        num_layers: int = 6,
+        num_layers: int = 8,
         num_freqs: int = 257,
         encoder_kernel_size: int = 5,
         dim_hidden: int = 128,

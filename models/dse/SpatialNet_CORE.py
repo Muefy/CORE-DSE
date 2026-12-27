@@ -1161,7 +1161,7 @@ class CORE(nn.Module):
         stft_shift: int = 256,
         n_channels: int = 6,
         *,
-        use_input_normalization: bool = True,
+        use_input_normalization: bool = False,
 
 
         # 粗提取器（CE）分支
@@ -1169,7 +1169,7 @@ class CORE(nn.Module):
         ce_hidden_dim: int = 64,
 
         # 方向编码与条件融合
-        spherical_order: int = 5,
+        spherical_order: int = 7,
         num_heads: int = 4,
 
         # 局部门控模块（LGM）
