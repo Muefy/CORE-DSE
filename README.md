@@ -1,6 +1,6 @@
 # CORE-DSE
 
-用于多通道语音增强、目标语音提取和语音分离的 PyTorch 项目，包含离线数据合成、训练、全长推理与评估。
+用于多通道语音增强、声源定位、目标语音提取和语音分离的 PyTorch 项目，包含离线数据合成、训练、全长推理与评估。
 
 ## 项目结构
 
@@ -10,6 +10,7 @@ CORE-DSE/
 ├── data/                   # 词级时间戳与多通道数据合成
 ├── models/                 # PyTorch 模型
 │   ├── dse/                # 独立定向语音提取模型与特征 Probe
+│   ├── ssl/                # 多声源定位与空间表征
 │   └── bss/                # 独立盲分离模型
 ├── scripts/
 │   ├── training/           # 训练与任务队列入口
@@ -29,6 +30,8 @@ python -m pip install -r requirements.txt
 ```
 
 SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/state-spaces/mamba) 和 [FlashAttention](https://github.com/Dao-AILab/flash-attention)。
+
+IPDNet2 需要与 PyTorch 匹配的 Mamba CUDA 扩展。两项独立训练的入口、原实验配置及坐标约定见 [ArrayB 声源定位与定向提取](models/ssl/README.md)。
 
 ## 快速开始
 

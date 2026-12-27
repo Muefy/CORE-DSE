@@ -1,0 +1,54 @@
+# 在 Hard_3D_ArrayB 从头独立训练。四槽旧权重仅在旧结构下严格加载。
+network: IPDNet2
+data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayB
+exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayB
+length_in_seconds: 4
+
+network_config:
+  variant: large
+  head: dpipd  # 独立定位使用直达声相位差监督。
+  n_channels: 8
+  max_sources: 5  # 覆盖全部 1 至 5 人混合。
+  sample_rate: 16000
+  n_fft: 512
+  win_length: 512
+  hop_length: 256
+  time_pool: 5
+  normalization_frames: 249
+  checkpoint_blocks: 8
+  use_fast_path: false  # g12 使用 Mamba 分步内核，保留 CUDA 扫描。
+
+loss:
+  sound_speed: 343.0
+  elevation_range_deg: [0, 90]  # 仅定位侧折叠俯仰。
+  presence_mse: 0.4
+
+trainer:
+  epochs: 200
+  samples_per_epoch: 11250
+  global_batch_size: 9
+  micro_batch_size: 3
+  validation_batch_size: 3
+  clip_grad_norm: 3.0
+  precision: bf16
+
+optimizer:
+  type: AdamW
+  lr: 0.001
+  betas: [0.8, 0.99]
+  weight_decay: 0.01
+
+scheduler:
+  type: warmup_cosine
+  warmup_ratio: 0.1
+  min_lr: 1.0e-6
+
+runtime:
+  device: cuda
+  gpu_ids: [0, 1, 2]  # 启动前按空闲卡覆盖，保持全局批量不变。
+  cpu_threads: 4
+  num_workers: 2
+  seed: 0
+  deterministic: false
+  log_interval: 50  # 主进程打印训练微批进度的间隔。
+  resume_path: null  # 续训时指定含 config.yaml 的实验目录。
