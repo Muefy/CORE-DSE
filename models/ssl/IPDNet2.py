@@ -170,7 +170,7 @@ class IPDNet2(nn.Module):
 
     def __init__(
         self,
-        variant: str = "small",
+        variant: str = "large",
         n_channels: int = 8,
         max_sources: int = 4,
         sample_rate: int = 16000,
