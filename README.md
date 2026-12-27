@@ -107,6 +107,10 @@ ASR 在独立 `Conda_AALab_asr` 环境的持久子进程中批量运行，依赖
 
 MACs 统计网络本体，包括卷积、全连接、循环层、支持的模块激活与归一化，以及补计的注意力矩阵乘法和分组全频线性映射；不计 STFT/iSTFT、复数掩码反解、逐点复乘与缩放，以及 EaBNet 末端复数波束形成的信号恢复运算。四个模型仅打印整体统计，不拆分模块。
 
+直接运行 [IPDNet2.py](models/ssl/IPDNet2.py) 可查看输入编码、跨频带建模、窄带时序建模和输出头的 MACs、参数量及占比。默认使用 Array B 的 large 五槽配置，输入为 16 kHz、1 秒、8 通道，批量为 1。安装匹配的 `mamba_ssm` 后可以在 CPU 上统计。普通层沿用 DSE 的 ptflops 口径，Mamba 按序列长度估算投影、因果卷积、状态扫描和门控开销。统计不含 STFT、输入幅度归一化和方向搜索。
+
+独立定位入口使用 `dpipd`。large 模型还支持两种七阶球谐输出头，`sh_bottleneck` 先对各频带做 128 维投影和 SiLU 激活，`sh_direct` 直接拼接主干特征做线性预测。两者每个输出帧均为每个声源槽位生成 128 维特征。
+
 [SoundCompass.py](models/dse/SoundCompass.py) 也可直接运行并打印整体 MACs 和参数量，默认统计 16 kHz、一秒、批量大小 1 的六麦输入。其 `args` 可设置 CUDA 设备、音频长度、批大小和网络参数，统计使用官方 Mamba/FlashAttention 后端及 BF16 自动混合精度，包含 Gabor 窗参数预测网络、子带条件、DeepASA 和两个解码头。FlashAttention 和 Mamba-2 的融合运算另行补计；SSD 按实际序列长度估算稠密分块 MACs，不代表含内核填充及因果剪枝的硬件指令数，不计 FFT/iSTFT、高斯窗逐点生成、SPIN、球谐编码和复频谱恢复。
 
 DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spatialnet_*`，JNF 使用 `ftjnf_*`，EaBNet 使用 `eabnet_*`，TFGridNet 使用 `tfgridnet_*`。省略这些参数时保持原网络结构；JNF 的 `ftjnf_dropout` 独立于粗提取器的 `dropout`。SCFusion 和 DSENet 保持原有完整主干接口。

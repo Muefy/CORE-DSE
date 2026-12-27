@@ -1,7 +1,8 @@
-"""检查 IPDNet2 的坐标、近场标签、空槽、目标匹配和独立训练学习率。"""
+"""检查 IPDNet2 的坐标、近场标签、空槽、目标匹配和独立训练学习率及模型复杂度。"""
 
 import csv
 import json
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,6 +11,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
+from models.ssl.IPDNet2 import IPDNet2, IPDNet2ComplexityProfiler
 from scripts.training.train_3D_ssl import build_scheduler
 from utils.data.dataloader_localization import LocalizationDataset, load_localization_data
 from utils.losses.loss_localization import DPIPDLoss, SHLoss, to_array_doa
@@ -89,6 +91,41 @@ class LocalizationTest(unittest.TestCase):
         self.assertAlmostEqual(opt.param_groups[0]["lr"], .000001)
         self.assertAlmostEqual(multiplier(25000), 1.)
         self.assertAlmostEqual(multiplier(250000), .001)
+
+
+@unittest.skipUnless(find_spec("mamba_ssm") and find_spec("ptflops"), "复杂度统计需 mamba_ssm 和 ptflops")
+class IPDNet2ComplexityTest(unittest.TestCase):
+    """核对三种输出头、主干池化位置及按批量缩放的复杂度。"""
+
+    def test_heads(self):
+        """对照 Array B 五槽模型在完整前向中逐层记录的 1 秒计数。"""
+        reference = {
+            "dpipd": (9_606_156_672, 8_055_034),
+            "sh_bottleneck": (9_557_700_480, 9_106_480),
+            "sh_direct": (9_567_088_512, 10_384_304),
+        }
+        for head, (macs, params) in reference.items():
+            with self.subTest(head=head):
+                model = IPDNet2(variant="large", max_sources=5, head=head)
+                stats = IPDNet2ComplexityProfiler(model).profile()
+                self.assertEqual(stats["total_macs"], macs)
+                self.assertEqual(stats["total_params"], params)
+                self.assertEqual(stats["narrow_band_macs"], 7_506_100_224)
+                self.assertTrue(model.training)
+                self.assertFalse(any(hasattr(m, "__flops__") for m in model.modules()))
+
+    def test_time_pool_and_batch(self):
+        """small 在首层后池化，四秒输入不能直接按一秒结果乘四。"""
+        model = IPDNet2(variant="small", max_sources=5)
+        stats = IPDNet2ComplexityProfiler(model, n_samples=64000, batch_size=2).profile()
+        self.assertEqual(stats["total_macs"], 2 * 2_928_388_352)
+        self.assertEqual(stats["total_params"], 1_346_394)
+        with self.assertRaises(ValueError):
+            IPDNet2ComplexityProfiler(model, n_samples=512)
+        with self.assertRaises(ValueError):
+            IPDNet2ComplexityProfiler(model, batch_size=0)
+        with self.assertRaises(ValueError):
+            IPDNet2(variant="small", head="sh_direct")
 
 
 if __name__ == "__main__":
