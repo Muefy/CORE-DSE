@@ -1,4 +1,7 @@
-"""Joint_Task 的 IPDNet2，支持直达声相位差和七阶球谐两种定位输出。
+"""IPDNet2 多声源定位模型，支持直达声相位差和七阶球谐两类输出。
+
+沿用 Joint_Task 的主干和输出头。先融合局部与全带频率特征，再对各频带
+独立执行因果时序建模。模型直接接收多通道波形，通道维位于最后一维。
 
 Backbone adapted from Audio-WestlakeU/FN-SSL, IPDnet2/IPDnet2.py (MIT).
 https://github.com/Audio-WestlakeU/FN-SSL
@@ -6,11 +9,12 @@ Paper: https://arxiv.org/abs/2509.21900
 """
 
 import torch
-from torch import nn
+from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 
+# 每个版本依次指定隐藏维度、执行时间池化的模块索引（从 0 开始）。
 VARIANTS = {"small": (96, 0), "large": (256, 7)}
 NUM_BLOCKS = 8
 STATE_DIM = 16
@@ -22,125 +26,184 @@ SQUEEZE = 8
 FREQ_REDUCTION = 16
 
 
-def forgetting_mean(magnitude, memory):
-    """分段计算原网络的因果幅度均值。"""
+def forgetting_mean(magnitude: Tensor, memory: int) -> Tensor:
+    """对 [B, C, F, T] 幅度谱求跨通道、跨频率的因果滑动均值，返回 [B, T]。"""
     levels = magnitude.mean(dim=(1, 2))
-    first = 2 * levels[:, :1]  # 首帧沿用原实现的负遗忘系数。
-    length = levels.size(-1)
-    if length == 1:
+    num_frames = levels.size(-1)
+
+    # 原实现首帧的遗忘系数为 -1，第二帧的系数为 0。
+    first = 2 * levels[:, :1]
+    if num_frames == 1:
         return first
-    end = min(length, memory)
+
+    # 记忆窗口填满前，按帧索引加权累加。
+    end = min(num_frames, memory)
     index = torch.arange(1, end, device=levels.device, dtype=levels.dtype)
     head = (levels[:, 1:end] * index).cumsum(-1) * (2 / (index * (index + 1)))
     pieces = [first, head]
-    previous = head[:, -1:]
+
+    # 之后使用固定遗忘系数，分段递推以避免长序列的衰减因子下溢。
     alpha = (memory - 1) / (memory + 1)
-    for start in range(end, length, memory):
-        block = levels[:, start:start + memory]
-        steps = torch.arange(1, block.size(-1) + 1, device=levels.device, dtype=levels.dtype)
+    previous = head[:, -1:]
+    for start in range(end, num_frames, memory):
+        block = levels[:, start : start + memory]
+        steps = torch.arange(
+            1, block.size(-1) + 1, device=levels.device, dtype=levels.dtype
+        )
         decay = alpha ** steps
-        previous = (previous + ((1 - alpha) * block / decay).cumsum(-1)) * decay
-        pieces.append(previous)
-        previous = previous[:, -1:]
+        smoothed = (previous + ((1 - alpha) * block / decay).cumsum(-1)) * decay
+        pieces.append(smoothed)
+        previous = smoothed[:, -1:]
     return torch.cat(pieces, dim=-1)
 
 
 class FrequencyConv(nn.Module):
-    """沿频率轴做分组卷积。"""
+    """用分组卷积提取各帧的局部频率特征。"""
 
-    def __init__(self, hidden):
+    def __init__(self, hidden: int) -> None:
+        """初始化通道归一化、频率卷积和逐通道激活层。"""
         super().__init__()
         self.norm = nn.LayerNorm(hidden)
-        self.conv = nn.Conv1d(hidden, hidden, FREQ_KERNEL, groups=FREQ_GROUPS, padding=2)
+        self.conv = nn.Conv1d(
+            hidden, hidden, FREQ_KERNEL, groups=FREQ_GROUPS, padding=FREQ_KERNEL // 2
+        )
         self.activation = nn.PReLU(hidden)
 
-    def forward(self, x):
-        """计算局部频率特征并还原轴顺序。"""
+    def forward(self, x: Tensor) -> Tensor:
+        """合并批次与帧维做频率卷积，输出保留 [B, F, T, H] 布局。"""
         batch, frequencies, frames, hidden = x.shape
-        channels_first = self.norm(x).permute(0, 2, 3, 1).reshape(batch * frames, hidden, frequencies)
-        y = self.activation(self.conv(channels_first))
+        y = self.norm(x).permute(0, 2, 3, 1)
+        y = y.reshape(batch * frames, hidden, frequencies)
+        y = self.activation(self.conv(y))
         return y.reshape(batch, frames, hidden, frequencies).permute(0, 3, 1, 2)
 
 
 class FullBand(nn.Module):
-    """在压缩通道中混合全带信息。"""
+    """在压缩后的特征通道上混合整帧的频率信息。"""
 
-    def __init__(self, hidden, frequencies):
+    def __init__(self, hidden: int, frequencies: int) -> None:
+        """初始化通道压缩、全频线性映射与通道恢复层。"""
         super().__init__()
         self.norm = nn.LayerNorm(hidden)
         self.squeeze = nn.Linear(hidden, SQUEEZE)
         self.full = nn.Linear(frequencies, frequencies)
         self.expand = nn.Linear(SQUEEZE, hidden)
 
-    def forward(self, x):
-        """在同一帧内进行跨频率投影。"""
+    def forward(self, x: Tensor) -> Tensor:
+        """将频率维移到末轴做全频映射，再恢复原始布局。"""
         squeezed = F.silu(self.squeeze(self.norm(x)))
         mixed = self.full(squeezed.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
         return F.silu(self.expand(mixed))
 
 
 class SpatialBlock(nn.Module):
-    """交替提取跨频率特征和窄带时序特征。"""
+    """先做局部和全带频率建模，再用两层 Mamba 处理各频带的时间序列。"""
 
-    def __init__(self, hidden, frequencies, first=False, use_fast_path=False):
+    def __init__(
+        self,
+        hidden: int,
+        frequencies: int,
+        first: bool = False,
+        use_fast_path: bool = False,
+    ) -> None:
+        """按输入频点数构造频率分支，只有首个模块压缩频率维。"""
         super().__init__()
+        # 仅在构造模型时加载 CUDA 扩展，独立使用数据和损失模块时无需导入。
         from mamba_ssm import Mamba
+
         self.first = first
         self.freq_conv1 = FrequencyConv(hidden)
         self.full_band = FullBand(hidden, frequencies // 2 if first else frequencies)
         self.freq_conv2 = FrequencyConv(hidden)
         self.narrow_norms = nn.ModuleList(nn.LayerNorm(hidden) for _ in range(2))
         self.narrow = nn.ModuleList(
-            Mamba(d_model=hidden, d_state=STATE_DIM, d_conv=MAMBA_KERNEL, layer_idx=index,
-                  use_fast_path=use_fast_path)
+            Mamba(
+                d_model=hidden,
+                d_state=STATE_DIM,
+                d_conv=MAMBA_KERNEL,
+                layer_idx=index,
+                use_fast_path=use_fast_path,
+            )
             for index in range(2)
         )
 
-    def forward(self, x):
-        """首层压缩频率维，每层运行两次窄带扫描。"""
+    def forward(self, x: Tensor) -> Tensor:
+        """输入与输出均为 [B, F, T, H]，首个模块将频点数压缩为原来的 1/16。"""
+        # 首层在全带映射前合并相邻两个频点，在第二次卷积后再合并八个频点。
         x = x + self.freq_conv1(x)
         if self.first:
-            # 将 16 倍频率池化拆为全带混合前的 2 倍与之后的 8 倍。
             x = x.unflatten(1, (-1, 2)).mean(2)
         x = x + self.full_band(x)
         x = x + self.freq_conv2(x)
         if self.first:
             x = x.unflatten(1, (-1, 8)).mean(2)
+
         batch, frequencies, frames, hidden = x.shape
         for norm, mamba in zip(self.narrow_norms, self.narrow):
-            y = norm(x).reshape(batch * frequencies, frames, hidden)
-            x = x + mamba(y).reshape_as(x)
+            sequence = norm(x).reshape(batch * frequencies, frames, hidden)
+            x = x + mamba(sequence).reshape_as(x)
         return x
 
 
 class IPDNet2(nn.Module):
-    """从 [B, 采样点, 麦克风] 波形估计多声源空间特征。
+    """从多通道混合波形估计各声源的直达声相位差或球谐方向特征。
 
-    variant 控制宽度与时间池化所在层，n_channels 和 max_sources 指定阵元和槽位数。
-    sample_rate、n_fft、win_length、hop_length 定义采样率与短时傅里叶变换。
-    time_pool 为每组帧数，normalization_frames 为均值记忆长度，checkpoint_blocks
-    为反向重算的尾部层数。head 选 dpipd、v2_1 或 v2_2，head_init_scale 仅作用于
-    球谐头。use_fast_path 控制 Mamba 是否使用融合内核，默认使用分步 CUDA 路径。
+    参数:
+        variant: small 在第 1 层后做时间池化，large 在第 8 层后做时间池化。
+        n_channels: 麦克风通道数，DP-IPD 以第 0 通道为参考。
+        max_sources: 每帧输出的声源槽位数，包含空槽。
+        sample_rate: 输入音频采样率，单位为 Hz。
+        n_fft, win_length, hop_length: FFT 点数、窗长和帧移，单位为采样点。
+        time_pool: 相邻多少帧合并为一个输出帧，末尾不足一组的帧丢弃。
+        normalization_frames: 幅度归一化的记忆长度，单位为 STFT 帧。
+        checkpoint_blocks: 训练时从主干末尾起启用梯度检查点的模块数。
+        head: dpipd 输出复数相位差特征。large 还支持 v2_1 和 v2_2，
+            前者先压缩各频带的特征，后者直接从主干特征预测球谐系数。
+        head_init_scale: 球谐输出层的初始权重缩放系数。
+        use_fast_path: 是否使用 Mamba 融合内核，默认使用分步 CUDA 路径。
+
+    输入波形为 [B, N, C]，依次为批量、采样点数和麦克风数。
+    DP-IPD 输出为 [B, T, K, C-1, F, 2]，末维为实部和虚部。
+    七阶球谐输出为 [B, T, K, 128]。T 为池化后的帧数，K 为槽位数，
+    F 为去除直流后保留的频点数。
     """
 
-    def __init__(self, variant="small", n_channels=8, max_sources=4, sample_rate=16000,
-                 n_fft=512, win_length=512, hop_length=256, time_pool=5,
-                 normalization_frames=249, checkpoint_blocks=0, *, head="dpipd",
-                 head_init_scale=0.1, use_fast_path=False):
+    def __init__(
+        self,
+        variant: str = "small",
+        n_channels: int = 8,
+        max_sources: int = 4,
+        sample_rate: int = 16000,
+        n_fft: int = 512,
+        win_length: int = 512,
+        hop_length: int = 256,
+        time_pool: int = 5,
+        normalization_frames: int = 249,
+        checkpoint_blocks: int = 0,
+        *,
+        head: str = "dpipd",
+        head_init_scale: float = 0.1,
+        use_fast_path: bool = False,
+    ) -> None:
+        """初始化波形前端、时频主干和选定的定位输出头。"""
         super().__init__()
         if variant not in VARIANTS:
-            raise ValueError(f"variant must be one of {tuple(VARIANTS)}")
+            raise ValueError(f"variant 必须是 {tuple(VARIANTS)} 之一，当前为 {variant!r}")
         if not 0 <= checkpoint_blocks <= NUM_BLOCKS:
-            raise ValueError(f"checkpoint_blocks must be between 0 and {NUM_BLOCKS}")
+            raise ValueError(f"checkpoint_blocks 必须在 0 到 {NUM_BLOCKS} 之间")
         if n_channels < 2 or max_sources < 1 or sample_rate <= 0:
-            raise ValueError("Need at least two microphones and one output track")
-        if not (0 < hop_length <= win_length <= n_fft) or time_pool < 1 or normalization_frames < 2:
-            raise ValueError("Invalid STFT, temporal pooling or normalization settings")
+            raise ValueError("至少需要两个麦克风和一个声源槽位，采样率必须为正")
+        if not 0 < hop_length <= win_length <= n_fft:
+            raise ValueError("STFT 参数须满足 0 < hop_length <= win_length <= n_fft")
+        if time_pool < 1 or normalization_frames < 2:
+            raise ValueError("time_pool 至少为 1，normalization_frames 至少为 2")
         if n_fft % (2 * FREQ_REDUCTION):
-            raise ValueError("Non-DC frequency bins must divide evenly into 16-bin groups")
+            raise ValueError(f"n_fft 必须是 {2 * FREQ_REDUCTION} 的整数倍")
+        if head not in ("dpipd", "v2_1", "v2_2"):
+            raise ValueError(f"head 仅支持 dpipd、v2_1 或 v2_2，当前为 {head!r}")
+        if head != "dpipd" and variant != "large":
+            raise ValueError("球谐输出头 v2_1 和 v2_2 仅支持 large 模型")
 
-        if head not in ("dpipd", "v2_1", "v2_2") or (head != "dpipd" and variant != "large"):
-            raise ValueError("球谐头 v2_1 和 v2_2 需要 large，其他情况请选择 dpipd")
         self.head = head
         self.variant = variant
         self.hidden, self.time_pool_block = VARIANTS[variant]
@@ -153,68 +216,108 @@ class IPDNet2(nn.Module):
         self.time_pool = time_pool
         self.normalization_frames = normalization_frames
         self.checkpoint_blocks = checkpoint_blocks
-        self.n_freqs = n_fft // 2   # 去掉直流，保留奈奎斯特频点。
+        self.n_freqs = n_fft // 2  # 去掉直流，保留奈奎斯特频点。
         self.n_pairs = n_channels - 1
         self.output_size = max_sources * self.n_pairs * 2
         self.register_buffer("window", torch.hann_window(win_length), persistent=False)
 
+        # 逐频点编码各通道的实部和虚部，首个模块完成频率降采样。
+        reduced_freqs = self.n_freqs // FREQ_REDUCTION
         self.encoder = nn.Conv1d(2 * n_channels, self.hidden, ENCODER_KERNEL)
         self.blocks = nn.ModuleList(
-            SpatialBlock(self.hidden, self.n_freqs if index == 0 else self.n_freqs // FREQ_REDUCTION,
-                         first=index == 0, use_fast_path=use_fast_path)
+            SpatialBlock(
+                self.hidden,
+                self.n_freqs if index == 0 else reduced_freqs,
+                first=index == 0,
+                use_fast_path=use_fast_path,
+            )
             for index in range(NUM_BLOCKS)
         )
+
         if head == "dpipd":
-            self.frequency_inverse = nn.Linear(self.hidden, FREQ_REDUCTION * self.output_size)
+            self.frequency_inverse = nn.Linear(
+                self.hidden, FREQ_REDUCTION * self.output_size
+            )
             self.decoder = nn.Linear(self.output_size, self.output_size)
         else:
             self.condition_dim = 128
-            width = 128 if head == "v2_1" else self.hidden
-            self.projection = (nn.Sequential(nn.Linear(self.hidden, width), nn.SiLU())
-                               if head == "v2_1" else nn.Identity())
-            self.decoder = nn.Linear((self.n_freqs // FREQ_REDUCTION) * width,
-                                     self.max_sources * self.condition_dim)
+            if head == "v2_1":
+                width = 128
+                self.projection = nn.Sequential(nn.Linear(self.hidden, width), nn.SiLU())
+            else:
+                width = self.hidden
+                self.projection = nn.Identity()
+            self.decoder = nn.Linear(reduced_freqs * width, max_sources * self.condition_dim)
             with torch.no_grad():
                 self.decoder.weight.mul_(head_init_scale)
                 self.decoder.bias.zero_()
 
-    def features(self, waveform):
-        """对所有通道共享幅度归一化并拼接实部和虚部。"""
+    def features(self, waveform: Tensor) -> Tensor:
+        """对所有通道共享幅度归一化，返回 [B, 2C, F, T] 的实部与虚部特征。"""
+        if waveform.ndim != 3:
+            raise ValueError(f"输入波形应为 [B, N, C]，当前形状为 {tuple(waveform.shape)}")
         batch, samples, channels = waveform.shape
         if channels != self.n_channels or samples <= self.n_fft // 2:
-            raise ValueError(f"Expected [B, samples>{self.n_fft // 2}, {self.n_channels}]")
+            raise ValueError(
+                f"输入需要 {self.n_channels} 个通道且采样点数须大于 {self.n_fft // 2}，"
+                f"当前形状为 {tuple(waveform.shape)}"
+            )
+
+        # 混合精度训练时仍以 FP32 计算 STFT 和跨通道归一化尺度。
         with torch.autocast(waveform.device.type, enabled=False):
             signals = waveform.float().transpose(1, 2).reshape(batch * channels, samples)
-            spectrum = torch.stft(signals, self.n_fft, self.hop_length, self.win_length,
-                                  self.window.float(), center=True, return_complex=True)
+            spectrum = torch.stft(
+                signals,
+                n_fft=self.n_fft,
+                hop_length=self.hop_length,
+                win_length=self.win_length,
+                window=self.window.float(),
+                center=True,
+                return_complex=True,
+            )
             spectrum = spectrum.reshape(batch, channels, spectrum.size(-2), -1)
+            # 先用含直流的完整幅度谱估计尺度，再移除直流频点。
             scale = forgetting_mean(spectrum.abs(), self.normalization_frames)
             spectrum = spectrum[:, :, 1:] / scale[:, None, None, :].clamp_min(1e-6)
             return torch.cat((spectrum.real, spectrum.imag), dim=1)
 
-    def forward(self, waveform):
-        """返回 [B,T,K,C-1,F,2] 的 DP-IPD 或 [B,T,K,128] 的球谐向量。"""
-        features = self.features(waveform)
+    def _encode(self, features: Tensor) -> Tensor:
+        """逐频点做因果卷积，经过时频主干后按设定层号合并相邻帧。"""
         batch, channels, frequencies, frames = features.shape
         if frames < self.time_pool:
-            raise ValueError(f"Input gives fewer than {self.time_pool} STFT frames")
+            raise ValueError(f"时间池化至少需要 {self.time_pool} 个 STFT 帧，当前为 {frames}")
+
         x = features.permute(0, 2, 1, 3).reshape(batch * frequencies, channels, frames)
         x = self.encoder(F.pad(x, (ENCODER_KERNEL - 1, 0)))
         x = x.transpose(1, 2).reshape(batch, frequencies, frames, self.hidden)
+
+        checkpoint_start = len(self.blocks) - self.checkpoint_blocks
         for index, block in enumerate(self.blocks):
-            if self.training and index >= len(self.blocks) - self.checkpoint_blocks:
+            if self.training and index >= checkpoint_start:
                 x = checkpoint(block, x, use_reentrant=False, preserve_rng_state=False)
             else:
                 x = block(x)
             if index == self.time_pool_block:
                 length = x.size(2) // self.time_pool * self.time_pool
                 x = x[:, :, :length].unflatten(2, (-1, self.time_pool)).mean(3)
-        if self.head != "dpipd":
-            y = self.projection(x).transpose(1, 2).flatten(2)
-            return self.decoder(y).unflatten(-1, (self.max_sources, self.condition_dim))
+        return x
 
-        # 先按通道还原每组频率，再显式拆为 K 个复数轨迹。
-        expanded = self.frequency_inverse(x).unflatten(-1, (self.output_size, FREQ_REDUCTION))
+    def _decode_dpipd(self, x: Tensor) -> Tensor:
+        """恢复原始频率分辨率，按声源槽位和麦克风对拆分复数相位差特征。"""
+        # 每个压缩频带的输出先按特征通道排列，再展开带内的连续频点。
+        expanded = self.frequency_inverse(x).unflatten(
+            -1, (self.output_size, FREQ_REDUCTION)
+        )
         full = expanded.permute(0, 2, 1, 4, 3).flatten(2, 3).tanh()
-        decoded = self.decoder(full)
-        return decoded.unflatten(-1, (self.max_sources, self.n_pairs, 2)).permute(0, 1, 3, 4, 2, 5)
+        decoded = self.decoder(full).unflatten(-1, (self.max_sources, self.n_pairs, 2))
+        return decoded.permute(0, 1, 3, 4, 2, 5)
+
+    def forward(self, waveform: Tensor) -> Tensor:
+        """从 [B, N, C] 的多通道波形预测各帧的 DP-IPD 或七阶球谐系数。"""
+        x = self._encode(self.features(waveform))
+        if self.head == "dpipd":
+            return self._decode_dpipd(x)
+
+        # 球谐头合并同一帧的全部频带，一次预测所有声源的方向特征。
+        projected = self.projection(x).transpose(1, 2).flatten(2)
+        return self.decoder(projected).unflatten(-1, (self.max_sources, self.condition_dim))

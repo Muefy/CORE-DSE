@@ -10,7 +10,7 @@ import numpy as np
 import soundfile as sf
 import torch
 
-from scripts.training.train_IPDNet2_ArrayB import build_scheduler
+from scripts.training.train_3D_ssl import build_scheduler
 from utils.data.dataloader_localization import LocalizationDataset, load_localization_data
 from utils.losses.loss_localization import DPIPDLoss, SHLoss, to_array_doa
 

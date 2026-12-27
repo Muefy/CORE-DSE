@@ -1,62 +1,40 @@
 exp_info: |  # 可自由填写的多行实验描述
-  Hard_3D_ArrayA 上的 SpatialNet_CORE_Lw_ablation_v3。CE 保留频谱和 IPD 双分支及 LGM，FE 六层均保留 TF-GCA，移除 FE 的 LGM。
+  Hard_3D_ArrayB 上的 SpatialNet_CORE_Lw。沿用 ArrayA 实验 2026-11-16-04h32m15s 的模型和训练设置，输入改为八通道。
 
-network: SpatialNet_CORE_Lw_ablation_v3  # 自定义模型或实验名称，用于输出目录及记录
+network: SpatialNet_CORE_Lw  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
   # 音频输入与 STFT
   stft_length: 512  # STFT 窗长及 FFT 点数
   stft_shift: 256  # STFT 帧移采样点数
   sample_rate: 16000  # 输入音频采样率，单位 Hz
-  n_channels: 6  # Array A 的麦克风通道数
-  use_input_normalization: false  # 参考麦逐时频幅度归一化，输出时恢复尺度
+  n_channels: 8  # Array B 的麦克风通道数，同时使用 8 对相邻麦克风的 IPD
+  use_input_normalization: false  # 与原实验一致，关闭参考麦逐时频幅度归一化
 
-  # 粗提取器（CE）分支
-  use_spectral_branch: true  # 启用频谱分支
+  # 粗提取器（CE）双分支
   spectral_num_blocks: 1  # 频谱分支的条件融合块数
   spectral_ce_hidden_dim: 64  # 频谱分支隐藏通道数
-  use_ipd_branch: true  # 是否启用麦克风间相位差分支
   ipd_num_blocks: 1  # IPD 分支的条件融合块数
   ipd_ce_hidden_dim: 64  # IPD 分支隐藏通道数
 
-  # 方向编码与条件融合
-  encoding_type: spherical_harmonic  # 对三维方位角和仰角进行球谐编码
+  # 方向编码、条件融合与局部门控模块（LGM）
   spherical_order: 7  # 球谐方向编码的最高阶数，七阶输出 128 维
-  condition_fusion_type: tf_gca  # 粗提取器和主干的方向融合类型，可选 tf_gca 或 film
-  tf_gca_mode: standard_folded  # TF-GCA 的投影计算方式
   num_heads: 4  # 条件融合注意力头数
-  doa_injection_depth: 6  # 全部 6 层 FE 都注入目标方向
-  layer_condition_fusion_mode: zero_condition  # 超出注入深度的层保留融合块并输入零条件
-
-  # CE 局部门控模块（LGM）
-  use_lgm: true  # 仅在 CE 两个分支中启用 LGM
   ffn_multiplier: 1.0  # LGM 隐藏通道扩张倍数
-  conv_mode: T-GConv  # LGM 的局部卷积模式
   temporal_kernel_size: 5  # LGM 时间卷积核大小
-  frequency_kernel_size: 3  # LGM 频率卷积核大小，用于包含频率卷积的模式
-  conv_groups: 16  # LGM 局部卷积分组数；null 表示深度卷积
+  conv_groups: 16  # LGM 局部卷积分组数
   projection_groups: 2  # LGM 输入和输出投影分组数
-  use_channel_shuffle: false  # 是否在 LGM 分组投影前重排通道
-  dropout: 0.0  # CE、FE 条件融合层和 CE 中 LGM 的丢弃概率
+  dropout: 0.0  # 方向融合层和 LGM 的丢弃概率
 
   # 精细增强器（FE）
-  fe_projection_dim: null  # 主干输入投影通道数；null 保留 CE 输出宽度
   spatialnet_num_layers: 6  # SpatialNet 主干层数
   spatialnet_dim_hidden: 128  # 主干隐藏特征维度
   spatialnet_dim_ffn: 256  # 主干时间卷积前馈层的中间维度
   spatialnet_dim_squeeze: 4  # 全频线性模块的压缩通道数
   spatialnet_num_heads: 4  # 主干自注意力头数
-  spatialnet_encoder_kernel_size: 5  # 主干输入时间卷积核大小
-  spatialnet_kernel_size: [5, 3]  # 主干频率卷积和时间卷积的核大小
-  spatialnet_conv_groups: [8, 8]  # 主干频率卷积和时间卷积的分组数
-  spatialnet_full_share: 0  # 编号大于该值的层共享前层全频线性参数，层编号从 0 开始
-  spatialnet_padding: zeros  # 主干频率卷积的边界填充模式
-  spatialnet_dropout: [0, 0, 0]  # 主干自注意力、时间前馈和全频模块的丢弃概率
 
-data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayA
-# data_root: /data/ssd1/yifei.yang/from_g12_ssd1/Datasets/SimMC/Hard_3D_ArrayA
-exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayA
-# exp_root: /data/ssd1/yifei.yang/from_g12_ssd1/EXP_Results/SimMC/Hard_3D_ArrayA
+data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayB
+exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayB
 
 target_type: early_reb  # 训练和验证共用的参考类型，可选 early_reb、direct、dry，null 使用主 CSV
 
@@ -110,7 +88,7 @@ scheduler:
 
 runtime:
   device: cuda  # 运行设备：auto、cpu 或 cuda
-  gpu_ids: [4,5,6,7]  # 可见 GPU 编号列表
+  gpu_ids: [4, 5, 6, 7]  # 可见 GPU 编号列表
   cpu_processes: 1  # CPU/Gloo 训练进程数
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 4  # 每个进程的数据读取 worker 数

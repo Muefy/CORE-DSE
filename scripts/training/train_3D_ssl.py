@@ -32,7 +32,7 @@ from utils.training.training_config import apply_config_overrides, configuration
 from utils.training.training_launcher import _free_port, training_process
 
 args = {
-    "config_path": configuration_path(__file__, "configs/training/cfg_train_IPDNet2_ArrayB.yaml"),  # 独立定位配置。
+    "config_path": configuration_path(__file__, "configs/training/cfg_train_3D_ssl.yaml"),  # 独立定位配置。
 }
 
 

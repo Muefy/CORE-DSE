@@ -31,7 +31,7 @@ python -m pip install -r requirements.txt
 
 SoundCompass 另需在匹配的 CUDA 环境中安装 [Mamba](https://github.com/state-spaces/mamba) 和 [FlashAttention](https://github.com/Dao-AILab/flash-attention)。
 
-IPDNet2 需要与 PyTorch 匹配的 Mamba CUDA 扩展。两项独立训练的入口、原实验配置及坐标约定见 [ArrayB 声源定位与定向提取](models/ssl/README.md)。
+IPDNet2 需要与 PyTorch 匹配的 Mamba CUDA 扩展。模型实现见 [IPDNet2.py](models/ssl/IPDNet2.py)。
 
 ## 快速开始
 
@@ -81,6 +81,13 @@ ASR 在独立 `Conda_AALab_asr` 环境的持久子进程中批量运行，依赖
 每条样本的混合及全部目标先暂存、回读验证，再发布；可捕获的发布异常会撤销本次文件，不覆盖已有音频。`generation_info.json` 在主进程推进或等待 worker 时约每两秒更新心跳及 `progress`，区分 worker 完成数 `completed` 和清单登记数 `written`。只有完整划分成功后才发布最终 CSV；输出目录仍要求新建，不支持旧任务续跑。
 
 ### 训练
+
+`Hard_3D_ArrayB` 的两项任务分别训练，均使用 16 kHz、8 通道混合语音的前 4 秒。
+
+| 任务 | 模型 | 训练入口 | 默认配置 |
+| --- | --- | --- | --- |
+| 三维声源定位 | IPDNet2 | [train_3D_ssl.py](scripts/training/train_3D_ssl.py) | [cfg_train_3D_ssl.yaml](configs/training/cfg_train_3D_ssl.yaml) |
+| 三维定向语音提取 | SpatialNet_CORE_Lw | [train_3D.py](scripts/training/train_3D.py) | [cfg_train_3D.yaml](configs/training/cfg_train_3D.yaml) |
 
 在 [训练入口](scripts/training/) 选择脚本，例如 `train_2D.py`、`train_3D.py` 或 `train_doa_separation.py`。修改 [对应的 YAML](configs/training/) 中的 `data_root`、`exp_root` 和通道数，再运行脚本。`exp_root` 使用项目目录之外的绝对路径，服务器默认值为 `/data/ssd1/yifei.yang/EXP_Results/SimMC`；`trainer.exp_path` 通过 `${exp_root}/${network}` 生成实验目录前缀，启动时自动追加时间戳。训练队列的独立状态与日志默认保存到 `/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training`。盲分离入口 `train_separation.py` 默认使用 SpatialNet、Hard_3D_ArrayA 和 HybridLoss，增强训练入口仍需绑定模型。
 
@@ -146,7 +153,7 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 ### 定向模型与旧版本参数
 
-`models/dse/` 中每个模型文件都包含完整的端到端实现。普通 2D 和逐 DOA 分离使用 `JNF_CORE.py`，当前 3D 训练入口使用 `SpatialNet_CORE_Lw_ablation_v3.py`，标准逐层融合版为 `SpatialNet_CORE_Lw.py`。选择消融时，在入口显式导入目标模型的 `CORE`（SCFusion 使用 `SCFusionJNF`），再填写该类的 `network_config`。原 `network` 字段仍用于实验命名。
+`models/dse/` 中每个模型文件都包含完整的端到端实现。当前 3D 提取入口使用标准逐层融合版 `SpatialNet_CORE_Lw.py`。普通 2D 和逐 DOA 分离入口分别使用 `JNF_CORE_ablation_v1.py` 和 `JNF_CORE_ablation.py`。选择消融时，在入口显式导入目标模型的 `CORE`（SCFusion 使用 `SCFusionJNF`），再填写该类的 `network_config`。原 `network` 字段仍用于实验命名。
 
 | 原模型 | 新脚本及等效配置 |
 | --- | --- |
