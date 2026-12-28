@@ -15,7 +15,7 @@ network_config:
   # 时频主干与定位输出
   variant: large  # 主干规格，large 在第 8 层后做时间池化
   time_pool: 5  # 每个输出帧合并的相邻 STFT 帧数
-  head: dpipd  # 独立定位使用直达声通道间相位差监督
+  head: dpipd  # 相位差 dpipd，large 另支持 sh_bottleneck 和 sh_direct
   max_sources: 5  # 每帧声源槽位数，覆盖 1 至 5 人混合
 
   # 显存与计算内核
@@ -25,20 +25,28 @@ network_config:
 data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayB
 exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayB
 
-length_in_seconds: 4  # 训练和验证默认从混合语音起点截取的时长，单位秒
-
 train_dataset:
-  split: train  # 对应 train/train.csv 和合成记录中的训练划分
-  length_in_seconds: ${length_in_seconds}  # 训练片段长度，单位秒
+  csv_path: ${data_root}/train/train.csv  # 对应索引 CSV 路径
+  sample_rate: 16000  # 音频采样率，单位 Hz
+  length_in_seconds: 4  # 截取片段长度，单位秒
+  random_start_point: false  # 训练是否随机裁剪；验证必须为 false
+  num_data_tot: 100000  # 从索引中使用的最大样本数
 
 validation_dataset:
-  split: valid  # 对应 valid/valid.csv 和合成记录中的验证划分
-  length_in_seconds: ${length_in_seconds}  # 验证片段长度，单位秒
+  csv_path: ${data_root}/valid/valid.csv  # 对应索引 CSV 路径
+  sample_rate: 16000  # 音频采样率，单位 Hz
+  length_in_seconds: 4  # 截取片段长度，单位秒
+  random_start_point: false  # 训练是否随机裁剪；验证必须为 false
 
 loss:
   sound_speed: 343.0  # 直达声相位差模板使用的声速，单位 m/s
-  elevation_range_deg: [0, 90]  # 仅定位评测折叠俯仰，搜索范围以度为单位
+
+decoder:
+  elevation_range_deg: [0, 90]  # 上半球定位网格的俯仰范围，单位为度
   presence_mse: 0.4  # 判定声源存在的模板匹配均方误差上限
+
+metrics:
+  tolerances_deg: [1, 2, 3, 4, 5, 10, 15, 20]  # 角度命中门限，5° 用于 F1 选优
 
 trainer:
   epochs: 250  # 完整训练 epoch 数
@@ -48,6 +56,8 @@ trainer:
   validation_batch_size: 4  # 每个进程的 validation batch size
   samples_per_epoch: 10000  # 每个 epoch 无放回抽取的 mixture 数
   clip_grad_norm: 3.0  # 梯度范数裁剪上限
+  keep_top_k: 3  # 验证损失与 F1@5° 分别保留前 3 名
+  checkpoint_interval_ratio: 0.1  # 按总轮数的 10% 保留周期权重
   precision: bf16  # 模型前向精度，可选 bf16 或 fp32
 
 optimizer:
@@ -59,16 +69,20 @@ optimizer:
   amsgrad: false  # 是否启用 AMSGrad
 
 scheduler:
-  type: warmup_cosine  # 从最低学习率线性预热，再按余弦衰减
+  type: warmup_cosine  # 与三维提取共用逐更新预热及余弦衰减
   warmup_ratio: 0.1  # warmup 占总 optimizer step 数的比例
   min_lr: 1.0e-06  # 最低学习率
 
 runtime:
-  device: cuda  # IPDNet2 的 Mamba 扫描使用 CUDA
+  device: cuda  # IPDNet2 的 Mamba 扫描要求 CUDA
   gpu_ids: [0, 1, 2, 3]  # 可见 GPU 编号列表
+  cpu_processes: 1  # CPU/Gloo 训练进程数
   cpu_threads: 4  # 每个进程的 CPU 计算线程数
   num_workers: 2  # 每个进程的数据读取 worker 数
   seed: 10  # 唯一根随机种子
   deterministic: false  # 是否严格使用确定性算子
-  resume_path: null  # 完整续训实验目录，不续训时为 null
-  log_interval: 50  # 主进程打印训练进度的微批间隔
+  resume_path: null  # 完整续训实验目录；不续训时为 null
+  init_checkpoint: null  # 新实验初始化权重，与 resume_path 互斥
+  log_interval: 5  # 训练和验证进度刷新的 step 间隔
+  tensorboard: true  # 是否保存 TensorBoard 曲线
+  auto_evaluate: true  # 完成训练后自动运行冻结的推理评估入口

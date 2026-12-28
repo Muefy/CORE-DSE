@@ -1,4 +1,4 @@
-"""使用 IPDNet2 训练三维声源定位模型。"""
+"""使用 IPDNet2 训练三维声源定位模型，支持直达声相位差和七阶球谐监督。"""
 
 import sys
 from pathlib import Path
@@ -13,15 +13,17 @@ import torch
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
-from utils.data.dataloader_localization import LocalizationDataset as Dataset
-from utils.losses.loss_localization import DPIPDLoss as Loss
+from utils.data.dataloader_localization import LocalizationDataset as Dataset, collate_localization as collate_batch
+from utils.losses.loss_localization import build_localization_loss as Loss
+from utils.tasks.task_localization import LocalizationTask as Task
 from utils.data.data_sampler import GlobalBatchSampler, ValidationBatchSampler
-from utils.training.localization_training_engine import LocalizationTrainingEngine as TrainingEngine, build_scheduler
-from utils.training.localization_workflow import launch_localization_training, load_localization_config
-from utils.training.optimizer_scheduler import create_optimizer
+from utils.evaluation.localization_metrics import LocalizationMetrics
+from utils.training.checkpoint_manager import load_model_weights
+from utils.training.optimizer_scheduler import OptimizerScheduler, create_optimizer
 from utils.training.random_seed import seed_worker
-from utils.training.training_config import configuration_path
-from utils.training.training_launcher import training_process
+from utils.training.training_config import configuration_path, load_training_config
+from utils.training.training_engine import TrainingEngine
+from utils.training.training_launcher import launch_training, training_process
 from utils.training.startup_logger import startup_span
 
 from models.ssl.IPDNet2 import IPDNet2 as Model
@@ -31,24 +33,14 @@ args = {
 }
 
 
-def run(rank, config, world_size, port, directory, mics, records):
+def run(rank, config, world_size, port):
     """在当前训练进程内组装数据、模型、优化器与引擎并执行训练。"""
     with training_process(rank, config, world_size, port) as device:
         runtime, trainer = config["runtime"], config["trainer"]
-        network = config["network_config"]
-        if trainer["precision"] == "bf16" and not torch.cuda.is_bf16_supported():
-            raise RuntimeError("当前卡不支持 BF16，请改为 fp32")
 
-        # 各进程复用主进程核验的几何记录，按 global batch 抽样并切分。
-        train_options, valid_options = config["train_dataset"], config["validation_dataset"]
-        train_dataset = Dataset(
-            data_root=config["data_root"], records=records[train_options["split"]],
-            network_config=network, **train_options,
-        )
-        valid_dataset = Dataset(
-            data_root=config["data_root"], records=records[valid_options["split"]],
-            network_config=network, **valid_options,
-        )
+        # 完整数据表由 Dataset 读取，按 global batch 抽样并切分到各进程。
+        train_dataset = Dataset(**config["train_dataset"])
+        valid_dataset = Dataset(**config["validation_dataset"])
         train_sampler = GlobalBatchSampler(
             train_dataset, trainer["global_batch_size"], trainer["micro_batch_size"],
             rank=rank, world_size=world_size,
@@ -60,7 +52,7 @@ def run(rank, config, world_size, port, directory, mics, records):
         train_generator = torch.Generator().manual_seed(runtime["seed"] + 10000 + rank)
         valid_generator = torch.Generator().manual_seed(runtime["seed"] + 20000 + rank)
         loader_options = {
-            "num_workers": runtime["num_workers"],
+            "num_workers": runtime["num_workers"], "collate_fn": collate_batch,
             "worker_init_fn": seed_worker, "pin_memory": device.type == "cuda",
             "persistent_workers": False,
         }
@@ -73,39 +65,41 @@ def run(rank, config, world_size, port, directory, mics, records):
             generator=valid_generator, **loader_options,
         )
 
-        # 各进程独立构造定位模板，仅对模型做 DDP 包装。
+        # 设备与随机流已初始化，模型和任务在本进程内创建。
         with startup_span("模型初始化", rank):
-            model = Model(**network).to(device)
-        loss = Loss(
-            mics, n_fft=network["n_fft"], sample_rate=network["sample_rate"],
-            max_sources=network["max_sources"], **config["loss"],
-        ).to(device)
+            model = Model(**config["network_config"]).to(device)
+            if runtime["init_checkpoint"]:
+                model.load_state_dict(load_model_weights(runtime["init_checkpoint"]), strict=True)
+        loss = Loss(config).to(device)
+        task = Task(model, loss, device=device, precision=trainer["precision"]).to(device)
         with startup_span("DDP包装", rank):
-            wrapped_model = DistributedDataParallel(
-                model, device_ids=[device.index],
-            ) if world_size > 1 else model
+            wrapped_task = DistributedDataParallel(
+                # 各进程独立构造相同的方向模板，避免逐批广播固定缓冲区。
+                task, device_ids=[device.index], broadcast_buffers=False,
+            ) if world_size > 1 else task
         optimizer = create_optimizer(model.parameters(), config["optimizer"])
-        scheduler = build_scheduler(
+        scheduler = OptimizerScheduler(
             optimizer, config["scheduler"], trainer["epochs"] * train_sampler.updates_per_epoch,
         )
+        metrics = LocalizationMetrics(**config["metrics"])
 
         # 引擎接收已组装的对象，统一执行循环、续训、保存及日志记录。
         engine = TrainingEngine(
-            config, model=model, wrapped_model=wrapped_model, loss=loss,
+            config, task=task, wrapped_task=wrapped_task,
             train_loader=train_loader, valid_loader=valid_loader,
-            optimizer=optimizer, scheduler=scheduler, directory=directory,
-            rank=rank, world_size=world_size, device=device,
+            optimizer=optimizer, scheduler=scheduler, metrics=metrics,
+            entry_path=__file__, rank=rank, world_size=world_size, device=device,
         )
         engine.fit()
 
 
 def main(config_path=None, overrides=None, replace_sections=None):
     """加载所选配置及外部覆盖，返回本次单进程或分布式启动结果。"""
-    config = load_localization_config(
-        args["config_path"] if config_path is None else config_path,
+    config = load_training_config(
+        args["config_path"] if config_path is None else config_path, Model, Dataset, Loss, "localization_3d",
         overrides=overrides, replace_sections=replace_sections,
     )
-    return launch_localization_training(run, config, entry_path=__file__)
+    return launch_training(run, config)
 
 
 if __name__ == "__main__":

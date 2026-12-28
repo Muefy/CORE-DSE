@@ -175,6 +175,10 @@ def prepared_training_metadata(config, directory):
             information = Path(directory) / "codes" / "experiment_info.json"
             indices = json.loads(information.read_text(encoding="utf-8")).get("data_indices", {}) if information.is_file() else {}
             with startup_span("数据索引准备"):
+                localization = None
+                if config["task"] == "localization_3d":
+                    from utils.data.dataloader_localization import prepare_localization_indices
+                    localization = prepare_localization_indices(config, indices)
                 for section, split in (("train_dataset", "train"), ("validation_dataset", "validation")):
                     options = config[section]
                     path = Path(options["csv_path"]).expanduser().resolve()
@@ -216,8 +220,11 @@ def prepared_training_metadata(config, directory):
                         details = {key: value for key, value in record.items() if key != "event"}
                         startup_event("路径校验", dataset=section, status=record["event"], **details)
 
-                    samples = read_metadata(path, task, num_data_tot=limit, progress_callback=progress,
-                                            target_type=target_type)
+                    if localization is not None:
+                        samples = localization.pop(str(path))
+                    else:
+                        samples = read_metadata(path, task, num_data_tot=limit, progress_callback=progress,
+                                                target_type=target_type)
                     if _source_state(path) != before:
                         raise ValueError(f"准备索引期间 CSV 已改变：{path}")
                     if annotations is not None and _source_state(annotation_path) != annotations["source_state"]:

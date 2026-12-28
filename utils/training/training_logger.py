@@ -24,6 +24,13 @@ _TENSORBOARD_TAGS = {
     "train_loss": "01_Loss/02_train_loss",
     "si_sdr": "02_Quality/01_si_sdr",
     "pesq": "02_Quality/02_pesq",
+    "f1_5deg": "02_Localization/01_f1_5deg",
+    "recall_5deg": "02_Localization/02_recall_5deg",
+    "precision_5deg": "02_Localization/03_precision_5deg",
+    "mae_matched_5deg": "02_Localization/04_mae_matched_5deg",
+    "mae_unthresholded_deg": "02_Localization/05_mae_unthresholded_deg",
+    "mdr": "02_Localization/06_mdr",
+    "far": "02_Localization/07_far",
     "lr": "04_Optimization/01_lr",
     "grad_norm": "04_Optimization/02_grad_norm",
     "epoch_seconds": "06_Timing/01_epoch_seconds",
@@ -32,7 +39,7 @@ _TENSORBOARD_TAGS = {
 }
 _TENSORBOARD_HEADS = ("ce", "layer_1", "layer_2", "layer_3", "layer_4", "layer_5", "layer_6")
 _TENSORBOARD_BREAKDOWNS = {"by_num_speakers": "01_num_speakers", "by_target_count": "02_target_count"}
-_TENSORBOARD_GROUP_METRICS = ("loss", "si_sdr", "pesq")
+_TENSORBOARD_GROUP_METRICS = ("loss", "si_sdr", "pesq", "f1_5deg", "mae_unthresholded_deg")
 
 
 def _plain_value(value):
@@ -76,6 +83,8 @@ def _tensorboard_tag(name, probe=False):
         if probe and name in {"valid_loss", "train_loss"}:
             tag = tag.replace("valid_loss", "valid_mse_total").replace("train_loss", "train_mse_total")
         return tag
+    if name.startswith(("f1_", "recall_", "precision_")) and name.endswith("deg"):
+        return f"02_Localization/08_tolerance/{name}"
     parts = name.split("/")
     if len(parts) != 3:
         return None
@@ -144,6 +153,9 @@ def _console_epoch_summary(record, rankings):
         ("valid_loss", "验证 MSE 合计" if probe else "验证 loss", 4, ""),
         ("pesq", "PESQ", 3, ""),
         ("si_sdr", "SI-SDR", 2, " dB"),
+        ("f1_5deg", "F1@5°", 4, ""),
+        ("mae_matched_5deg", "命中 MAE@5°", 2, "°"),
+        ("mae_unthresholded_deg", "无门限 MAE", 2, "°"),
     ]
     parts.extend(f"{label} {_metric_text(record[key], decimals, unit)}"
                  for key, label, decimals, unit in metrics if key in record)
@@ -154,6 +166,8 @@ def _console_epoch_summary(record, rankings):
         else:
             best = []
             for key, label, decimals, unit in (("loss", "验证 loss", 4, ""), *metrics[2:]):
+                if key not in rankings:
+                    continue
                 entries = rankings[key]
                 best.append((label, entries[0] if entries else None, "score", decimals, unit))
         refreshed = [
@@ -382,7 +396,8 @@ class TrainingLogger:
                 self.history_fields.append(key)
         self._write_history()
         summary = [f"epoch={epoch}"]
-        for key in ("train_loss", "valid_loss", "pesq", "si_sdr", "lr", "epoch_seconds"):
+        for key in ("train_loss", "valid_loss", "pesq", "si_sdr", "f1_5deg", "mae_matched_5deg",
+                    "mae_unthresholded_deg", "lr", "epoch_seconds"):
             if key in record:
                 summary.append(f"{key}={_format_value(record[key])}")
         if rankings is not None:
@@ -390,7 +405,9 @@ class TrainingLogger:
                 for name, item in rankings["heads"].items():
                     summary.append(f"{name}-MSE-best=epoch{item['epoch']}")
             else:
-                for metric in ("loss", "pesq", "si_sdr"):
+                for metric in ("loss", "pesq", "si_sdr", "f1_5deg"):
+                    if metric not in rankings:
+                        continue
                     entries = rankings[metric]
                     summary.append(f"{metric}-best=epoch{entries[0]['epoch']}" if entries else f"{metric}-best=无")
         self.logger.info(" | ".join(summary))

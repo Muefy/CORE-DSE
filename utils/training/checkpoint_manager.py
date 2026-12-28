@@ -1,4 +1,4 @@
-"""按可配置总轮次比例原子保存周期权重、三榜与完整进度，标记当前 LOSS-best。"""
+"""按任务保留各指标榜单、周期权重与完整进度，标记当前 LOSS-best。"""
 
 import copy
 import json
@@ -16,6 +16,7 @@ import torch
 
 
 METRICS = ("loss", "pesq", "si_sdr")
+LOCALIZATION_METRICS = ("loss", "f1_5deg")
 WEIGHT_PATTERN = re.compile(r"(?:best_)?model_epoch_(\d+)\.tar")
 TEMPORARY_PATTERN = re.compile(
     r"\.(?:progress\.tar|rankings\.json|(?:best_)?model_epoch_\d+\.tar)\.[0-9a-f]{32}\.tmp"
@@ -79,14 +80,15 @@ def _weight_path(directory, filename):
     return result
 
 
-def _empty_rankings():
-    """建立三个独立榜单、周期权重和最终 LOSS-best 的空记录。"""
-    return {**{metric: [] for metric in METRICS}, "periodic": [], "best": None, "updated_epoch": 0}
+def _empty_rankings(task=None):
+    """语音保留原三榜，定位按验证损失和 F1@5° 分榜。"""
+    metrics = LOCALIZATION_METRICS if task == "localization_3d" else METRICS
+    return {**{metric: [] for metric in metrics}, "periodic": [], "best": None, "updated_epoch": 0}
 
 
 def _weight_entries(rankings):
     """遍历共享权重池的全部引用，兼容旧断点没有周期权重的情况。"""
-    for name in (*METRICS, "periodic"):
+    for name in (*METRICS, "f1_5deg", "periodic"):
         yield from rankings.get(name, [])
 
 
@@ -94,7 +96,7 @@ class CheckpointManager:
     """管理每项指标前 K 名、周期权重及最新完整训练状态。"""
 
     def __init__(self, experiment_dir, keep_top_k=3, checkpoint_dir=None, *, total_epochs=None,
-                 checkpoint_interval_ratio=0.1):
+                 checkpoint_interval_ratio=0.1, task=None):
         """按总轮次比例向上取整生成周期轮次，始终包含最后一轮，仅读取时可省略总轮次。"""
         self.experiment_dir = Path(experiment_dir).resolve()
         root = self.experiment_dir / "checkpoints"
@@ -124,14 +126,14 @@ class CheckpointManager:
             self.periodic_epochs.add(total_epochs)
         self.progress_path = self.directory / "progress.tar"
         self.rankings_path = self.directory / "rankings.json"
-        self.rankings = _empty_rankings()
+        self.rankings = _empty_rankings(task)
         self.last_epoch = 0
 
     def _candidate_rankings(self, epoch, scores):
-        """更新三榜与周期权重，同分时优先保留更早的 epoch。"""
+        """更新任务榜单与周期权重，同分时优先保留更早的 epoch。"""
         rankings = copy.deepcopy(self.rankings)
         filename = f"model_epoch_{epoch:03d}.tar"
-        for metric in METRICS:
+        for metric in LOCALIZATION_METRICS if "f1_5deg" in rankings else METRICS:
             score = scores.get(metric)
             if score is None:
                 continue
@@ -259,7 +261,7 @@ def resolve_checkpoint(experiment_dir, metric="loss", rank=1, checkpoint_dir=Non
     location = Path(experiment_dir).expanduser().resolve()
     if location.is_file():
         return location
-    if metric not in METRICS:
+    if metric not in METRICS and metric not in LOCALIZATION_METRICS:
         raise ValueError(f"未知榜单：{metric}")
     rank = int(rank)
     if rank < 1:
@@ -279,6 +281,8 @@ def resolve_checkpoint(experiment_dir, metric="loss", rank=1, checkpoint_dir=Non
         rankings = torch.load(progress_path, map_location="cpu", weights_only=False)["rankings"]
     else:
         rankings = read_json(directory / "rankings.json")
+    if metric not in rankings:
+        raise ValueError(f"本实验没有 {metric} 榜")
     entries = rankings[metric]
     if len(entries) < rank:
         raise ValueError(f"{metric} 榜只有 {len(entries)} 项，无法读取第 {rank} 名")

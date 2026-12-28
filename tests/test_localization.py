@@ -12,9 +12,11 @@ import soundfile as sf
 import torch
 
 from models.ssl.IPDNet2 import IPDNet2, IPDNet2ComplexityProfiler
-from scripts.training.train_3D_ssl import build_scheduler
 from utils.data.dataloader_localization import LocalizationDataset, load_localization_data
-from utils.losses.loss_localization import DPIPDLoss, SHLoss, to_array_doa
+from utils.evaluation.localization_metrics import LocalizationMetrics
+from utils.inference.localization_decoder import build_localization_decoder, to_array_doa
+from utils.losses.loss_localization import DPIPDLoss, SHLoss, build_localization_loss
+from utils.training.optimizer_scheduler import OptimizerScheduler
 
 
 MICS = [[0.02, 0.02, 0.], [-0.02, 0.02, 0.], [-0.02, -0.02, 0.], [0.02, -0.02, 0.]]
@@ -42,12 +44,15 @@ class LocalizationTest(unittest.TestCase):
             sf.write(root / "train/mix.wav", np.zeros((320, 4)), 16000)
             opts = dict(max_sources=5, n_channels=4, sample_rate=16000)
             mics, records = load_localization_data(root, ["train"], opts, 343.)
-            item = LocalizationDataset(root, "train", records["train"], opts, .02)[0]
-            self.assertEqual(item["waveform"].shape, (320, 4))
+            item = LocalizationDataset(
+                csv_path=root / "train/train.csv", num_channels=4, max_sources=5, sample_rate=16000,
+                length_in_seconds=.02, records=records["train"],
+            )[0]
+            self.assertEqual(item["mixture"].shape, (4, 320))
             self.assertEqual(item["target_index"], 1)
             np.testing.assert_allclose(mics, MICS)
             np.testing.assert_array_equal(item["xyz"][:2], [[0, 1, -1], [-1, 0, 0]])
-            np.testing.assert_allclose(to_array_doa(torch.tensor(item["doa"][:2])), [[0, 45], [270, 0]])
+            np.testing.assert_allclose(to_array_doa(item["doa"][:2]), [[0, 45], [270, 0]])
             with self.assertRaises(ValueError):
                 load_localization_data(root, ["train"], dict(opts, max_sources=1), 343.)
 
@@ -83,14 +88,126 @@ class LocalizationTest(unittest.TestCase):
         report = loss.doa_report(loss.doa_totals(q, doa, count))
         self.assertEqual(report["f1_at_deg"]["5"], 1.)
 
+    def test_three_heads(self):
+        """三种输出头均使用五槽和完整俯仰范围，独立解码与验证解码一致。"""
+        config = {
+            "network_config": dict(n_fft=32, sample_rate=16000, max_sources=5),
+            "decoder": dict(elevation_range_deg=[0, 90], presence_mse=.4),
+            "array_geometry": MICS, "loss": dict(sound_speed=343.),
+        }
+        for head in ("dpipd", "sh_bottleneck", "sh_direct"):
+            with self.subTest(head=head):
+                config["network_config"]["head"] = head
+                loss = build_localization_loss(config)
+                decoder = build_localization_decoder(config)
+                self.assertEqual(len(decoder.angles), 32401)
+                if head == "dpipd":
+                    self.assertEqual(loss.reference_key, "xyz")
+                    # 直接取已知方向的远场模板，避免近场路程差的偏移。
+                    estimate = decoder.templates[80 * 360 + 243].reshape(1, 1, 1, 3, 16, 2)
+                    estimate = estimate.expand(1, 1, 5, 3, 16, 2).clone()
+                else:
+                    self.assertEqual(loss.reference_key, "doa")
+                    doa = torch.tensor([[[63., 80.]]]).expand(1, 5, 2)
+                    estimate = loss.targets(doa, torch.tensor([5]))[:, None]
+                estimate[:, :, 0] = decoder.empty
+                located, detected, residual, empty = decoder(estimate)
+                torch.testing.assert_close((located, detected), loss.decode(estimate))
+                self.assertEqual(detected[0, 0].tolist(), [False, True, True, True, True])
+                torch.testing.assert_close(located[0, 0, 4], torch.tensor([63., 80.]))
+                self.assertAlmostEqual(residual[0, 0, 4].item(), 0., places=5)
+                self.assertEqual(empty[0, 0, 0].item(), 0.)
+
+    def test_valid_frames(self):
+        """批内各样本分别归一化，填充帧不影响损失和梯度。"""
+        loss = SHLoss(max_sources=1, elevation_range_deg=(0., 10.))
+        doa = torch.tensor([[[90., 1.]], [[-30., 5.]]])
+        count = torch.tensor([1, 1])
+        prediction = loss.targets(doa, count)[:, None].repeat(1, 2, 1, 1)
+        prediction[:, 1] = 0.
+        prediction.requires_grad_()
+        values = loss(prediction, doa, count, valid_frames=torch.tensor([1, 2]), reduction="none")
+        torch.testing.assert_close(values, torch.tensor([0., .25]))
+        values.sum().backward()
+        self.assertEqual(prediction.grad[0, 1].abs().sum().item(), 0.)
+        self.assertGreater(prediction.grad[1, 1].abs().sum().item(), 0.)
+
     def test_schedule(self):
-        """核对首步、预热结束及余弦衰减终值。"""
-        opt = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))], lr=.001)
-        sched = build_scheduler(opt, dict(type="warmup_cosine", warmup_ratio=.1, min_lr=1.e-6), 250000)
-        multiplier = sched.lr_lambdas[0]
-        self.assertAlmostEqual(opt.param_groups[0]["lr"], .000001)
-        self.assertAlmostEqual(multiplier(25000), 1.)
-        self.assertAlmostEqual(multiplier(250000), .001)
+        """核对公共调度器的首次更新、预热峰值、断点恢复及余弦衰减终值。"""
+        opt = torch.optim.Adam([torch.nn.Parameter(torch.zeros(1))], lr=.001)
+        settings = dict(type="warmup_cosine", warmup_ratio=.1, min_lr=1.e-6)
+        sched = OptimizerScheduler(opt, settings, 312500)
+        self.assertAlmostEqual(opt.param_groups[0]["lr"], 3.2e-8, places=14)
+        state = sched.state_dict()
+        for update, expected in ((31250, .001), (312500, 1.e-6)):
+            sched.load_state_dict(dict(state, completed_updates=update - 2))
+            sched.step_update()
+            self.assertAlmostEqual(opt.param_groups[0]["lr"], expected, places=14)
+
+
+class LocalizationMetricsTest(unittest.TestCase):
+    """核对一对一匹配、有效帧、人数统计和跨样本汇总。"""
+
+    def test_matching(self):
+        """跨零点的命中误差与未截断大误差分别计算，排除最后一个无效帧。"""
+        metrics = LocalizationMetrics()
+        doa = torch.tensor([[[359., 0.], [180., 0.]]])
+        observed = torch.tensor([[[[225., 0.], [1., 0.]], [[1., 0.], [359., 0.]]]])
+        record = metrics.update(observed, torch.ones((1, 2, 2), dtype=torch.bool), doa,
+                                torch.tensor([2]), valid_frames=torch.tensor([1]))
+        self.assertEqual(record["valid_frames"], 1)
+        self.assertEqual(record["matched_pairs"], 2)
+        self.assertEqual(record["f1_5deg"], .5)
+        self.assertEqual(record["error_gt_30deg"], .5)
+        for key in ("mae_unthresholded_deg", "median_deg"):
+            self.assertAlmostEqual(record[key], 23.5)
+        self.assertAlmostEqual(record["mae_matched_5deg"], 2.)
+        self.assertAlmostEqual(record["azimuth_mae_matched_5deg"], 2.)
+
+    def test_aggregation(self):
+        """比较按卡求和与逐样本复评，避免用每条 F1 的平均代替全量 F1。"""
+        metrics = LocalizationMetrics()
+        doa = torch.tensor([[[0., 0.], [0., 0.], [0., 0.]], [[0., 0.], [30., 0.], [60., 0.]]])
+        observed = doa[:, None].clone()
+        observed[0, 0, 0, 0] = 5.
+        mask = torch.tensor([[[True, False, False]], [[False, False, False]]])
+        count = torch.tensor([1, 3])
+        rows = metrics.totals(observed, mask, doa, count, reduction="none")
+        for i in range(2):
+            subset = slice(i, i + 1)
+            part = LocalizationMetrics().update(observed[subset], mask[subset], doa[subset], count[subset])
+            metrics.merge(part)
+        self.assertIsNone(part["mae_unthresholded_deg"])
+        self.assertIsNone(part["precision_5deg"])
+        scores = metrics.compute()
+        for key, value in metrics.report(rows.sum(0)).items():
+            self.assertEqual(scores[key], value)
+        self.assertEqual(scores["f1_5deg"], .4)
+        self.assertEqual(scores["f1_3deg"], 0.)
+        self.assertEqual(scores["count_mae"], 1.5)
+        self.assertAlmostEqual(scores["p95_deg"], 5.)
+
+    def test_long_recording(self):
+        """跨块匹配长录音时不重复计数，也不把尾部填充帧算入评分。"""
+        doa = torch.tensor([[[0., 0.]]])
+        observed = doa[:, None].expand(1, 1100, 1, 2)
+        valid = torch.ones(1, 1100, 1, dtype=torch.bool)
+        row = LocalizationMetrics().update(observed, valid, doa, torch.tensor([1]), torch.tensor([523]))
+        self.assertEqual(row["matched_pairs"], 523)
+        self.assertEqual(row["valid_frames"], 523)
+        self.assertEqual(row["f1_5deg"], 1.)
+
+    def test_duplicate_predictions(self):
+        """两个相邻预测不能同时命中同一真值，非配对预测计入误检。"""
+        doa = torch.tensor([[[0., 0.], [0., 0.]]])
+        observed = torch.tensor([[[[-2., 0.], [1., 0.]]]])
+        valid = torch.tensor([[[True, True]]])
+        record = LocalizationMetrics().update(observed, valid, doa, torch.tensor([1]))
+        self.assertEqual(record["recall_5deg"], 1.)
+        self.assertEqual(record["precision_5deg"], .5)
+        self.assertEqual(record["far"], 1.)
+        self.assertEqual(record["matched_pairs"], 1)
+        self.assertAlmostEqual(record["mae_unthresholded_deg"], 1.)
 
 
 @unittest.skipUnless(find_spec("mamba_ssm") and find_spec("ptflops"), "复杂度统计需 mamba_ssm 和 ptflops")

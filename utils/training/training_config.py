@@ -176,6 +176,57 @@ def validate_resume_target_type(config, saved):
         raise ValueError("续训的 target_type 与原实验不一致，请新建实验")
 
 
+def _validate_localization(config, project_root):
+    """核对定位监督、阵列模板、角度统计和训练精度。"""
+    network, trainer = config["network_config"], config["trainer"]
+    config["data_root"] = _resolve_path(config["data_root"], project_root, "data_root")
+    if config["runtime"]["device"] != "cuda" or trainer["precision"] not in ("bf16", "fp32"):
+        raise ValueError("IPDNet2 使用 CUDA，precision 须为 bf16 或 fp32")
+    if trainer["samples_per_epoch"] % trainer["global_batch_size"]:
+        raise ValueError("每轮抽样数须能被全局批量整除")
+    for field in ("max_sources", "sample_rate", "n_fft", "hop_length", "time_pool"):
+        if type(network.get(field)) is not int or network[field] < 1:
+            raise ValueError(f"network_config.{field} 必须为正整数")
+    if network["max_sources"] > 5 or network["n_channels"] < 2:
+        raise ValueError("定位至少需要两通道，支持 1 至 5 个槽位")
+    head = network.get("head")
+    if head not in ("dpipd", "sh_bottleneck", "sh_direct"):
+        raise ValueError("定位输出头须为 dpipd、sh_bottleneck 或 sh_direct")
+    if head != "dpipd" and network.get("variant") != "large":
+        raise ValueError("球谐输出头仅支持 large 模型")
+    speed, threshold = config["loss"]["sound_speed"], config["decoder"]["presence_mse"]
+    if type(speed) not in (int, float) or speed <= 0:
+        raise ValueError("定位声速必须为正数")
+    if type(threshold) not in (int, float) or threshold < 0:
+        raise ValueError("presence_mse 须为非负数")
+    limits = config["decoder"]["elevation_range_deg"]
+    if (not isinstance(limits, list) or len(limits) != 2 or any(type(x) not in (int, float) for x in limits)
+            or not 0 <= limits[0] < limits[1] <= 90):
+        raise ValueError("定位俯仰范围须满足 0 ≤ 下限 < 上限 ≤ 90")
+    angles = config["metrics"]["tolerances_deg"]
+    if (not isinstance(angles, list) or any(type(x) is not int or not 1 <= x <= 180 for x in angles)
+            or angles != sorted(set(angles)) or 5 not in angles):
+        raise ValueError("tolerances_deg 须为严格递增的 1 至 180 度整数列表，并包含 5 度")
+
+
+def _bind_localization_dataset(config, options, section):
+    """将槽位和采样率与模型对齐，拒绝无效的定位片段。"""
+    network = config["network_config"]
+    if not options.get("csv_path") or "records" in options:
+        raise ValueError(f"{section} 必须指定 csv_path，几何记录由训练入口准备")
+    if options.get("sample_rate") != network["sample_rate"]:
+        raise ValueError(f"{section} 采样率与模型不符")
+    if options.setdefault("max_sources", network["max_sources"]) != network["max_sources"]:
+        raise ValueError(f"{section} 槽位数与模型不符")
+    limit = options.get("num_data_tot")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError(f"{section}.num_data_tot 必须为正整数或 null")
+    seconds = options.get("length_in_seconds", 4)
+    minimum = max(network["n_fft"] // 2 + 1, (network["time_pool"] - 1) * network["hop_length"])
+    if type(seconds) not in (int, float) or round(seconds * network["sample_rate"]) < minimum:
+        raise ValueError(f"{section} 至少需要 {minimum} 个采样点")
+
+
 def load_training_config(
     path, model_class, dataset_class, loss_class, expected_task,
     overrides=None, replace_sections=None,
@@ -200,6 +251,10 @@ def load_training_config(
     optional = {"data_root", "exp_root", "target_type"}
     required = {"network", "network_config", "task", "exp_info", "trainer", "runtime",
                 "optimizer", "scheduler", "loss", "train_dataset", "validation_dataset"}
+    localization = expected_task == "localization_3d"
+    if localization:
+        required.update({"data_root", "decoder", "metrics"})
+        optional = {"exp_root", "array_geometry"}
     unknown = set(config) - required - optional
     missing = required - set(config)
     if unknown:
@@ -215,6 +270,11 @@ def load_training_config(
         "runtime": {"device", "gpu_ids", "cpu_processes", "num_workers", "seed", "deterministic", "resume_path", "init_checkpoint", "log_interval", "tensorboard", "cpu_threads", "auto_evaluate"},
         "scheduler": {"type", "warmup_ratio", "min_lr", "factor", "patience", "threshold", "threshold_mode", "cooldown", "eps"},
     }
+    if localization:
+        schemas["trainer"].add("precision")
+        schemas["loss"] = {"sound_speed"}
+        schemas["decoder"] = {"elevation_range_deg", "presence_mse"}
+        schemas["metrics"] = {"tolerances_deg"}
     for section, keys in schemas.items():
         if not isinstance(config[section], dict):
             raise ValueError(f"{section} 必须是映射")
@@ -296,7 +356,10 @@ def load_training_config(
     if type(channels) is not int or channels < 1:
         raise ValueError("network_config.n_channels 必须显式为正整数")
     validate_constructor(model_class, config["network_config"], "模型")
-    validate_constructor(loss_class, config["loss"], "损失")
+    if localization:
+        _validate_localization(config, project_root)
+    else:
+        validate_constructor(loss_class, config["loss"], "损失")
     for section, train in (("train_dataset", True), ("validation_dataset", False)):
         options = config[section]
         if target_type is None:
@@ -314,7 +377,16 @@ def load_training_config(
             options["csv_path"] = _resolve_path(options["csv_path"], project_root, f"{section}.csv_path")
         if options["num_channels"] != channels:
             raise ValueError(f"{section} 通道数与模型不符")
+        if localization:
+            _bind_localization_dataset(config, options, section)
         validate_constructor(dataset_class, options, section)
     if config["train_dataset"].get("sample_rate", 16000) != config["validation_dataset"].get("sample_rate", 16000):
         raise ValueError("训练和验证采样率必须一致")
+    if localization:
+        from utils.data.dataloader_localization import bind_array_geometry
+        train = Path(config["train_dataset"]["csv_path"])
+        valid = Path(config["validation_dataset"]["csv_path"])
+        if train.parent.name == valid.parent.name:
+            raise ValueError("定位训练和验证必须使用不同划分")
+        bind_array_geometry(config)
     return config

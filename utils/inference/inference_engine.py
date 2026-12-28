@@ -153,10 +153,17 @@ def _run_worker(entry, model_class, probe_class, expected_task, spec):
             actual = f"{model_class.__module__}.{model_class.__qualname__}"
             if metadata.get("task", expected_task) != expected_task or metadata.get("model_class", actual) != actual:
                 raise ValueError("权重任务或模型与冻结入口不一致")
-            model.load_state_dict(checkpoint["model"], strict=True)
+            weights = checkpoint if expected_task == "localization_3d" and "model" not in checkpoint else checkpoint["model"]
+            model.load_state_dict(weights, strict=True)
+            del weights
             model.eval()
             del checkpoint
             adapter = None
+        if expected_task == "localization_3d":
+            from utils.inference.localization_decoder import build_localization_decoder
+            from utils.inference.localization_output import localize_sample
+
+            decoder = build_localization_decoder({**train, "decoder": config["decoder"]}).to(device)
         write_json(spec["ready_file"], {"status": "ready"})
         while not Path(spec["start_file"]).is_file():
             time.sleep(0.05)
@@ -167,6 +174,13 @@ def _run_worker(entry, model_class, probe_class, expected_task, spec):
             for sample in samples:
                 order_by_reference = expected_task == "separation" and len(sample["target_paths"]) > 1
                 mixture, targets = read_sample(sample, dataset, load_targets=order_by_reference)
+                stem = spec["audio_stems"][dataset["name"]][sample["sample_id"]]
+                if expected_task == "localization_3d":
+                    folder = Path(spec["run_dir"]) / dataset["name"] / output_directory("model")
+                    row = localize_sample(model, decoder, mixture, sample, device, folder, stem, config["output"])
+                    records[dataset["name"]]["model"].append(row)
+                    counter.write(b"\x01")
+                    continue
                 if adapter is None:
                     outputs = {"model": _forward(model, mixture, sample, expected_task, device)}
                 else:
@@ -177,7 +191,6 @@ def _run_worker(entry, model_class, probe_class, expected_task, spec):
                     with torch.inference_mode():
                         values = adapter.forward_outputs(torch.from_numpy(mixture).unsqueeze(0).to(device), query, config["output_names"])
                     outputs = {name: value.detach().cpu().float().numpy() for name, value in values.items()}
-                stem = spec["audio_stems"][dataset["name"]][sample["sample_id"]]
                 for name, prediction in outputs.items():
                     folder = Path(spec["run_dir"]) / dataset["name"] / output_directory(name) / "audio"
                     records[dataset["name"]][name].extend(save_prediction_audio(folder, stem, sample, prediction, targets))
@@ -352,6 +365,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                 or dse_worker_output not in {"model", "model_output"}):
             raise ValueError("当前协调器只支持同任务冻结模型，或 DSE 模型的逐 DOA 推理")
     config, train, information = load_inference_config(experiment, config_path, training_task, overrides, replacements)
+    localization = task == "localization_3d"
     extraction_to_doa = task == "doa_separation" and training_task in DSE_TASKS
     if extraction_to_doa and config["output_names"] != ["model"]:
         raise ValueError("兼容 DSE 协调器只支持 output_names: [model]")
@@ -377,6 +391,8 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
     definitions = {name: {"task": task, "model_class": information["model_class"], "network_config": train["network_config"],
         "artifacts": branch_artifacts(artifacts, name), "count_conditioned": conditioned,
         "runtime": {key: config["runtime"][key] for key in ("seed", "deterministic")}} for name in config["output_names"]}
+    if localization:
+        definitions["model"].update(array_geometry=train["array_geometry"], sound_speed=train["loss"]["sound_speed"])
     if extraction_to_doa:
         definitions["model"]["training_task"] = training_task
     identities = {dataset["name"]: input_identity(dataset, samples, task, conditioned) for dataset, samples in datasets}
@@ -393,7 +409,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                 continue
             previous.update(confirmed)
             reused.add(dataset["name"])
-    devices = _devices(config)
+    devices = [] if localization and config["mode"] == "evaluate" else _devices(config)
     states = {}
     for dataset, samples in datasets:
         folder = run / dataset["name"]
@@ -432,7 +448,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
         for dataset, _ in datasets:
             info = states[dataset["name"]]
             write_json(run / dataset["name"] / "run.json", info)
-            if summarize:
+            if summarize and not localization:
                 rebuild_summary(run / dataset["name"], dataset["name"], info["outputs"])
             selected.extend(info["outputs"][name] for name in config["output_names"])
         status = "completed" if all(item["status"] == "completed" for item in selected) else "running"
@@ -484,6 +500,18 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                             worker_folder = f"{output}_output" if dse_worker_output == "model_output" else output
                             staged = _staged_dse_output(staging / name, worker_folder, rows, samples,
                                                         task=task, dataset=dataset, use_sample_ids=use_sample_ids)
+                        if localization:
+                            from utils.inference.localization_output import publish_localization
+
+                            previous[name][output] = publish_localization(staged, run / name / output_folder, rows, samples)
+                            states[name]["outputs"][output].update(
+                                inference_status="completed", prediction_naming="localization_npz",
+                                # 保存原始预测后可以在复评时重新搜索方向，否则只能复用原网格。
+                                fixed_elevation_range_deg=(None if config["output"]["save_raw_predictions"]
+                                                           else config["decoder"]["elevation_range_deg"]),
+                                manifest_sha256=file_sha256(run / name / output_folder / "outputs.csv"),
+                            )
+                            continue
                         indexed = publish_output(staged, run / name / output_folder, rows, samples)
                         previous[name][output] = indexed
                         states[name]["outputs"][output].update(inference_status="completed",
@@ -491,7 +519,24 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                             manifest_sha256=file_sha256(run / name / output_folder / "outputs.csv"),
                             prediction_counts={sample_id: entries[0]["prediction_count"] for sample_id, entries in indexed.items()})
                 publish("prediction_complete")
-        if config["mode"] == "infer":
+        if localization:
+            from utils.evaluation.localization_evaluation import evaluate_localization, write_localization_summary
+
+            for dataset, samples in datasets:
+                name = dataset["name"]
+                state = states[name]["outputs"]["model"]
+                if config["mode"] != "infer":
+                    state["evaluation_status"] = "running"
+                    publish("evaluate")
+                    progress.start("evaluate", dataset, len(samples))
+                    summary = evaluate_localization(run / name, dataset, samples, previous[name]["model"],
+                                                    config, train, progress.evaluated_sample)
+                    state.update(evaluation_status="completed", metric_metadata=summary)
+                else:
+                    state.pop("metric_metadata", None)
+                    write_localization_summary(run / name, name)
+                state.update(status="completed", finished_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+        elif config["mode"] == "infer":
             for dataset, samples in datasets:
                 info = states[dataset["name"]]
                 for output in config["output_names"]:

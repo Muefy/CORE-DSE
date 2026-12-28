@@ -1,4 +1,4 @@
-"""执行公共训练循环及完整 epoch 恢复，盲分离验证指标与测试统一按 SI-SDR 配对。"""
+"""执行公共训练循环和完整 epoch 恢复，分别汇总波形任务和声源定位的验证指标。"""
 
 import contextlib
 import hashlib
@@ -55,6 +55,7 @@ class TrainingEngine:
         self.config, self.rank, self.world_size, self.device = config, rank, world_size, device
         self._first_batch_reported = False
         self.trainer, self.runtime = config["trainer"], config["runtime"]
+        self.localization = config["task"] == "localization_3d"
         self.task, self.wrapped = task, wrapped_task
         self.train_loader, self.valid_loader = train_loader, valid_loader
         self.train_dataset, self.valid_dataset = train_loader.dataset, valid_loader.dataset
@@ -68,7 +69,8 @@ class TrainingEngine:
             raise ValueError("训练采样器与配置的梯度累积次数不一致")
         if any(generator is None for generator in self.generators):
             raise ValueError("训练和验证 DataLoader 均须提供独立的 generator")
-        model_class, loss_class = type(task.model), type(task.loss_function)
+        model_class = type(task.model)
+        loss_class = task.loss_factory if self.localization else type(task.loss_function)
         self.identity = {
             "schema": 2, "model": f"{model_class.__module__}.{model_class.__qualname__}",
             "network_config": config["network_config"], "task": config["task"],
@@ -83,6 +85,9 @@ class TrainingEngine:
             "train_dataset": _dataset_identity(self.train_dataset, config["train_dataset"]),
             "validation_dataset": _dataset_identity(self.valid_dataset, config["validation_dataset"]),
         }
+        if self.localization:
+            self.identity.update(array_geometry=config["array_geometry"], decoder=config["decoder"],
+                                 metrics=config["metrics"], precision=self.trainer["precision"])
         if stage is not None:
             self.identity.update(stage=stage, workflow_identity=workflow_identity)
         resume = bool(self.runtime["resume_path"])
@@ -94,7 +99,7 @@ class TrainingEngine:
         checkpoint_dir = self.experiment_dir / "checkpoints" / stage if stage else None
         self.checkpoints = CheckpointManager(
             self.experiment_dir, keep_top_k=self.trainer["keep_top_k"], checkpoint_dir=checkpoint_dir,
-            total_epochs=self.trainer["epochs"],
+            total_epochs=self.trainer["epochs"], task=config["task"],
             checkpoint_interval_ratio=self.trainer.get("checkpoint_interval_ratio", 0.1),
         )
         if stage is not None:
@@ -151,7 +156,7 @@ class TrainingEngine:
         self.sampler.set_epoch(epoch)
         self.wrapped.train()
         self.optimizer.zero_grad(set_to_none=True)
-        total_loss, count, target_queries = 0.0, 0, 0
+        total_loss, count, targets = 0.0, 0, 0
         gradient_norm, used_lr = None, self.optimizer.param_groups[0]["lr"]
         clipped_updates, completed_updates = 0, 0
         total_steps = len(self.train_loader)
@@ -186,7 +191,7 @@ class TrainingEngine:
                 (losses.mean() / self.accumulation).backward()
             total_loss += losses.detach().double().sum().item()
             count += len(losses)
-            target_queries += len(losses) * get_target_count(batch)
+            targets += int(batch["count"].sum()) if self.localization else len(losses) * get_target_count(batch)
             if update:
                 norm = torch.nn.utils.clip_grad_norm_(self.task.model.parameters(), self.trainer["clip_grad_norm"])
                 require_finite(norm, self.device, f"梯度epoch={epoch}")
@@ -199,11 +204,12 @@ class TrainingEngine:
                 clipped_updates += gradient_norm > self.trainer["clip_grad_norm"]
             if step % self.runtime["log_interval"] == 0 or step == total_steps:
                 show_progress(step)
-        totals = gather_objects((total_loss, count, target_queries))
+        totals = gather_objects((total_loss, count, targets))
         loss = sum(row[0] for row in totals) / sum(row[1] for row in totals)
+        target_key = "train_sources" if self.localization else "train_target_queries"
         return {"train_loss": loss, "lr": used_lr, "grad_norm": gradient_norm,
                 "train_samples": sum(row[1] for row in totals),
-                "train_target_queries": sum(row[2] for row in totals),
+                target_key: sum(row[2] for row in totals),
                 "dropped_samples": self.sampler.dropped_count,
                 "train_seconds": time.perf_counter() - started}
 
@@ -211,7 +217,8 @@ class TrainingEngine:
     def _validate_epoch(self, epoch):
         """无重复验证，盲分离的损失与指标分别使用训练损失和 SI-SDR 配对。"""
         self.task.eval()
-        synchronize_buffers(self.task)
+        # 定位模板由各卡按同一几何独立生成，只需同步模型缓冲区。
+        synchronize_buffers(self.task.model if self.localization else self.task)
         self.valid_dataset.set_epoch(0)
         records = []
         started = time.perf_counter()
@@ -226,8 +233,11 @@ class TrainingEngine:
                 )
                 if not torch.isfinite(losses).all():
                     raise FloatingPointError(f"验证loss非有限，样本={batch['sample_id']}")
-                metric_options = {"match_sources": True} if match_sources else {}
-                rows = self.metrics.evaluate(aligned, batch, **metric_options)
+                if self.localization:
+                    rows = self.task.validation_rows(aligned, batch, self.metrics)
+                else:
+                    metric_options = {"match_sources": True} if match_sources else {}
+                    rows = self.metrics.evaluate(aligned, batch, **metric_options)
                 for row, loss in zip(rows, losses.cpu().tolist()):
                     row["loss"] = loss
                 records.extend(rows)
@@ -237,6 +247,10 @@ class TrainingEngine:
                 raise ValueError("验证样本出现重复或遗漏")
             progress.finish(len(records), sum(row["loss"] for row in records))
         records.sort(key=lambda row: row["sample_id"])
+        if self.localization:
+            scores, groups = self.task.validation_scores(records, self.metrics)
+            return scores, {"validation_samples": len(records), **groups,
+                            "validation_seconds": time.perf_counter() - started}
         for row in records:
             if row.get("pesq_failure"):
                 self.logger.log(f"PESQ sample_id={row['sample_id']} eligible={row['pesq_eligible']}：{row['pesq_failure']}", level="WARNING")
@@ -288,7 +302,7 @@ class TrainingEngine:
                 scores, validation = self._validate_epoch(epoch)
                 self.scheduler.step_epoch(scores["loss"])
                 record = {"epoch": epoch, **training, "valid_loss": scores["loss"],
-                          "pesq": scores["pesq"], "si_sdr": scores["si_sdr"], **validation,
+                          **{key: value for key, value in scores.items() if key != "loss"}, **validation,
                           "updates": self.scheduler.completed_updates,
                           "epoch_seconds": time.perf_counter() - started}
                 self.history.append(record)

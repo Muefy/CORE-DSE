@@ -37,7 +37,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STATE_DIR = "/data/ssd1/yifei.yang/EXP_Results/schedules/queue_training"
 TRAINING_ENTRY_DIR = PROJECT_ROOT / "scripts" / "training"
 BUILTIN_ENTRY_NAMES = {
-    "train_2D.py", "train_3D.py", "train_2D_probe.py", "train_3D_probe.py",
+    "train_2D.py", "train_3D.py", "train_3D_ssl.py", "train_2D_probe.py", "train_3D_probe.py",
     "train_enhancement.py", "train_separation.py", "train_doa_separation.py",
 }
 
@@ -211,6 +211,8 @@ def _job_summary(job, label):
     target_type = configuration.get("target_type") if "target_type" in configuration else (
         dataset.get("target_type") if isinstance(dataset, dict) else None
     )
+    if Path(job["entry"]).name == "train_3D_ssl.py":
+        target_type = configuration.get("network_config", {}).get("head", "定位")
     return (f"{label} | 实验={configuration.get('network', '--')} | "
             f"目标={target_type or 'CSV目标'} | 总轮数={job['target_epochs']}")
 

@@ -1,0 +1,36 @@
+experiment_dir: null  # 目标训练实验目录，冻结入口可保持 null
+
+mode: infer_evaluate  # infer 只做定位，evaluate 使用已有预测，infer_evaluate 推理后评估
+
+output_names: [model]  # 记录定位模型的所有输出槽
+
+prediction_run: null  # evaluate 时指定已有 <权重stem>_outputs 根目录
+
+checkpoint:
+  metric: loss  # 验证榜单，可选 loss、f1_5deg
+  rank: 1  # 名次从 1 开始
+  file: null  # 显式权重文件优先，相对路径以实验 checkpoints 为基准
+
+datasets:
+  - name: auto  # auto 按 CSV 所属目录取名，也可指定唯一名称
+    root: null  # 相对 CSV 路径的基准，null 使用实验目录
+    csv_path: auto  # 默认 test/test.csv，实录 infer 只要求 sample_id、mixture_path
+    scene_metadata: auto  # 仅评分分组时使用，auto 读取 SimMC 可用合成记录，null 关闭
+
+runtime:
+  device: cuda  # 原长推理使用 CUDA，纯复评无需加载模型
+  gpu_ids: [0]  # 在当前可见 GPU 内分配混合语音
+  cpu_threads: 4  # 每个进程使用的 CPU 线程数
+  seed: 10  # 随机流根种子
+  deterministic: false  # 是否强制确定性算子
+
+output:
+  save_raw_predictions: false  # 额外保存逐槽 DP-IPD 或球谐预测，可用于复评时重新搜索方向
+  save_spatial_features: false  # 额外保存输出头之前的主干特征 [压缩频带,定位帧,隐藏维]
+
+decoder:
+  presence_mse: null  # null 沿用训练配置，已有残差可直接调整存在判定
+  elevation_range_deg: null  # null 沿用训练网格，复评改网格需先保存原始预测
+
+metrics:
+  tolerances_deg: null  # null 沿用训练配置，可改为包括 5 的角度容差列表，例如 [1, 3, 5, 10, 15, 20]

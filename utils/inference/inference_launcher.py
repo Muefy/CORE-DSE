@@ -321,8 +321,9 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
     try:
         experiment = absolute_path(experiment_dir, Path.cwd())
         entry, inference = _frozen_entry(experiment, kind=tool)
+        localization = inference.get("supports_localization", False)
         supports_flac = inference.get("supports_flac_output", False)
-        if (tool == "inference" and dse_doa_entry is None
+        if (tool == "inference" and not localization and dse_doa_entry is None
                 and not (supports_flac and inference.get("supports_parallel_metrics")
                          and inference.get("supports_zero_based_audio_names"))):
             current_entry = Path(__file__).resolve().parents[2] / "scripts/inference" / inference["entry"]
@@ -336,7 +337,7 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
                 and "save_audio_count" not in (overrides or {}) and "save_audio_count" not in (replace_sections or {})):
             # 沿用旧快照作为缺省配置时，以当前全量保留缺省值替换旧缺省值。
             options["save_audio_count"] = None
-        legacy_retention = (tool == "inference" and dse_doa_entry is None
+        legacy_retention = (tool == "inference" and not localization and dse_doa_entry is None
                             and not inference.get("supports_audio_retention"))
         audio_limit = validate_save_audio_count(options.get("save_audio_count")) if tool == "inference" else None
         if legacy_retention:
@@ -350,6 +351,8 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
             worker_output = "model_output" if _uses_output_suffix(experiment, inference) else "model"
             resolve_auto_test_csv(options, experiment)
             entry = dse_doa_entry
+        elif localization:
+            resolve_auto_test_csv(options, experiment)
         elif tool == "inference":
             resolve_frozen_test_csv(options, experiment, inference, options.get("prediction_run"))
             if not inference.get("supports_multi_asr"):
@@ -369,6 +372,10 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
                 if options.get("target_type") is not None and options.get("mode") != "infer":
                     raise ValueError("此实验的冻结推理入口早于 target_type 参考选择功能")
                 options.pop("target_type", None)
+        if localization and options.get("mode") == "evaluate":
+            # 复评直接读取 NPZ，包含更换网格时的 CPU 重解码。
+            options["runtime"]["device"], options["runtime"]["gpu_ids"] = "cpu", []
+            device_context = None
         tokens, execution = _device_options(options, device_context)
         _metric_options(options, execution)
         if tool == "inference" and dse_doa_entry is None:
@@ -426,7 +433,7 @@ def _launch_frozen_tool(experiment_dir, config_path=None, overrides=None, replac
             if legacy_retention and result.get("status") == "completed":
                 _retain_completed_audio(result["run_dir"], options, audio_limit,
                                         legacy_layout=not _uses_output_suffix(experiment, inference))
-            if tool == "inference" and result.get("status") == "completed":
+            if tool == "inference" and not localization and result.get("status") == "completed":
                 from utils.evaluation.evaluation_output import normalize_nisqa_reports
 
                 for dataset in options["datasets"]:
@@ -505,6 +512,8 @@ def inference_entry_main(entry_path, model_class, expected_task, config_path, ov
             return _launch_frozen_tool(experiment, config_path, overrides, replace_sections,
                                        dse_doa_entry=entry, use_sample_ids=use_sample_ids)
         information = read_json(experiment / "codes" / "experiment_info.json")
+        if expected_task == "localization_3d":
+            return launch_frozen_inference(experiment, config_path, overrides, replace_sections)
         if not information.get("inference", {}).get("supports_parallel_metrics"):
             return _launch_frozen_tool(experiment, config_path, overrides, replace_sections, dse_doa_entry=entry)
         if saved_task in DSE_TASKS:

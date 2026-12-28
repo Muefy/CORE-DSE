@@ -136,79 +136,32 @@ def resolve_auto_test_csv(options, experiment_dir, train=None, *, preserve_test_
             dataset["name"] = directory.name
 
 
-def load_inference_config(experiment_dir, path, expected_task, overrides=None, replace_sections=None):
-    """严格校验运行配置，并用冻结训练参数补齐每个测试集的默认参数。"""
-    experiment = Path(experiment_dir).expanduser().resolve()
-    information = read_json(experiment / "codes" / "experiment_info.json")
-    train = yaml.safe_load((experiment / "config.yaml").read_text(encoding="utf-8"))
-    if train.get("task") != expected_task:
-        raise ValueError(f"推理入口任务 {expected_task} 与训练快照 {train.get('task')} 不一致")
-    loaded = read_inference_options(path, overrides, replace_sections)
-    if loaded.get("experiment_dir") and absolute_path(loaded.experiment_dir, Path(path).resolve().parent) != experiment:
-        raise ValueError("推理配置 experiment_dir 与冻结实验目录不一致")
-    loaded["experiment_dir"] = str(experiment)
-    resolve_auto_test_csv(loaded, experiment, train)
-    config = OmegaConf.to_container(loaded, resolve=True, throw_on_missing=True)
-    required = {"experiment_dir", "mode", "output_names", "prediction_run", "checkpoint", "datasets", "runtime", "metrics", "resources"}
-    missing = required - set(config)
-    unknown = set(config) - required - {"target_type", "asr", "save_audio_count"}
-    if missing or unknown:
-        raise ValueError(f"推理配置大类不符，缺少={sorted(missing)}，未知={sorted(unknown)}")
-    validate_save_audio_count(config.setdefault("save_audio_count", None))
-    target_type = config.setdefault("target_type", None)
-    if target_type is not None and target_type not in REFERENCE_TYPES:
-        raise ValueError("推理 target_type 必须为 early_reb、direct、dry 或 null")
-    if config["mode"] not in {"infer", "evaluate", "infer_evaluate"}:
-        raise ValueError("mode 必须为 infer、evaluate 或 infer_evaluate")
-    outputs = config["output_names"]
-    kind = train.get("workflow_kind", "normal")
-    available = {"model"}
-    if kind == "jnf_probe":
-        available.add("probe_ce")
-    elif kind == "spatial_probe":
-        available.update({"probe_ce", *(f"probe_layer_{i}" for i in range(1, 7))})
-    if not isinstance(outputs, list) or not outputs or any(not isinstance(name, str) or name not in available for name in outputs) or len(outputs) != len(set(outputs)):
-        raise ValueError(f"output_names 必须为当前工作流可用输出的非空无重复列表：{sorted(available)}")
-    if not isinstance(config["checkpoint"], dict) or set(config["checkpoint"]) != {"metric", "rank", "file"}:
-        raise ValueError("checkpoint 必须配置 metric、rank、file")
-    checkpoint = config["checkpoint"]
-    if kind in {"jnf_probe", "spatial_probe"} and checkpoint != {"metric": "loss", "rank": 1, "file": None}:
-        raise ValueError("Probe 工作流固定使用已完成阶段一的 LOSS-best，不允许手动替换底座或 Probe")
-    if checkpoint["metric"] not in {"loss", "pesq", "si_sdr"} or type(checkpoint["rank"]) is not int or checkpoint["rank"] < 1:
-        raise ValueError("checkpoint 榜单或 rank 不合法")
-    if checkpoint["file"] is not None and (not isinstance(checkpoint["file"], str) or not checkpoint["file"].strip()):
-        raise ValueError("checkpoint.file 必须是文件路径字符串或 null")
-    runtime = config["runtime"]
-    runtime_keys = {"device", "gpu_ids", "cpu_threads", "metric_device", "seed", "deterministic"}
-    optional_runtime_keys = {"metric_workers", "metric_dns_device", "metric_batch_size",
-                             "metric_cpu_workers", "metric_prefetch_batches"}
-    if not isinstance(runtime, dict) or runtime_keys - set(runtime) or set(runtime) - runtime_keys - optional_runtime_keys:
-        raise ValueError(f"runtime 必须显式配置 {sorted(runtime_keys)}，并可选配置 {sorted(optional_runtime_keys)}")
-    metric_workers = runtime.get("metric_workers", 4)
-    if type(metric_workers) is not int or metric_workers < 1:
-        raise ValueError("metric_workers 必须为正整数")
-    metric_batch_size = runtime.setdefault("metric_batch_size", 8)
-    if type(metric_batch_size) is not int or metric_batch_size < 1:
-        raise ValueError("metric_batch_size 必须为正整数")
-    for name, default in (("metric_cpu_workers", 32), ("metric_prefetch_batches", 2)):
-        value = runtime.setdefault(name, default)
-        if type(value) is not int or value < 1:
-            raise ValueError(f"{name} 必须为正整数")
-    if runtime["device"] not in {"auto", "cpu", "cuda"} or runtime["metric_device"] not in {"auto", "cpu", "cuda"}:
-        raise ValueError("runtime.device 或 metric_device 不合法")
-    if runtime.get("metric_dns_device") not in (None, "cpu", "cuda"):
-        raise ValueError("runtime.metric_dns_device 必须为 cpu、cuda 或 null")
-    if runtime["metric_device"] == "cpu" and runtime.get("metric_dns_device") == "cuda":
-        raise ValueError("CPU 评估 worker 不支持在 CUDA 上计算 DNSMOS")
-    ids = runtime["gpu_ids"]
-    if not isinstance(ids, list) or any(type(item) is not int or item < 0 for item in ids) or len(ids) != len(set(ids)):
-        raise ValueError("gpu_ids 必须为不重复的非负整数列表")
-    if runtime["device"] == "cuda" and not ids:
-        raise ValueError("CUDA 推理至少需要一个 gpu_ids")
-    if type(runtime["cpu_threads"]) is not int or runtime["cpu_threads"] < 1 or type(runtime["seed"]) is not int:
-        raise ValueError("cpu_threads 必须为正整数，seed 必须为整数")
-    if not isinstance(runtime["deterministic"], bool):
-        raise ValueError("deterministic 必须为布尔值")
+def _localization_options(config, train):
+    """定位评分可改容差和存在判定，默认按冻结配置解释原始输出。"""
+    from utils.evaluation.localization_metrics import LocalizationMetrics
+
+    output = config["output"]
+    if (not isinstance(output, dict) or set(output) != {"save_raw_predictions", "save_spatial_features"}
+            or any(type(value) is not bool for value in output.values())):
+        raise ValueError("定位 output 须以布尔值配置 save_raw_predictions 和 save_spatial_features")
+    for section, keys in (("decoder", {"elevation_range_deg", "presence_mse"}), ("metrics", {"tolerances_deg"})):
+        options = config[section]
+        if not isinstance(options, dict) or set(options) - keys:
+            raise ValueError(f"{section} 只接受 {sorted(keys)}")
+        for key in keys:
+            if options.get(key) is None:
+                options[key] = train[section][key]
+    bounds, threshold = (config["decoder"][key] for key in ("elevation_range_deg", "presence_mse"))
+    if (not isinstance(bounds, list) or len(bounds) != 2 or any(type(x) not in (int, float) for x in bounds)
+            or not 0 <= bounds[0] < bounds[1] <= 90):
+        raise ValueError("定位搜索范围须位于 0 至 90 度内")
+    if type(threshold) not in (int, float) or not 0 <= threshold < float("inf"):
+        raise ValueError("presence_mse 须为非负有限数")
+    LocalizationMetrics(**config["metrics"])
+
+
+def _speech_options(config, information, experiment):
+    """校验语音指标、ASR 与模型资源路径。"""
     metrics = config["metrics"]
     required_groups = {"signal", "perceptual", "separation", "non_intrusive"}
     if not isinstance(metrics, dict) or not required_groups <= metrics.keys() <= METRIC_GROUPS.keys():
@@ -237,6 +190,93 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     if not resource:
         raise ValueError("快照缺少原始资源目录，请显式填写 resources.root")
     config["resources"]["root"] = str(absolute_path(resource, experiment))
+
+
+def load_inference_config(experiment_dir, path, expected_task, overrides=None, replace_sections=None):
+    """严格校验运行配置，并用冻结训练参数补齐每个测试集的默认参数。"""
+    experiment = Path(experiment_dir).expanduser().resolve()
+    information = read_json(experiment / "codes" / "experiment_info.json")
+    train = yaml.safe_load((experiment / "config.yaml").read_text(encoding="utf-8"))
+    if train.get("task") != expected_task:
+        raise ValueError(f"推理入口任务 {expected_task} 与训练快照 {train.get('task')} 不一致")
+    loaded = read_inference_options(path, overrides, replace_sections)
+    if loaded.get("experiment_dir") and absolute_path(loaded.experiment_dir, Path(path).resolve().parent) != experiment:
+        raise ValueError("推理配置 experiment_dir 与冻结实验目录不一致")
+    loaded["experiment_dir"] = str(experiment)
+    resolve_auto_test_csv(loaded, experiment, train)
+    config = OmegaConf.to_container(loaded, resolve=True, throw_on_missing=True)
+    localization = expected_task == "localization_3d"
+    required = {"experiment_dir", "mode", "output_names", "prediction_run", "checkpoint", "datasets", "runtime", "metrics"}
+    required.update({"output", "decoder"} if localization else {"resources"})
+    missing = required - set(config)
+    unknown = set(config) - required - (set() if localization else {"target_type", "asr", "save_audio_count"})
+    if missing or unknown:
+        raise ValueError(f"推理配置大类不符，缺少={sorted(missing)}，未知={sorted(unknown)}")
+    validate_save_audio_count(config.setdefault("save_audio_count", None))
+    target_type = config.setdefault("target_type", None)
+    if target_type is not None and target_type not in REFERENCE_TYPES:
+        raise ValueError("推理 target_type 必须为 early_reb、direct、dry 或 null")
+    if config["mode"] not in {"infer", "evaluate", "infer_evaluate"}:
+        raise ValueError("mode 必须为 infer、evaluate 或 infer_evaluate")
+    outputs = config["output_names"]
+    kind = train.get("workflow_kind", "normal")
+    available = {"model"}
+    if kind == "jnf_probe":
+        available.add("probe_ce")
+    elif kind == "spatial_probe":
+        available.update({"probe_ce", *(f"probe_layer_{i}" for i in range(1, 7))})
+    if not isinstance(outputs, list) or not outputs or any(not isinstance(name, str) or name not in available for name in outputs) or len(outputs) != len(set(outputs)):
+        raise ValueError(f"output_names 必须为当前工作流可用输出的非空无重复列表：{sorted(available)}")
+    if not isinstance(config["checkpoint"], dict) or set(config["checkpoint"]) != {"metric", "rank", "file"}:
+        raise ValueError("checkpoint 必须配置 metric、rank、file")
+    checkpoint = config["checkpoint"]
+    if kind in {"jnf_probe", "spatial_probe"} and checkpoint != {"metric": "loss", "rank": 1, "file": None}:
+        raise ValueError("Probe 工作流固定使用已完成阶段一的 LOSS-best，不允许手动替换底座或 Probe")
+    rankings = {"loss", "f1_5deg"} if localization else {"loss", "pesq", "si_sdr"}
+    if checkpoint["metric"] not in rankings or type(checkpoint["rank"]) is not int or checkpoint["rank"] < 1:
+        raise ValueError("checkpoint 榜单或 rank 不合法")
+    if checkpoint["file"] is not None and (not isinstance(checkpoint["file"], str) or not checkpoint["file"].strip()):
+        raise ValueError("checkpoint.file 必须是文件路径字符串或 null")
+    runtime = config["runtime"]
+    runtime_keys = {"device", "gpu_ids", "cpu_threads", "metric_device", "seed", "deterministic"}
+    optional_runtime_keys = {"metric_workers", "metric_dns_device", "metric_batch_size",
+                             "metric_cpu_workers", "metric_prefetch_batches"}
+    if localization:
+        runtime_keys.remove("metric_device")
+        optional_runtime_keys = set()
+    if not isinstance(runtime, dict) or runtime_keys - set(runtime) or set(runtime) - runtime_keys - optional_runtime_keys:
+        raise ValueError(f"runtime 必须显式配置 {sorted(runtime_keys)}，并可选配置 {sorted(optional_runtime_keys)}")
+    if localization:
+        runtime["metric_device"] = "cpu"  # 按单条预测的定位计数在 CPU 汇总。
+    metric_workers = runtime.get("metric_workers", 4)
+    if type(metric_workers) is not int or metric_workers < 1:
+        raise ValueError("metric_workers 必须为正整数")
+    metric_batch_size = runtime.setdefault("metric_batch_size", 8)
+    if type(metric_batch_size) is not int or metric_batch_size < 1:
+        raise ValueError("metric_batch_size 必须为正整数")
+    for name, default in (("metric_cpu_workers", 32), ("metric_prefetch_batches", 2)):
+        value = runtime.setdefault(name, default)
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{name} 必须为正整数")
+    if runtime["device"] not in {"auto", "cpu", "cuda"} or runtime["metric_device"] not in {"auto", "cpu", "cuda"}:
+        raise ValueError("runtime.device 或 metric_device 不合法")
+    if runtime.get("metric_dns_device") not in (None, "cpu", "cuda"):
+        raise ValueError("runtime.metric_dns_device 必须为 cpu、cuda 或 null")
+    if runtime["metric_device"] == "cpu" and runtime.get("metric_dns_device") == "cuda":
+        raise ValueError("CPU 评估 worker 不支持在 CUDA 上计算 DNSMOS")
+    ids = runtime["gpu_ids"]
+    if not isinstance(ids, list) or any(type(item) is not int or item < 0 for item in ids) or len(ids) != len(set(ids)):
+        raise ValueError("gpu_ids 必须为不重复的非负整数列表")
+    if runtime["device"] == "cuda" and not ids:
+        raise ValueError("CUDA 推理至少需要一个 gpu_ids")
+    if type(runtime["cpu_threads"]) is not int or runtime["cpu_threads"] < 1 or type(runtime["seed"]) is not int:
+        raise ValueError("cpu_threads 必须为正整数，seed 必须为整数")
+    if not isinstance(runtime["deterministic"], bool):
+        raise ValueError("deterministic 必须为布尔值")
+    if localization:
+        _localization_options(config, train)
+    else:
+        _speech_options(config, information, experiment)
     if config["prediction_run"] is not None:
         config["prediction_run"] = str(absolute_path(config["prediction_run"], experiment))
     if config["mode"] == "evaluate" and not config["prediction_run"]:
@@ -248,6 +288,8 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
     names = set()
     fields = {"name", "root", "csv_path", "dimension",
               "target_channel", "num_channels", "sample_rate", "target_count", "language"}
+    if localization:
+        fields = {"name", "root", "csv_path", "sample_rate", "num_channels", "scene_metadata"}
     for item in datasets:
         if not isinstance(item, dict):
             raise ValueError("每个 dataset 必须为映射")
@@ -264,11 +306,17 @@ def load_inference_config(experiment_dir, path, expected_task, overrides=None, r
         if item.get("csv_path") is None:
             raise ValueError("每个测试集必须显式提供 csv_path")
         item["csv_path"] = str(absolute_path(item["csv_path"], root))
+        if localization and item.get("scene_metadata") == "auto":
+            path = Path(item["csv_path"])
+            metadata = path.parent.parent / "synthesis_metadata.jsonl"
+            item["scene_metadata"] = str(metadata) if path.name == "test.csv" and metadata.is_file() else None
+        elif localization and item.get("scene_metadata") is not None:
+            item["scene_metadata"] = str(absolute_path(item["scene_metadata"], root))
         defaults = {
             "sample_rate": data_defaults.get("sample_rate", 16000),
             "num_channels": train["network_config"].get("n_channels", data_defaults.get("num_channels", 6)),
             "target_channel": data_defaults.get("target_channel", 0),
-            "dimension": data_defaults.get("dimension", 3 if expected_task in {"extraction_3d", "doa_separation"} else 2),
+            "dimension": data_defaults.get("dimension", 3 if expected_task in {"extraction_3d", "doa_separation", "localization_3d"} else 2),
             "target_count": None,
         }
         for field, value in defaults.items():

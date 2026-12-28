@@ -57,7 +57,14 @@ def prepare_evaluation(config, datasets, definitions, identities, expected_root)
             manifest = root / name / output_directory(output) / "outputs.csv"
             if not manifest.is_file() or file_sha256(manifest) != state.get("manifest_sha256"):
                 raise ValueError(f"已有原始输出清单缺失或已改变：{manifest}")
-            result[name][output] = read_predictions(manifest, samples)
+            if definitions[output]["task"] == "localization_3d":
+                from utils.inference.localization_output import read_localization_predictions
+
+                if state.get("fixed_elevation_range_deg") not in (None, config["decoder"]["elevation_range_deg"]):
+                    raise ValueError(f"{name} 更换角度搜索范围需要推理时开启 output.save_raw_predictions")
+                result[name][output] = read_localization_predictions(manifest, samples)
+            else:
+                result[name][output] = read_predictions(manifest, samples)
     return result
 
 

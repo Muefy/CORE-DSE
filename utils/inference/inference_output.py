@@ -356,8 +356,23 @@ def inspect_output_states(root, dataset_names=None, output_names=None, *, legacy
             ready = state.get("inference_status") == "completed" and manifest.is_file()
             if ready:
                 ready = hashlib.sha256(manifest.read_bytes()).hexdigest() == state.get("manifest_sha256")
+            scored = state.get("evaluation_status") == "completed"
+            if ready and state.get("prediction_naming") == "localization_npz":
+                from utils.inference.localization_output import read_localization_predictions
+
+                try:
+                    read_localization_predictions(manifest, state["input_identity"]["samples"])
+                except (OSError, KeyError, TypeError, ValueError):
+                    ready = False
+                # 预测无损但任一报告缺失时，仅需重新评估。
+                reports = state.get("metric_metadata", {}).get("report_sha256", {})
+                for relative in ("overall.txt", "summary.csv", f"{directory}/metrics.csv", f"{directory}/summary.json"):
+                    report = root / name / relative
+                    if not report.is_file() or hashlib.sha256(report.read_bytes()).hexdigest() != reports.get(relative):
+                        scored = False
+                        break
             inferred.append(ready)
-            evaluated.append(ready and state.get("evaluation_status") == "completed")
+            evaluated.append(ready and scored)
             states[name][output] = state
     all_inferred, all_evaluated = bool(inferred) and all(inferred), bool(evaluated) and all(evaluated)
     if not all_evaluated and any(

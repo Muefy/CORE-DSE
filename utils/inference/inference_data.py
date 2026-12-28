@@ -1,5 +1,6 @@
 """复用统一元数据契约读取完整音频，分别记录预测输入与评估标注身份。"""
 
+import csv
 import hashlib
 import json
 import os
@@ -8,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from utils.data.data_contract import read_metadata
+from utils.data.data_contract import _relative_audio_path, read_metadata
 
 
 def file_sha256(path):
@@ -55,9 +56,27 @@ def audio_identity(path, channel=None):
             "waveform_sha256": waveform_sha256(audio)}
 
 
+def _localization_inputs(csv_path):
+    """定位模型的推理输入只读编号和混音，人数、方向及参考均不传给 worker。"""
+    samples = []
+    with Path(csv_path).open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if not {"sample_id", "mixture_path"}.issubset(reader.fieldnames or ()):
+            raise ValueError(f"定位索引需含 sample_id 与 mixture_path：{csv_path}")
+        for row in reader:
+            key = (row["sample_id"] or "").strip()
+            if not key or None in row:
+                raise ValueError(f"定位索引第 {reader.line_num} 行不合法")
+            samples.append({"sample_id": key, "mixture_path": _relative_audio_path(
+                row["mixture_path"], csv_path, "mixture_path"), "target_paths": []})
+    if not samples:
+        raise ValueError(f"定位索引为空：{csv_path}")
+    return samples
+
+
 def build_samples(dataset, task, for_evaluation=False, sample_ids=None, *, target_type=None):
     """解析统一元数据并读取混合音频，评估可指定已有标注中的目标类型。"""
-    samples = read_metadata(
+    samples = _localization_inputs(dataset["csv_path"]) if task == "localization_3d" else read_metadata(
         dataset["csv_path"], task, require_targets=False, target_count=dataset.get("target_count"),
         target_type=target_type, sample_ids=sample_ids,
     )

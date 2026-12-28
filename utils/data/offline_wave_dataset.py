@@ -94,6 +94,9 @@ class OfflineWaveDataset(Dataset):
                 raise ValueError(f"样本 {sample['sample_id']} 的音频不完整或包含非有限数值：{path}")
             waveforms.append(np.pad(audio, ((0, self.segment_samples - length), (0, 0))))
         mixture = torch.from_numpy(np.ascontiguousarray(waveforms[0].T))
+        # 定位任务仅需混音和几何标签。
+        if self.TASK == "localization_3d" and len(waveforms) == 1:
+            return mixture, None, length
         targets = np.stack([audio[:, self.target_channel] for audio in waveforms[1:]])
         for target, waveform in enumerate(targets[:len(target_paths)]):
             if not np.any(waveform[:length] != 0):

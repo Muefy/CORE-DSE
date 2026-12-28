@@ -109,7 +109,11 @@ MACs 统计网络本体，包括卷积、全连接、循环层、支持的模块
 
 直接运行 [IPDNet2.py](models/ssl/IPDNet2.py) 可查看输入编码、跨频带建模、窄带时序建模和输出头的 MACs、参数量及占比。默认使用 Array B 的 large 五槽配置，输入为 16 kHz、1 秒、8 通道，批量为 1。安装匹配的 `mamba_ssm` 后可以在 CPU 上统计。普通层沿用 DSE 的 ptflops 口径，Mamba 按序列长度估算投影、因果卷积、状态扫描和门控开销。统计不含 STFT、输入幅度归一化和方向搜索。
 
-独立定位入口使用 `dpipd`。large 模型还支持两种七阶球谐输出头，`sh_bottleneck` 先对各频带做 128 维投影和 SiLU 激活，`sh_direct` 直接拼接主干特征做线性预测。两者每个输出帧均为每个声源槽位生成 128 维特征。
+独立定位通过 `network_config.head` 选择输出头，默认 `dpipd` 使用原始声源三维坐标构造相位差标签。large 模型还支持两种七阶球谐输出头，`sh_bottleneck` 先对各频带做 128 维投影和 SiLU 激活，`sh_direct` 直接拼接主干特征做线性预测。两者每个输出帧均为每个声源槽位生成 128 维特征。
+
+三种输出头均使用 `train_3D_ssl.py`。训练和验证 CSV 按划分目录名、`sample_id` 与 `data_root/synthesis_metadata.jsonl` 对齐，仅读取混音和几何标签。Array B 默认使用 8 个通道、5 个槽位和 0°～90° 的俯仰搜索范围。训练时固定阵列坐标、通道顺序和声速，定位模板在各进程独立构造。
+
+定位训练与三维提取共用采样轮次、学习率调度和实验管理。TensorBoard 的 `02_Localization` 记录定位指标。验证按损失和 F1@5° 分榜保留权重，自动评估使用最低损失权重。通过 `runtime.init_checkpoint` 指定结构匹配的旧权重可初始化新实验。完整续训设置 `runtime.resume_path`，旧版独立定位实验沿用原冻结入口和调度器。
 
 [SoundCompass.py](models/dse/SoundCompass.py) 也可直接运行并打印整体 MACs 和参数量，默认统计 16 kHz、一秒、批量大小 1 的六麦输入。其 `args` 可设置 CUDA 设备、音频长度、批大小和网络参数，统计使用官方 Mamba/FlashAttention 后端及 BF16 自动混合精度，包含 Gabor 窗参数预测网络、子带条件、DeepASA 和两个解码头。FlashAttention 和 Mamba-2 的融合运算另行补计；SSD 按实际序列长度估算稠密分块 MACs，不代表含内核填充及因果剪枝的硬件指令数，不计 FFT/iSTFT、高斯窗逐点生成、SPIN、球谐编码和复频谱恢复。
 
@@ -120,6 +124,20 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 新建实验的 TensorBoard 按 `01_Loss` 总损失、`02_Quality` 总体效果、`03_Probe` 各头误差、`04_Optimization` 优化状态、`05_Breakdown` 细分效果、`06_Timing` 耗时排序。分类内依次显示验证与训练损失、SI-SDR 与 PESQ、`ce` 与 `layer_1`～`layer_6` 的验证及训练 MSE、学习率与梯度范数、按说话人数和目标数量递增排列的细分 loss/SI-SDR/PESQ，以及整轮/训练/验证耗时；未知人数分组放最后。Probe 第二阶段的总损失标签使用 `valid_mse_total`、`train_mse_total`。只展示实际存在且有限的白名单指标，不绘制样本数、目标查询数、有效 PESQ 数、丢弃数、累计更新次数和其他未知字段；完整数据仍保留在 CSV 与检查点中。新分类沿用每轮一次的写入频率，不改变 run 或 epoch 横轴，不新增配置参数；布局版本随新实验快照保存，旧实验续训及完成态日志修复继续沿用原标签，不迁移历史 events。
 
 ### 推理与评估
+
+#### 三维声源定位
+
+项目入口 [infer_3D_ssl.py](scripts/inference/infer_3D_ssl.py) 读取 [cfg_infer_ssl.yaml](configs/inference/cfg_infer_ssl.yaml)。设置 `experiment_dir` 为训练实验目录，或从该实验的 `codes` 目录启动冻结入口。可按 `loss` 或 `f1_5deg` 榜单、名次或显式文件选择权重。
+
+| 模式 | 输入与行为 |
+|---|---|
+| `infer` | CSV 只需 `sample_id` 和相对 CSV 目录的 `mixture_path`。实录音频须匹配训练阵列、通道顺序和采样率。每条混音按原长定位，末尾不足一组的帧丢弃。 |
+| `evaluate` | `prediction_run` 指向已有的 `<权重名>_outputs` 目录。CSV 补充 `speaker_doas_deg`，可另提供 `num_speakers`、`target_index`。复用同一批预测重新评分。 |
+| `infer_evaluate` | 直接执行推理和评分。`csv_path: auto` 从训练索引定位同一数据集的 `test/test.csv`。可通过 `scene_metadata` 提供额外场景条件用于分组。 |
+
+预测保存在 `<权重名>_outputs/<数据集>/model_output/` 下，`outputs.csv` 索引逐条 `predictions/*.npz`。文件记录各帧的中心时刻、槽位、角度、存在判决和模板匹配残差。方位从 +Y 朝 +X 增大，取值为 [0°, 360°)，俯仰折叠至上半球。槽位顺序不代表说话人身份。更改容差和存在阈值可以直接复评。重新搜索网格需预先开启 `output.save_raw_predictions`，如需分析主干特征可开启 `output.save_spatial_features`。
+
+总体指标见数据集目录下的 `overall.txt` 和 `summary.csv`，逐样本和分组结果见 `model_output/metrics.csv` 与 `model_output/summary.json`。按登记人数乘有效定位帧数计算真值声源帧数。每个容差独立进行一对一匹配。`mae_matched_5deg` 只统计 5° 内的命中对，`mae_unthresholded_deg` 和分位数统计全部可配对声源，须结合漏检和误检指标解读。
 
 #### RealMC 实录测试集
 

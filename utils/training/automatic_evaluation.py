@@ -169,6 +169,12 @@ def validate_completed_resume(completed, config, code_root, model_class=None, lo
             "global_batch_size", "epochs", "samples_per_epoch", "clip_grad_norm",
         )},
     }
+    if config["task"] == "localization_3d":
+        from utils.data.dataloader_localization import validate_synthesis_metadata
+
+        expected.update(array_geometry=config["array_geometry"], decoder=config["decoder"],
+                        metrics=config["metrics"], precision=config["trainer"]["precision"])
+        validate_synthesis_metadata(config, info["data_indices"]["synthesis_metadata"])
     for key, value in expected.items():
         if identity.get(key) != value:
             raise ValueError(f"终轮续训身份已改变：{key}，请新建实验")
@@ -269,7 +275,39 @@ def _previous_output_state(directory, information, run_dir, target_type):
     from utils.inference.inference_output import inspect_output_states
 
     names, legacy_layout = _automatic_dataset_names(directory, information, target_type, run_dir)
-    return inspect_output_states(run_dir, names, ["model"], legacy_layout=legacy_layout)
+    states = inspect_output_states(run_dir, names, ["model"], legacy_layout=legacy_layout)
+    if information["inference"].get("supports_localization") and states["all_inferred"]:
+        _validate_localization_outputs(directory, information, states)
+    return states
+
+
+def _validate_localization_outputs(directory, information, states):
+    """核对冻结入口原本选定的测试集，混音变化时重推，只有标注或门限变化时复评。"""
+    from utils.inference.inference_config import load_inference_config
+    from utils.inference.inference_data import build_samples, file_sha256, input_identity
+
+    path = directory / "codes" / information["inference"]["config"]
+    config, _, _ = load_inference_config(directory, path, "localization_3d")
+    for dataset in config["datasets"]:
+        output = states["datasets"][dataset["name"]]["model"]
+        samples = build_samples(dataset, "localization_3d")
+        current = input_identity(dataset, samples, "localization_3d")
+        saved = output["input_identity"]
+        runtime = {key: config["runtime"][key] for key in ("seed", "deterministic")}
+        if (current["input_sha256"] != saved["input_sha256"]
+                or output["prediction_definition"]["runtime"] != runtime
+                or output.get("fixed_elevation_range_deg") not in (None, config["decoder"]["elevation_range_deg"])):
+            states.update(all_inferred=False, inference_status="pending",
+                          all_evaluated=False, evaluation_status="pending")
+            return
+        if not states["all_evaluated"]:
+            continue
+        metadata = output["metric_metadata"]
+        scene = dataset.get("scene_metadata")
+        if (metadata["metrics"] != config["metrics"] or metadata["decoder"] != config["decoder"]
+                or metadata["csv_sha256"] != current["csv_sha256"] or metadata["scene_metadata"] != scene
+                or scene and file_sha256(scene) != metadata.get("scene_sha256")):
+            states.update(all_evaluated=False, evaluation_status="pending")
 
 
 def _evaluated_with_target(output_state, target_type):
@@ -300,7 +338,7 @@ def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
         output_state = None
         if previous.get("status") == "completed":
             inference = info.get("inference")
-            legacy_primary = target_type is None and (
+            legacy_primary = config.get("task") != "localization_3d" and target_type is None and (
                 not isinstance(inference, dict) or not inference.get("supports_reference_target_type")
             )
             if not legacy_primary:
@@ -361,13 +399,14 @@ def run_automatic_evaluation(experiment_dir, on_state=None, enabled=None):
 
             tokens = context.get("device_tokens", [])
             target_type = training_target_type(completed["config"])
-            runtime = {"device": context["device"], "gpu_ids": list(range(len(tokens))) if tokens else [],
-                       "metric_device": context["device"]}
-            if context["device"] == "cuda":
-                runtime["metric_workers"] = len(tokens)
+            runtime = {"device": context["device"], "gpu_ids": list(range(len(tokens)))}
             overrides = {"mode": "infer_evaluate", "experiment_dir": str(directory),
-                         "output_names": ["model"], "target_type": target_type,
-                         "runtime": runtime}
+                         "output_names": ["model"], "runtime": runtime}
+            if config.get("task") != "localization_3d":
+                overrides["target_type"] = target_type
+                runtime["metric_device"] = context["device"]
+                if context["device"] == "cuda":
+                    runtime["metric_workers"] = len(tokens)
             if previous_run:
                 if output_state is None:
                     output_state = _previous_output_state(directory, info, previous_run, target_type)

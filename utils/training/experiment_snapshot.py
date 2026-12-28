@@ -216,6 +216,9 @@ def _data_index_info(config):
         if target_type is not None:
             indices[split]["annotations"] = {"path": str(path.parent / "annotations.jsonl"),
                                               "sha256": target_annotation_sha256(path, target_type)}
+    if config.get("task") == "localization_3d":
+        path = Path(config["data_root"]) / "synthesis_metadata.jsonl"
+        indices["synthesis_metadata"] = {"path": str(path), "sha256": _sha256(path)}
     return indices
 
 
@@ -248,7 +251,7 @@ def _prepare_inference_snapshot(config, code_root, model_class, probe_class=None
     entries = {
         "extraction_2d": "infer_2D.py", "extraction_3d": "infer_3D.py",
         "doa_separation": "infer_doa_separation.py", "enhancement": "infer_enhancement.py",
-        "separation": "infer_separation.py",
+        "separation": "infer_separation.py", "localization_3d": "infer_3D_ssl.py",
     }
     if config["task"] not in entries:
         raise ValueError(f"没有匹配任务的推理入口：{config['task']}")
@@ -256,7 +259,8 @@ def _prepare_inference_snapshot(config, code_root, model_class, probe_class=None
     frozen_source = code_root.name == "codes"
     entry_folder = code_root if frozen_source else code_root / "scripts" / "inference"
     entry = entry_folder / entry_name
-    inference_config = code_root / ("configs" if frozen_source else "configs/inference") / "cfg_infer.yaml"
+    filename = "cfg_infer_ssl.yaml" if config["task"] == "localization_3d" else "cfg_infer.yaml"
+    inference_config = code_root / ("configs" if frozen_source else "configs/inference") / filename
     if not entry.is_file() or not inference_config.is_file():
         raise FileNotFoundError(f"项目缺少推理入口或完整推理配置：{entry}，{inference_config}")
     if not model_class.__name__.isidentifier() or model_class.__module__ == "__main__":
@@ -346,6 +350,9 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
     training_code = {
         code_path for code_path in training_code if not _inference_only_code(code_path, code_root)
     }
+    if config["task"] == "localization_3d":
+        training_code.update({utility_root / "inference" / "localization_decoder.py",
+                              utility_root / "evaluation" / "localization_metrics.py"})
     inference_entry, inference_config, generated_entry = _prepare_inference_snapshot(
         config, code_root, model_class, probe_class
     )
@@ -388,7 +395,7 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
         shutil.copy2(requirements, codes / "requirements.txt")
         manifest["requirements.txt"] = _sha256(codes / "requirements.txt")
         inference_manifest["requirements.txt"] = manifest["requirements.txt"]
-    inference_target = codes / "configs" / "cfg_infer.yaml"
+    inference_target = codes / "configs" / inference_config.name
     inference_target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(inference_config, inference_target)
     origin_root, resource_root = _origin_resource_location(code_root)
@@ -406,7 +413,7 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
         "origin_code_root": origin_root,
         "inference": {
             "entry": inference_entry.name,
-            "config": "configs/cfg_infer.yaml", "code_root": str(codes), "code_sha256": inference_manifest,
+            "config": inference_target.relative_to(codes).as_posix(), "code_root": str(codes), "code_sha256": inference_manifest,
             "resource_root": resource_root,
             "supports_reference_target_type": True,
             "supports_speech_metrics": True,
@@ -421,6 +428,11 @@ def freeze_experiment(experiment_dir, config, entry_path, model_class, code_root
         "data_indices": _data_index_info(config),
         "resumes": [],
     }
+    if config["task"] == "localization_3d":
+        for key in info["inference"]:
+            if key.startswith("supports_"):
+                info["inference"][key] = False
+        info["inference"]["supports_localization"] = True
     if probe_class is not None:
         info["workflow_kind"] = config["workflow_kind"]
         info["visualization"] = {"entry": visual_entry.name, "config": visual_relative_config.as_posix(),
