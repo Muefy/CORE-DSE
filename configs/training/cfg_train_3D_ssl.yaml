@@ -1,54 +1,74 @@
-# 在 Hard_3D_ArrayB 从头独立训练。四槽旧权重仅在旧结构下严格加载。
-network: IPDNet2
-data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayB
-exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayB
-length_in_seconds: 4
+exp_info: |  # 可自由填写的多行实验描述
+  Hard_3D_ArrayB 上的 IPDNet2。使用八通道混合语音独立训练五槽三维定位模型，按验证定位损失保存最佳权重。
+
+network: IPDNet2  # 自定义模型或实验名称，用于输出目录及记录
 
 network_config:
-  variant: large
-  head: dpipd  # 独立定位使用直达声相位差监督。
-  n_channels: 8
-  max_sources: 5  # 覆盖全部 1 至 5 人混合。
-  sample_rate: 16000
-  n_fft: 512
-  win_length: 512
-  hop_length: 256
-  time_pool: 5
-  normalization_frames: 249
-  checkpoint_blocks: 8
-  use_fast_path: false  # g12 使用 Mamba 分步内核，保留 CUDA 扫描。
+  # 音频输入与 STFT
+  n_fft: 512  # FFT 点数
+  win_length: 512  # STFT 窗长采样点数
+  hop_length: 256  # STFT 帧移采样点数
+  sample_rate: 16000  # 输入音频采样率，单位 Hz
+  n_channels: 8  # Array B 的麦克风通道数，以第 0 通道为参考
+  normalization_frames: 249  # 幅度归一化的记忆长度，单位为 STFT 帧
+
+  # 时频主干与定位输出
+  variant: large  # 主干规格，large 在第 8 层后做时间池化
+  time_pool: 5  # 每个输出帧合并的相邻 STFT 帧数
+  head: dpipd  # 独立定位使用直达声通道间相位差监督
+  max_sources: 5  # 每帧声源槽位数，覆盖 1 至 5 人混合
+
+  # 显存与计算内核
+  checkpoint_blocks: 8  # 从主干末尾起启用梯度检查点的模块数
+  use_fast_path: false  # g12 使用 Mamba 分步内核，保留 CUDA 扫描
+
+data_root: /data/ssd1/yifei.yang/Datasets/SimMC/Hard_3D_ArrayB
+exp_root: /data/ssd1/yifei.yang/EXP_Results/SimMC/Hard_3D_ArrayB
+
+length_in_seconds: 4  # 训练和验证默认从混合语音起点截取的时长，单位秒
+
+train_dataset:
+  split: train  # 对应 train/train.csv 和合成记录中的训练划分
+  length_in_seconds: ${length_in_seconds}  # 训练片段长度，单位秒
+
+validation_dataset:
+  split: valid  # 对应 valid/valid.csv 和合成记录中的验证划分
+  length_in_seconds: ${length_in_seconds}  # 验证片段长度，单位秒
 
 loss:
-  sound_speed: 343.0
-  elevation_range_deg: [0, 90]  # 仅定位侧折叠俯仰。
-  presence_mse: 0.4
+  sound_speed: 343.0  # 直达声相位差模板使用的声速，单位 m/s
+  elevation_range_deg: [0, 90]  # 仅定位评测折叠俯仰，搜索范围以度为单位
+  presence_mse: 0.4  # 判定声源存在的模板匹配均方误差上限
 
 trainer:
-  epochs: 250
-  samples_per_epoch: 10000
-  global_batch_size: 8
-  micro_batch_size: 2
-  validation_batch_size: 4
-  clip_grad_norm: 3.0
-  precision: bf16
+  epochs: 250  # 完整训练 epoch 数
+  exp_path: ${exp_root}/${network}  # 实验目录前缀，引用实验根目录和 network 名称
+  global_batch_size: 8  # global batch size，按每次更新使用的 mixture 数计
+  micro_batch_size: 2  # 每个进程每次前向的 micro-batch size
+  validation_batch_size: 4  # 每个进程的 validation batch size
+  samples_per_epoch: 10000  # 每个 epoch 无放回抽取的 mixture 数
+  clip_grad_norm: 3.0  # 梯度范数裁剪上限
+  precision: bf16  # 模型前向精度，可选 bf16 或 fp32
 
 optimizer:
-  type: Adam
-  lr: 0.001
-  betas: [0.9, 0.999]
-  weight_decay: 0.0
+  type: Adam  # 优化器：Adam 或 AdamW
+  lr: 0.001  # 预热结束后的峰值学习率
+  betas: [0.9, 0.999]  # Adam 一阶和二阶动量系数
+  eps: 1.0e-08  # 数值稳定项
+  weight_decay: 0.0  # 权重衰减系数
+  amsgrad: false  # 是否启用 AMSGrad
 
 scheduler:
-  type: warmup_cosine
-  warmup_ratio: 0.1
-  min_lr: 1.0e-6
+  type: warmup_cosine  # 从最低学习率线性预热，再按余弦衰减
+  warmup_ratio: 0.1  # warmup 占总 optimizer step 数的比例
+  min_lr: 1.0e-06  # 最低学习率
 
 runtime:
-  device: cuda
-  gpu_ids: [0, 1, 2, 3]  # 启动前按空闲卡覆盖，保持全局批量不变。
-  cpu_threads: 4
-  num_workers: 2
-  seed: 10
-  deterministic: false
-  log_interval: 50  # 主进程打印训练微批进度的间隔。
-  resume_path: null  # 续训时指定含 config.yaml 的实验目录。
+  device: cuda  # IPDNet2 的 Mamba 扫描使用 CUDA
+  gpu_ids: [0, 1, 2, 3]  # 可见 GPU 编号列表
+  cpu_threads: 4  # 每个进程的 CPU 计算线程数
+  num_workers: 2  # 每个进程的数据读取 worker 数
+  seed: 10  # 唯一根随机种子
+  deterministic: false  # 是否严格使用确定性算子
+  resume_path: null  # 完整续训实验目录，不续训时为 null
+  log_interval: 50  # 主进程打印训练进度的微批间隔
