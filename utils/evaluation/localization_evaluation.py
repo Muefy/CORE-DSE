@@ -3,6 +3,7 @@
 import csv
 import json
 from bisect import bisect_right
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -104,7 +105,7 @@ def _groups(conditions):
             yield field, f"[{lo}, {hi})"
 
 
-def evaluate_localization(directory, dataset, samples, indexed, config, train, on_sample):
+def evaluate_localization(directory, dataset, samples, indexed, config, train, on_sample, *, checkpoint=None):
     """按需从原始预测重解码，否则直接复用已保存的角度与残差，汇总全部声源帧。"""
     folder = directory / output_directory("model")
     options, settings = config["metrics"], config["decoder"]
@@ -112,6 +113,7 @@ def evaluate_localization(directory, dataset, samples, indexed, config, train, o
     annotations = _annotations(dataset, indexed, slots)
     conditions = _scene_conditions(dataset, indexed)
     metrics, groups, rows = LocalizationMetrics(**options), {}, []
+    counts = defaultdict(Counter)
     decoder = None
     for sample in samples:
         key = sample["sample_id"]
@@ -135,18 +137,23 @@ def evaluate_localization(directory, dataset, samples, indexed, config, train, o
         truth[0, :count] = torch.tensor(directions, dtype=torch.float64)
         truth[..., 1].abs_()
         row = metrics.update(located, active, truth, torch.tensor([count]))
+        # NPZ 只保存有效定位帧。按真实人数分组的直方图即人数混淆矩阵的各行。
+        histogram = torch.bincount(active.sum(-1).flatten(), minlength=slots + 1)
+        distribution = {f"predicted_count_{i}_frames": n for i, n in enumerate(histogram.tolist())}
+        counts["all"].update(distribution)
         values = _conditions(key, directions, target, conditions.get(key))
         for field, group in _groups(values):
+            counts[field, group].update(distribution, num_samples=1)
             bins = groups.setdefault(field, {})
             if group not in bins:
                 bins[group] = LocalizationMetrics(**options)
             bins[group].merge(row)
         rows.append({"sample_id": key, "speaker_doas_deg": json.dumps(directions), "target_index": target,
-                     **values, **{k: v for k, v in row.items() if k not in {"totals", "errors_deg"}}})
+                     **values, **{k: v for k, v in row.items() if k not in {"totals", "errors_deg"}}, **distribution})
         on_sample()
 
-    overall = metrics.compute()
-    grouped = {field: {group: accumulator.compute() for group, accumulator in bins.items()}
+    overall = {**metrics.compute(), **counts["all"]}
+    grouped = {field: {group: {**accumulator.compute(), **counts[field, group]} for group, accumulator in bins.items()}
                for field, bins in groups.items()}
     metadata = {"num_samples": len(rows), "decoder": settings, "metrics": options,
                 "csv_sha256": file_sha256(dataset["csv_path"]), "scene_metadata": dataset.get("scene_metadata")}
@@ -154,7 +161,10 @@ def evaluate_localization(directory, dataset, samples, indexed, config, train, o
         metadata["scene_sha256"] = file_sha256(metadata["scene_metadata"])
     write_csv(folder / "metrics.csv", rows, list(rows[0]))
     write_json(folder / "summary.json", {**metadata, "overall": overall, "groups": grouped})
-    write_localization_summary(directory, dataset["name"], len(rows), overall, grouped)
+    head = train["network_config"]["head"]
+    model = f"{train['network']} ({head})" if train.get("network") else head
+    write_localization_summary(directory, dataset["name"], len(rows), overall, grouped,
+                               model=model, checkpoint=checkpoint)
     metadata["report_sha256"] = {
         str(path.relative_to(directory).as_posix()): file_sha256(path)
         for path in (folder / "metrics.csv", folder / "summary.json", directory / "overall.txt", directory / "summary.csv")
@@ -162,8 +172,72 @@ def evaluate_localization(directory, dataset, samples, indexed, config, train, o
     return metadata
 
 
-def write_localization_summary(directory, name, count=0, overall=None, grouped=None):
-    """同步数据集层摘要，纯推理不沿用旧评估结果。"""
+def _format_score(value, spec, unit=""):
+    """按指定精度和单位展示数值，无预测或无配对时保留缺失状态。"""
+    return "N/A" if value is None else f"{value:{spec}}{unit}"
+
+
+def _localization_report(name, count, model, checkpoint, scores, speakers):
+    """分类展示计数、角度误差、联合命中率、人数分组和统计规模。"""
+    rule = "=" * 76
+    lines = [rule, "3D Sound Source Localization".center(len(rule)), rule, f"{'Dataset':<29}{name}"]
+    if model:
+        lines.append(f"{'Model':<29}{model}")
+    if checkpoint:
+        lines.append(f"{'Checkpoint':<29}{Path(checkpoint).name}")
+    lines.append(f"{'Samples':<29}{count}")
+
+    def section(title):
+        """统一分节标题和分隔线宽度。"""
+        lines.extend(["", title, "-" * len(rule)])
+
+    def field(label, key, spec=".3f", unit=""):
+        """同列对齐统计值，百分比仅在文本摘要中换算。"""
+        lines.append(f"{label:<29}{_format_score(scores[key], spec, unit):>12}")
+
+    section("1. Source Detection & Counting")
+    field("Avg. Ground-truth Count", "avg_true_count")
+    field("Avg. Predicted Count", "avg_predicted_count")
+    field("Count MAE", "count_mae")
+    field("Count Accuracy", "count_accuracy", ".2%")
+    field("Underestimation Rate", "count_underestimation_rate", ".2%")
+    field("Overestimation Rate", "count_overestimation_rate", ".2%")
+
+    section("2. Localization Accuracy")
+    field("MAE", "mae_unthresholded_deg", ".2f", "°")
+    field("Azimuth MAE", "azimuth_mae_unthresholded_deg", ".2f", "°")
+    field("Elevation MAE", "elevation_mae_unthresholded_deg", ".2f", "°")
+    field("P95", "p95_deg", ".2f", "°")
+    field("Error > 30°", "error_gt_30deg", ".2%")
+
+    section("3. Joint Detection & Localization")
+    lines.append(f"{'Tolerance':<14}{'Precision':>12}{'Recall':>12}{'F1':>12}")
+    for angle in (5, 10):
+        if f"f1_{angle}deg" in scores:
+            values = [_format_score(scores[f"{metric}_{angle}deg"], ".2%") for metric in ("precision", "recall", "f1")]
+            lines.append(f"{str(angle) + '°':<14}" + "".join(f"{value:>12}" for value in values))
+
+    section("4. Performance by Number of Speakers")
+    lines.append(f"{'Spk.':>5}{'Samples':>10}{'Count Acc.':>13}{'Count MAE':>12}{'MAE':>11}{'F1@5°':>11}{'Err>30°':>11}")
+    for number, group in sorted(speakers.items(), key=lambda item: int(item[0])):
+        lines.append(
+            f"{number:>5}{group['num_samples']:>10}{_format_score(group['count_accuracy'], '.2%'):>13}"
+            f"{_format_score(group['count_mae'], '.3f'):>12}{_format_score(group['mae_unthresholded_deg'], '.2f', '°'):>11}"
+            f"{_format_score(group['f1_5deg'], '.2%'):>11}{_format_score(group['error_gt_30deg'], '.2%'):>11}"
+        )
+
+    section("5. Statistics")
+    field("Valid Frames", "valid_frames", "d")
+    field("Ground-truth Source Frames", "source_frames", "d")
+    field("Predicted Source Frames", "predicted_frames", "d")
+    field("Matched Pairs", "matched_pairs", "d")
+    lines.extend([rule, "每个有效帧以登记人数为真值，未使用逐帧 VAD。俯仰角折叠至上半球。",
+                  "角误差统计不限角度的一对一配对，方位角取最短环绕差。各容差独立匹配。"])
+    return "\n".join(lines) + "\n"
+
+
+def write_localization_summary(directory, name, count=0, overall=None, grouped=None, *, model=None, checkpoint=None):
+    """CSV 保留所有指标，文本仅展示核心指标，纯推理不沿用旧评估结果。"""
     fields = ("dataset", "group_by", "group", "metric", "value")
     entries = []
     if overall is None:
@@ -175,11 +249,5 @@ def write_localization_summary(directory, name, count=0, overall=None, grouped=N
             entries.extend({"dataset": name, "group_by": field, "group": group, "metric": metric, "value": value}
                            for metric, value in scores.items())
     write_csv(directory / "summary.csv", entries, fields)
-    lines = [
-        f"{name}  三维定位  {count} 条混合",
-        "以登记人数乘有效定位帧数为真值声源帧数，未使用逐帧 VAD。俯仰角折叠至上半球。",
-        "MDR 和 FAR 分母均为真值声源帧数。matched_5deg 只统计 5° 内命中对。",
-        "不限角度的 MAE、分位数及大误差比例按全部可匹配对统计。",
-        *(f"{name}: {value:.6g}" if value is not None else f"{name}: N/A" for name, value in overall.items()),
-    ]
-    (directory / "overall.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    report = _localization_report(name, count, model, checkpoint, overall, grouped["num_speakers"])
+    (directory / "overall.txt").write_text(report, encoding="utf-8")

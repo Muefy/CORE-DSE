@@ -41,6 +41,55 @@ class _KnownDirection(torch.nn.Module):
 class LocalizationInferenceTest(unittest.TestCase):
     """覆盖无参考推理、方向时标、复评校验和分组统计。"""
 
+    def test_grouped_report(self):
+        """复用不同长度的预测，检查分组人数、全漏情形、摘要精度和完整导出。"""
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            folder = root / "model_output"
+            folder.mkdir()
+            path = root / "test.csv"
+            path.write_text('sample_id,speaker_doas_deg\nA,"[[0,0],[90,0]]"\nB,"[[359,-10]]"\n', encoding="utf-8")
+            samples = [{"sample_id": "A"}, {"sample_id": "B"}]
+            indexed = {}
+            for key, residual in (("A", [[1., 1.]]), ("B", [[0., 0.], [0., 1.], [0., 1.]])):
+                indexed[key] = {"prediction_path": f"{key}.npz"}
+                shape = np.shape(residual)
+                np.savez(folder / f"{key}.npz", sample_id=key, head="dpipd", elevation_range_deg=[0, 90],
+                         azimuth_deg=np.ones(shape), elevation_deg=np.full(shape, 20.),
+                         matching_residual=residual, empty_residual=np.full(shape, .5))
+            dataset = {"name": "room", "csv_path": str(path)}
+            train = {"network": "IPDNet2", "network_config": {"head": "dpipd", "max_sources": 2}}
+            config = {"decoder": {"presence_mse": .4, "elevation_range_deg": [0, 90]},
+                      "metrics": {"tolerances_deg": [1, 5, 10, 20]}}
+            evaluate_localization(root, dataset, samples, indexed, config, train, lambda: None,
+                                  checkpoint="checkpoints/example.tar")
+            report = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
+            overall = report["overall"]
+            self.assertEqual(overall["count_accuracy"], .5)
+            self.assertEqual(overall["azimuth_mae_unthresholded_deg"], 2.)
+            self.assertEqual(overall["elevation_mae_unthresholded_deg"], 10.)
+            groups = report["groups"]["num_speakers"]
+            self.assertEqual(groups["1"]["predicted_count_2_frames"], 1)
+            self.assertEqual(groups["1"]["num_samples"], 1)
+            self.assertEqual(groups["2"]["predicted_count_0_frames"], 1)
+            self.assertIsNone(groups["2"]["azimuth_mae_unthresholded_deg"])
+            with (folder / "metrics.csv").open(encoding="utf-8-sig", newline="") as stream:
+                first, second = csv.DictReader(stream)
+            self.assertEqual(first["elevation_mae_unthresholded_deg"], "")
+            self.assertEqual(second["predicted_count_1_frames"], "2")
+            self.assertAlmostEqual(float(second["count_accuracy"]), 2 / 3)
+            with (root / "summary.csv").open(encoding="utf-8-sig", newline="") as stream:
+                summary = {r["metric"]: r["value"] for r in csv.DictReader(stream) if r["group_by"] == "all"}
+            self.assertEqual(set(summary), set(overall))
+            self.assertIn("f1_20deg", summary)
+            text = (root / "overall.txt").read_text(encoding="utf-8")
+            for label in ("IPDNet2 (dpipd)", "example.tar", "1. Source Detection", "2. Localization Accuracy",
+                          "3. Joint Detection", "4. Performance by Number", "5. Statistics", "N/A", "50.00%",
+                          "Azimuth MAE", "Elevation MAE", "10°"):
+                self.assertIn(label, text)
+            self.assertNotIn("f1_20deg", text)
+            self.assertNotIn("20°", text)
+
     def test_automatic_identity(self):
         """同名测试集的混音变化须重推，只有标注更新时只需重新评分。"""
         with TemporaryDirectory() as folder:
@@ -122,6 +171,7 @@ class LocalizationInferenceTest(unittest.TestCase):
                 metadata = evaluate_localization(root, dataset, samples, indexed, config, train, lambda: None)
                 report = json.loads((folder / "summary.json").read_text(encoding="utf-8"))
                 self.assertEqual(report["overall"]["f1_5deg"], 1.)
+                self.assertNotIn("10°", (root / "overall.txt").read_text(encoding="utf-8"))
                 self.assertEqual(report["groups"]["num_speakers"]["1"]["valid_frames"], 2)
                 self.assertIn("[-30, 0)", report["groups"]["target_elevation_deg"])
             state = {"inference_status": "completed", "evaluation_status": "completed",

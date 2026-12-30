@@ -137,7 +137,11 @@ DSE 主类可直接配置精细增强器（FE）主干：SpatialNet 使用 `spat
 
 预测保存在 `<权重名>_outputs/<数据集>/model_output/` 下，`outputs.csv` 索引逐条 `predictions/*.npz`。文件记录各帧的中心时刻、槽位、角度、存在判决和模板匹配残差。方位从 +Y 朝 +X 增大，取值为 [0°, 360°)，俯仰折叠至上半球。槽位顺序不代表说话人身份。更改容差和存在阈值可以直接复评。重新搜索网格需预先开启 `output.save_raw_predictions`，如需分析主干特征可开启 `output.save_spatial_features`。
 
-总体指标见数据集目录下的 `overall.txt` 和 `summary.csv`，逐样本和分组结果见 `model_output/metrics.csv` 与 `model_output/summary.json`。按登记人数乘有效定位帧数计算真值声源帧数。每个容差独立进行一对一匹配。`mae_matched_5deg` 只统计 5° 内的命中对，`mae_unthresholded_deg` 和分位数统计全部可配对声源，须结合漏检和误检指标解读。
+`overall.txt` 依次展示声源检测与计数、定位精度、检测与定位联合指标、按人数分组的结果和基础统计。完整的总体与各场景分组指标保存在 `summary.csv` 和 `model_output/summary.json`，逐样本指标见 `model_output/metrics.csv`。文本报告以百分比显示各项比率，CSV 和 JSON 保留原始比值。无可配对声源时角误差显示为 `N/A`。
+
+- 计数按有效定位帧统计，以场景登记人数为真值，不使用逐帧 VAD。`count_accuracy`、`count_underestimation_rate`、`count_overestimation_rate` 分别统计数量正确、低估和高估的帧占比。按 `num_speakers` 分组读取 `predicted_count_<k>_frames` 可还原真实人数与预测人数的混淆矩阵。
+- 定位误差先最大化配对数，再最小化球面角误差总和。`mae_unthresholded_deg`、`azimuth_mae_unthresholded_deg` 和 `elevation_mae_unthresholded_deg` 共用同一组不限角度的一对一配对，方位角取最短环绕差，俯仰角折叠至上半球。分位数和大误差比例按这些配对的球面角误差统计。
+- 联合指标在每个容差下独立匹配。文本显示 5° 和已配置的 10°，其他容差仍完整导出。`mae_matched_5deg` 及其两轴分量只统计 5° 内的命中对。MDR 和 FAR 均采用 5° 容差，分母均为真实声源帧数。
 
 #### RealMC 实录测试集
 

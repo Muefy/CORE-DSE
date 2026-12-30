@@ -530,7 +530,7 @@ def _coordinate(entry, model_class, probe_class, task, config_path, overrides, r
                     publish("evaluate")
                     progress.start("evaluate", dataset, len(samples))
                     summary = evaluate_localization(run / name, dataset, samples, previous[name]["model"],
-                                                    config, train, progress.evaluated_sample)
+                                                    config, train, progress.evaluated_sample, checkpoint=base["file"])
                     state.update(evaluation_status="completed", metric_metadata=summary)
                 else:
                     state.pop("metric_metadata", None)

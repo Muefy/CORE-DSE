@@ -36,7 +36,7 @@ class LocalizationMetrics:
         if (5 not in self.tolerances or tuple(sorted(set(self.tolerances))) != self.tolerances
                 or any(type(a) is not int or not 1 <= a <= 180 for a in self.tolerances)):
             raise ValueError("定位容差应为递增的 1 至 180 度整数，且包含 5 度")
-        self.stat_size = 11 + len(self.tolerances)
+        self.stat_size = 15 + len(self.tolerances)
         self._totals = torch.zeros(self.stat_size, dtype=torch.float64)
         self._errors = []
 
@@ -72,18 +72,24 @@ class LocalizationMetrics:
             matched = eligible.gather(-1, best).squeeze(-1) & (error <= threshold + 1.e-9)
             return best, error, matched
 
-        best, error_5, matched_5 = match_at(5)
-        az_error = azimuth.gather(-1, best).squeeze(-1)
-        el_error = elevation.gather(-1, best).squeeze(-1)
-        _, error, matched = match_at(180)
+        def axis_sums(best, matched):
+            """沿用球面角的最优配对，分别累加方位和俯仰误差。"""
+            az = azimuth.gather(-1, best).squeeze(-1)
+            el = elevation.gather(-1, best).squeeze(-1)
+            return (az * matched).sum((1, 2)), (el * matched).sum((1, 2))
+
+        best_5, error_5, matched_5 = match_at(5)
+        best, error, matched = match_at(180)
         predicted = active.sum(-1)
         truth = valid * count[:, None]
+        # 无效帧的预测数和真值均为零，只从有效帧数中扣除低估与高估帧。
+        count_error = predicted - truth
         rows = torch.stack((
             valid.sum(1), truth.sum(1), predicted.sum(1), matched.sum((1, 2)),
-            (error_5 * matched_5).sum((1, 2)), (az_error * matched_5).sum((1, 2)),
-            (el_error * matched_5).sum((1, 2)), (error * matched).sum((1, 2)),
-            (predicted - truth).abs().sum(1), ((error > 10 + 1.e-9) & matched).sum((1, 2)),
-            ((error > 30 + 1.e-9) & matched).sum((1, 2)), *hits,
+            (error_5 * matched_5).sum((1, 2)), *axis_sums(best_5, matched_5),
+            (error * matched).sum((1, 2)), *axis_sums(best, matched),
+            count_error.abs().sum(1), (count_error < 0).sum(1), (count_error > 0).sum(1),
+            ((error > 10 + 1.e-9) & matched).sum((1, 2)), ((error > 30 + 1.e-9) & matched).sum((1, 2)), *hits,
         ), dim=-1)
         return rows, error, matched
 
@@ -101,7 +107,9 @@ class LocalizationMetrics:
         values = totals.tolist() if torch.is_tensor(totals) else totals
         if len(values) != self.stat_size:
             raise ValueError("定位统计长度与当前容差设置不一致")
-        frames, truth, detected, pairs, mae5, az5, el5, mae, count_ae, over10, over30, *hits = values
+        (frames, truth, detected, pairs, mae5, az5, el5, mae, az, el,
+         count_ae, under, over, over10, over30, *hits) = values
+        correct = frames - under - over
         hit5 = hits[self.tolerances.index(5)]
         scores = {
             "valid_frames": int(frames), "source_frames": int(truth), "predicted_frames": int(detected),
@@ -115,6 +123,16 @@ class LocalizationMetrics:
             "count_mae": count_ae / frames if frames else None,
             "error_gt_10deg": over10 / pairs if pairs else None,
             "error_gt_30deg": over30 / pairs if pairs else None,
+            "azimuth_mae_unthresholded_deg": az / pairs if pairs else None,
+            "elevation_mae_unthresholded_deg": el / pairs if pairs else None,
+            "avg_true_count": truth / frames if frames else None,
+            "avg_predicted_count": detected / frames if frames else None,
+            "count_correct_frames": int(correct),
+            "count_underestimated_frames": int(under),
+            "count_overestimated_frames": int(over),
+            "count_accuracy": correct / frames if frames else None,
+            "count_underestimation_rate": under / frames if frames else None,
+            "count_overestimation_rate": over / frames if frames else None,
         }
         for angle, hit in zip(self.tolerances, hits):
             scores[f"precision_{angle}deg"] = hit / detected if detected else None

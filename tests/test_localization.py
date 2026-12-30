@@ -163,6 +163,37 @@ class LocalizationMetricsTest(unittest.TestCase):
             self.assertAlmostEqual(record[key], 23.5)
         self.assertAlmostEqual(record["mae_matched_5deg"], 2.)
         self.assertAlmostEqual(record["azimuth_mae_matched_5deg"], 2.)
+        self.assertAlmostEqual(record["azimuth_mae_unthresholded_deg"], 23.5)
+        self.assertEqual(record["count_correct_frames"], 1)
+
+    def test_unthresholded_axes(self):
+        """同一球面最优排列同时用于两轴，不能分别按方位和俯仰重排。"""
+        truth = torch.tensor([[[359., 10.], [180., 50.]]])
+        observed = torch.tensor([[[[200., 5.], [1., 55.]]]])
+        row = LocalizationMetrics().update(observed, torch.ones((1, 1, 2), dtype=torch.bool),
+                                           truth, torch.tensor([2]))
+        self.assertEqual(row["azimuth_mae_unthresholded_deg"], 11.)
+        self.assertEqual(row["elevation_mae_unthresholded_deg"], 45.)
+        self.assertIsNone(row["elevation_mae_matched_5deg"])
+        self.assertEqual(row["count_accuracy"], 1.)
+        self.assertEqual(row["f1_5deg"], 0.)
+
+    def test_frame_counts(self):
+        """两条录音的有效长度不同，低估和高估均按帧计数，少报两人也只算一帧。"""
+        truth = torch.zeros(2, 3, 2)
+        observed = truth[:, None].expand(-1, 3, -1, -1)
+        detected = torch.tensor([[[1, 1, 0], [1, 1, 1], [1, 1, 1]],
+                                 [[0, 0, 0], [1, 1, 0], [1, 1, 0]]], dtype=torch.bool)
+        row = LocalizationMetrics().update(observed, detected, truth, torch.tensor([1, 2]), torch.tensor([1, 3]))
+        self.assertEqual(row["avg_true_count"], 1.75)
+        self.assertEqual(row["avg_predicted_count"], 1.5)
+        self.assertEqual(row["count_mae"], .75)
+        self.assertEqual(row["count_correct_frames"], 2)
+        self.assertEqual(row["count_underestimated_frames"], 1)
+        self.assertEqual(row["count_overestimated_frames"], 1)
+        self.assertEqual(row["count_accuracy"], .5)
+        self.assertEqual(row["count_underestimation_rate"], .25)
+        self.assertEqual(row["count_overestimation_rate"], .25)
 
     def test_aggregation(self):
         """比较按卡求和与逐样本复评，避免用每条 F1 的平均代替全量 F1。"""
@@ -178,6 +209,8 @@ class LocalizationMetricsTest(unittest.TestCase):
             part = LocalizationMetrics().update(observed[subset], mask[subset], doa[subset], count[subset])
             metrics.merge(part)
         self.assertIsNone(part["mae_unthresholded_deg"])
+        self.assertIsNone(part["azimuth_mae_unthresholded_deg"])
+        self.assertIsNone(part["elevation_mae_unthresholded_deg"])
         self.assertIsNone(part["precision_5deg"])
         scores = metrics.compute()
         for key, value in metrics.report(rows.sum(0)).items():
@@ -195,6 +228,7 @@ class LocalizationMetricsTest(unittest.TestCase):
         row = LocalizationMetrics().update(observed, valid, doa, torch.tensor([1]), torch.tensor([523]))
         self.assertEqual(row["matched_pairs"], 523)
         self.assertEqual(row["valid_frames"], 523)
+        self.assertEqual(row["count_correct_frames"], 523)
         self.assertEqual(row["f1_5deg"], 1.)
 
     def test_duplicate_predictions(self):
